@@ -595,6 +595,10 @@ def post_facebook_capi_events(db: Session, events: List[Dict[str, Any]]) -> Tupl
 
     ver = getattr(settings, "FACEBOOK_GRAPH_API_VERSION", "v21.0")
     url = f"https://graph.facebook.com/{ver}/{pix}/events"
+    # Graph có thể mất ~30s. Đóng transaction trước để idle-in-transaction không bị cắt giữa chừng.
+    from app.db.session import release_read_transaction
+
+    release_read_transaction(db)
     try:
         r = requests.post(
             url,

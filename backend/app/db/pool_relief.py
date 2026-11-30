@@ -2,7 +2,7 @@
 Giải phóng connection Postgres kẹt (idle in transaction) khi pool gần đầy.
 
 - Mỗi connection mới: idle_in_transaction_session_timeout (statement_timeout chỉ khi bật).
-- Daemon nền: khi số session idle-in-xact vượt ngưỡng, terminate các session kẹt quá lâu.
+- Daemon nền chỉ cắt session đã hỏng hoặc đã bỏ quên. Không cắt query đang chạy.
 """
 
 from __future__ import annotations
@@ -129,6 +129,11 @@ def apply_database_session_guardrails() -> None:
 # Gồm cả «aborted»: transaction lỗi chưa ROLLBACK, vẫn chiếm RAM.
 _OPEN_IDLE_STATES_SQL = "'idle in transaction', 'idle in transaction (aborted)'"
 
+# Request đang chạy thường nghỉ «idle in transaction» vài giây giữa các query.
+# Timeout Postgres (~12s) đóng session quên commit. Chỉ terminate khi lâu hơn mức đó
+# mà timeout không áp được — tránh pg_terminate làm «SSL connection has been closed unexpectedly».
+_LEAKED_OPEN_IDLE_SECONDS = 60
+
 
 def count_idle_in_transaction() -> int:
     from app.db.session import engine
@@ -169,47 +174,29 @@ def _terminate_matching_backends(conn, sql: str, params: dict) -> int:
 
 def release_stale_idle_in_transaction_connections(*, force: bool = False) -> int:
     """
-    Terminate session idle-in-transaction quá lâu khi pool gần áp lực.
-    Trả về số backend đã terminate.
+    Cắt session không còn phục vụ request.
+
+    - ``idle in transaction (aborted)``: transaction lỗi, request không dùng tiếp được.
+    - ``idle in transaction`` chỉ khi đã idle ≥ 60s (session quên đóng). Request đang chạy
+      nghỉ vài giây giữa query thì không bị ``pg_terminate_backend``.
+    ``force`` giữ chữ ký cho self-heal; không hạ ngưỡng xuống vài giây.
     """
+    del force  # ngưỡng leak cố định — không giết request đang chạy khi pool probe fail
     if not getattr(settings, "IS_POSTGRESQL", False):
         return 0
     if not getattr(settings, "DATABASE_POOL_RELIEF_ENABLED", True):
         return 0
 
-    min_idle = max(5, int(getattr(settings, "DATABASE_POOL_RELIEF_MIN_IDLE_SECONDS", 10) or 10))
-    trigger_count = int(getattr(settings, "DATABASE_POOL_RELIEF_TRIGGER_IDLE_COUNT", 14) or 14)
-    aggressive_min = max(
-        5,
-        int(getattr(settings, "DATABASE_POOL_RELIEF_AGGRESSIVE_MIN_IDLE_SECONDS", 8) or 8),
-    )
-    aggressive_when = int(
-        getattr(settings, "DATABASE_POOL_RELIEF_AGGRESSIVE_WHEN_IDLE_COUNT", 0) or 0
-    )
     idle_count = count_idle_in_transaction()
-    if not force and idle_count <= 0:
-        return 0
-
-    pool_max = int(settings.DATABASE_POOL_SIZE) + int(settings.DATABASE_MAX_OVERFLOW)
-    if trigger_count <= 0:
-        trigger_count = max(10, pool_max - 6)
-    if aggressive_when <= 0:
-        aggressive_when = max(trigger_count + 2, pool_max - 5)
-
-    if idle_count >= aggressive_when:
-        min_idle = min(min_idle, aggressive_min)
-
     aborted_min = max(
         5,
         int(getattr(settings, "DATABASE_POOL_RELIEF_ABORTED_MIN_IDLE_SECONDS", 8) or 8),
     )
-    kill_open = force or idle_count >= trigger_count
 
     from app.db.session import engine
 
     try:
         with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-            # Aborted thì request không còn dùng được connection — cắt sớm, kể cả khi pool chưa đầy.
             aborted = _terminate_matching_backends(
                 conn,
                 """
@@ -223,30 +210,27 @@ def release_stale_idle_in_transaction_connections(*, force: bool = False) -> int
                 """,
                 {"min_idle": aborted_min, "export_app": EXPORT_APPLICATION_NAME},
             )
-            opened = 0
-            if kill_open:
-                opened = _terminate_matching_backends(
-                    conn,
-                    """
-                    SELECT pid
-                    FROM pg_stat_activity
-                    WHERE datname = current_database()
-                      AND state = 'idle in transaction'
-                      AND pid <> pg_backend_pid()
-                      AND COALESCE(application_name, '') <> :export_app
-                      AND now() - state_change > make_interval(secs => :min_idle)
-                    """,
-                    {"min_idle": min_idle, "export_app": EXPORT_APPLICATION_NAME},
-                )
+            opened = _terminate_matching_backends(
+                conn,
+                """
+                SELECT pid
+                FROM pg_stat_activity
+                WHERE datname = current_database()
+                  AND state = 'idle in transaction'
+                  AND pid <> pg_backend_pid()
+                  AND COALESCE(application_name, '') <> :export_app
+                  AND now() - state_change > make_interval(secs => :min_idle)
+                """,
+                {"min_idle": _LEAKED_OPEN_IDLE_SECONDS, "export_app": EXPORT_APPLICATION_NAME},
+            )
             terminated = aborted + opened
             if terminated:
                 _logger.warning(
-                    "Pool relief: terminated %s idle-in-transaction (aborted=%s open=%s idle_count=%s trigger=%s)",
+                    "Pool relief: terminated %s idle-in-transaction (aborted=%s leaked_open=%s idle_count=%s)",
                     terminated,
                     aborted,
                     opened,
                     idle_count,
-                    trigger_count,
                 )
             return terminated
     except Exception as exc:
@@ -260,61 +244,13 @@ def release_long_active_queries_when_pool_stressed(
     pool_max: int,
     force: bool = False,
 ) -> int:
-    """
-    Pool gần đầy → terminate SELECT/query «active» chạy quá lâu (bot slug ILIKE, v.v.).
-    Không dùng statement_timeout toàn cục để tránh cắt export admin 3–15 phút.
-    """
-    if not getattr(settings, "IS_POSTGRESQL", False):
-        return 0
-    min_age = int(getattr(settings, "DATABASE_ACTIVE_QUERY_KILL_SECONDS", 45) or 45)
-    if min_age <= 0:
-        return 0
-    if pool_max <= 0:
-        return 0
-    if not force and checked_out < max(1, pool_max - 2):
-        return 0
-
-    from app.db.session import engine
-
-    try:
-        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-            rows = conn.execute(
-                text(
-                    """
-                    SELECT pid, left(query, 120) AS q
-                    FROM pg_stat_activity
-                    WHERE datname = current_database()
-                      AND pid <> pg_backend_pid()
-                      AND state = 'active'
-                      AND backend_type = 'client backend'
-                      AND COALESCE(application_name, '') <> :export_app
-                      AND now() - query_start > make_interval(secs => :min_age)
-                    """
-                ),
-                {"min_age": min_age, "export_app": EXPORT_APPLICATION_NAME},
-            ).fetchall()
-            terminated = 0
-            for pid, qpreview in rows:
-                ok = conn.execute(
-                    text("SELECT pg_terminate_backend(:pid)"),
-                    {"pid": int(pid)},
-                ).scalar()
-                if ok:
-                    terminated += 1
-                    _logger.warning(
-                        "Pool relief: terminated long active query pid=%s age>=%ss q=%s",
-                        pid,
-                        min_age,
-                        (qpreview or "")[:100],
-                    )
-            return terminated
-    except Exception as exc:
-        _logger.warning("release_long_active_queries_when_pool_stressed failed: %s", exc)
-        return 0
+    """Không cắt query ``active``. Đó là request đang phục vụ; terminate gây lỗi SSL trên API khác."""
+    del checked_out, pool_max, force
+    return 0
 
 
 def relieve_pool_pressure(*, force: bool = False) -> dict:
-    """Idle-in-xact + query active quá lâu khi pool áp lực cao."""
+    """Cắt session idle đã hỏng hoặc bỏ quên. Không cắt query đang chạy."""
     from app.db.pool_self_heal import get_pool_usage_snapshot
 
     snap = get_pool_usage_snapshot()
@@ -359,15 +295,8 @@ def start_pool_relief_daemon_if_enabled() -> None:
     t = threading.Thread(target=_pool_relief_loop, name="db-pool-relief", daemon=True)
     t.start()
     _logger.info(
-        "DB pool relief daemon started (interval=%ss trigger>=%s min_idle=%ss aggressive>=%s@%ss)",
+        "DB pool relief daemon started (interval=%ss aborted>=%ss leaked_open>=%ss)",
         settings.DATABASE_POOL_RELIEF_INTERVAL_SECONDS,
-        settings.DATABASE_POOL_RELIEF_TRIGGER_IDLE_COUNT,
-        settings.DATABASE_POOL_RELIEF_MIN_IDLE_SECONDS,
-        max(
-            settings.DATABASE_POOL_RELIEF_TRIGGER_IDLE_COUNT + 2,
-            settings.DATABASE_POOL_SIZE + settings.DATABASE_MAX_OVERFLOW - 5,
-        )
-        if settings.DATABASE_POOL_RELIEF_AGGRESSIVE_WHEN_IDLE_COUNT <= 0
-        else settings.DATABASE_POOL_RELIEF_AGGRESSIVE_WHEN_IDLE_COUNT,
-        settings.DATABASE_POOL_RELIEF_AGGRESSIVE_MIN_IDLE_SECONDS,
+        settings.DATABASE_POOL_RELIEF_ABORTED_MIN_IDLE_SECONDS,
+        _LEAKED_OPEN_IDLE_SECONDS,
     )

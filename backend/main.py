@@ -915,20 +915,12 @@ async def startup_event():
             _pool_max = (
                 _pool_settings.DATABASE_POOL_SIZE + _pool_settings.DATABASE_MAX_OVERFLOW
             )
-            _agg_when = _pool_settings.DATABASE_POOL_RELIEF_AGGRESSIVE_WHEN_IDLE_COUNT
-            if _agg_when <= 0:
-                _agg_when = max(
-                    _pool_settings.DATABASE_POOL_RELIEF_TRIGGER_IDLE_COUNT + 2,
-                    _pool_max - 5,
-                )
             print(
                 "   🔄 DB pool relief: pool max "
                 f"{_pool_max}, idle-in-xact timeout "
                 f"{_pool_settings.DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS}s, "
                 f"daemon {_pool_settings.DATABASE_POOL_RELIEF_INTERVAL_SECONDS}s "
-                f"(trigger >= {_pool_settings.DATABASE_POOL_RELIEF_TRIGGER_IDLE_COUNT}, "
-                f"aggressive >= {_agg_when} @ "
-                f"{_pool_settings.DATABASE_POOL_RELIEF_AGGRESSIVE_MIN_IDLE_SECONDS}s)."
+                "(chỉ cắt aborted hoặc idle mở ≥ 60s, không cắt query đang chạy)."
             )
     except Exception as _e_pool:
         print(f"   ⚠️  DB pool relief startup: {_e_pool}")

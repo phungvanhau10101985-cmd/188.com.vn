@@ -467,6 +467,9 @@ def _build_payload(
         if isinstance(live_raw, dict):
             live_ems = serialize_ems_tracking(live_raw)
     if live_ems is None or force_ems:
+        from app.db.session import release_read_transaction
+
+        release_read_transaction(db)
         fetched = _live_ems_payload(
             tracking_number=tracking or fallback_ems_code,
             shipping_provider=provider or ("EMS" if force_ems else None),

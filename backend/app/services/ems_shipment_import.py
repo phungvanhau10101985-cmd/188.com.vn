@@ -1001,6 +1001,9 @@ def process_ems_import_row(
             ems_status="",
         )
 
+    from app.db.session import release_read_transaction
+
+    release_read_transaction(db)
     ems = _fetch_ems_with_fallback(
         _ems_lookup_candidates(
             reference_code,

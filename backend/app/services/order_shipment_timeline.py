@@ -570,35 +570,44 @@ def get_timeline_payload(db: Session, order: Order) -> dict[str, Any]:
             tracking_number = ems_record.ems_tracking_code.strip()
             if not (shipping_provider or "").strip():
                 shipping_provider = "EMS"
+    events_out = [
+        {
+            "step_key": ev.step_key,
+            "title": step_titles.get(ev.step_key, ev.title),
+            "status": ev.status,
+            "scheduled_at": ev.scheduled_at,
+            "completed_at": ev.completed_at,
+            "note": ev.note or STEP_CUSTOMER_HINTS.get(ev.step_key),
+        }
+        for ev in events
+    ]
+    can_confirm = can_customer_confirm_received(db, order)
+    order_id = order.id
+    order_code = order.order_code
+    footer_note = VIETNAM_FOOTER_NOTE if source == "vietnam" else FOOTER_NOTE
+    timeline_variant = "vn_domestic" if source == "vietnam" else "china_import"
+    from app.db.session import release_read_transaction
+
+    release_read_transaction(db)
     ems_payload = ems_tracking_svc.build_ems_tracking_payload(
         tracking_number=tracking_number,
         shipping_provider=shipping_provider,
     )
 
     return {
-        "order_id": order.id,
-        "order_code": order.order_code,
+        "order_id": order_id,
+        "order_code": order_code,
         "order_status": st,
         "tracking_number": tracking_number,
         "shipping_provider": shipping_provider,
         "fulfillment_source": source,
-        "timeline_variant": "vn_domestic" if source == "vietnam" else "china_import",
-        "footer_note": VIETNAM_FOOTER_NOTE if source == "vietnam" else FOOTER_NOTE,
+        "timeline_variant": timeline_variant,
+        "footer_note": footer_note,
         "current_step_key": current_key,
         "waiting_admin_at_customs": waiting_admin,
         "waiting_admin_domestic_delivery": waiting_domestic,
-        "can_confirm_received": can_customer_confirm_received(db, order),
-        "events": [
-            {
-                "step_key": ev.step_key,
-                "title": step_titles.get(ev.step_key, ev.title),
-                "status": ev.status,
-                "scheduled_at": ev.scheduled_at,
-                "completed_at": ev.completed_at,
-                "note": ev.note or STEP_CUSTOMER_HINTS.get(ev.step_key),
-            }
-            for ev in events
-        ],
+        "can_confirm_received": can_confirm,
+        "events": events_out,
         "ems_tracking": ems_payload,
     }
 

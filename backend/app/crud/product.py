@@ -12,6 +12,7 @@ from app.models.category_final_mapping import CategoryFinalMapping
 from app.models.guest_behavior import GuestProductView
 from app.models.user import UserProductView
 from app.schemas.product import ProductCreate, ProductUpdate
+import hashlib
 import math
 import logging
 import json
@@ -1927,6 +1928,7 @@ def _search_products_sale_keyword(
     *,
     sort: str = "id_desc",
     random_seed: Optional[str] = None,
+    cache_count: bool = False,
 ):
     """
     Từ khóa «sale» / kho thanh lý: tên hoặc slug chứa sale, hoặc SP gốc còn biến thể kho thanh lý.
@@ -1986,7 +1988,7 @@ def _search_products_sale_keyword(
     if sort == "views_desc":
         vt_sub = _product_view_totals_subquery()
         q2 = q2.outerjoin(vt_sub, Product.id == vt_sub.c.product_id)
-    total = _count_products_query(q2)
+    total = _count_products_query(q2, cache_seconds=_LISTING_COUNT_CACHE_SECONDS if cache_count else 0)
     order_exprs = _order_exprs_for_product_list(sort, vt_sub, random_seed=random_seed)
     products = q2.order_by(*order_exprs).offset(skip).limit(limit).all()
     return total, products
@@ -2001,6 +2003,7 @@ def _search_products_by_words(
     *,
     sort: str = "id_desc",
     random_seed: Optional[str] = None,
+    cache_count: bool = False,
 ):
     """
     Tìm sản phẩm khi chuỗi tổng hợp chứa TẤT CẢ các từ (ilike).
@@ -2013,7 +2016,7 @@ def _search_products_by_words(
     if sort == "views_desc":
         vt_sub = _product_view_totals_subquery()
         query = query.outerjoin(vt_sub, Product.id == vt_sub.c.product_id)
-    total = _count_products_query(query)
+    total = _count_products_query(query, cache_seconds=_LISTING_COUNT_CACHE_SECONDS if cache_count else 0)
     order_exprs = _order_exprs_for_product_list(sort, vt_sub, random_seed=random_seed)
     products = query.order_by(*order_exprs).offset(skip).limit(limit).all()
     return total, products
@@ -2062,24 +2065,51 @@ def apply_product_search_word_filters(query, words: List[str]):
     return _apply_product_search_word_filters_concat(query, words)
 
 
-def _count_products_query(query) -> int:
+_LISTING_COUNT_CACHE_SECONDS = 45.0
+
+
+def _product_count_cache_key(base_query) -> str:
+    try:
+        bind = base_query.session.get_bind()
+        stmt = base_query.with_entities(sql_func.count(Product.id)).statement
+        compiled = stmt.compile(dialect=bind.dialect)
+        params = sorted((str(key), repr(compiled.params.get(key))) for key in (compiled.params or {}))
+        raw = f"{compiled}|{params}"
+        return "product-count:" + hashlib.md5(raw.encode("utf-8", errors="replace")).hexdigest()
+    except Exception:
+        return ""
+
+
+def _count_products_query(query, *, cache_seconds: float = 0) -> int:
     """
     Đếm nhanh trên tập Product:
     - bỏ ORDER BY để planner không phải sort vô ích khi count.
     - tắt eager load/options không cần thiết cho truy vấn đếm.
     - dùng COUNT(products.id) thay vì query.count() dạng subquery full-column.
+    cache_seconds > 0: listing/phối đồ dùng lại tổng trong vài chục giây. Danh sách vẫn query mới.
     """
     base = query.enable_eagerloads(False).order_by(None)
-    try:
-        return int(base.with_entities(sql_func.count(Product.id)).scalar() or 0)
-    except Exception:
+
+    def _execute() -> int:
         try:
-            # Fallback nhẹ: chỉ subquery Product.id thay vì full cột Product.
-            id_subq = base.with_entities(Product.id).subquery()
-            return int(query.session.query(sql_func.count()).select_from(id_subq).scalar() or 0)
+            return int(base.with_entities(sql_func.count(Product.id)).scalar() or 0)
         except Exception:
-            # Last resort cho trường hợp query cực đặc biệt.
-            return int(base.count() or 0)
+            try:
+                # Fallback nhẹ: chỉ subquery Product.id thay vì full cột Product.
+                id_subq = base.with_entities(Product.id).subquery()
+                return int(query.session.query(sql_func.count()).select_from(id_subq).scalar() or 0)
+            except Exception:
+                # Last resort cho trường hợp query cực đặc biệt.
+                return int(base.count() or 0)
+
+    if cache_seconds <= 0:
+        return _execute()
+    cache_key = _product_count_cache_key(base)
+    if not cache_key:
+        return _execute()
+    from app.utils.ttl_cache import cache as ttl_cache
+
+    return int(ttl_cache.get_or_fetch(cache_key, cache_seconds, _execute))
 
 
 # Suffix slug = product_id lower (A/T/S/B + số + a188 + SKU), vd. ...-t734290881638a188s1782
@@ -4364,6 +4394,7 @@ def get_products(
     distribution_ready_only: bool = False,
 ):
     query = db.query(Product)
+    cache_count = not admin_list_query
     if card_listing and not admin_list_query:
         from app.services.storefront_card_listing import card_listing_query_options
 
@@ -4570,7 +4601,7 @@ def get_products(
 
         if sale_keyword_search:
             total, products = _search_products_sale_keyword(
-                db, query, limit, skip, sort=sort_norm, random_seed=search_refresh,
+                db, query, limit, skip, sort=sort_norm, random_seed=search_refresh, cache_count=cache_count,
             )
             if total > 0:
                 applied_query = normalize_search_query(raw_query)
@@ -4618,7 +4649,7 @@ def get_products(
         words = [w.strip() for w in normalized.split() if w.strip()]
         if words:
             total, products = _search_products_by_words(
-                db, query, words, limit, skip, sort=sort_norm, random_seed=search_refresh
+                db, query, words, limit, skip, sort=sort_norm, random_seed=search_refresh, cache_count=cache_count,
             )
             if total > 0:
                 applied_query = normalized
@@ -4629,6 +4660,7 @@ def get_products(
             if mapped_words:
                 total, products = _search_products_by_words(
                     db, query, mapped_words, limit, skip, sort=sort_norm, random_seed=search_refresh,
+                    cache_count=cache_count,
                 )
                 if total > 0:
                     applied_query = mapped_normalized
@@ -4666,6 +4698,7 @@ def get_products(
                     if words2:
                         total, products = _search_products_by_words(
                             db, query, words2, limit, skip, sort=sort_norm, random_seed=search_refresh,
+                            cache_count=cache_count,
                         )
                         if total > 0:
                             if total >= 20:
@@ -4695,7 +4728,9 @@ def get_products(
         if skip_total:
             total = -1
         else:
-            total = _count_products_query(query)
+            total = _count_products_query(
+                query, cache_seconds=_LISTING_COUNT_CACHE_SECONDS if cache_count else 0
+            )
         if use_random_order:
             products = query.order_by(
                 *_order_exprs_for_product_list("random", None, random_seed=search_refresh)
@@ -4799,12 +4834,16 @@ def count_products_for_category_path(
 
         return apply_catalog_visibility_filter(q)
 
+    def _count_listing(q) -> int:
+        seconds = _LISTING_COUNT_CACHE_SECONDS if storefront_visible else 0
+        return _count_products_query(q, cache_seconds=seconds)
+
     filt_l1 = [Product.is_active == is_active]
     _e = category_field_equals_ci(Product.category, name1)
     if _e is not None:
         filt_l1.append(_e)
     if not name2 or not str(name2).strip():
-        return _count_products_query(_apply_storefront_filters(db.query(Product).filter(*filt_l1)))
+        return _count_listing(_apply_storefront_filters(db.query(Product).filter(*filt_l1)))
     name2 = str(name2).strip()
     subcat_group = get_subcategory_group_for_query(name1, name2)
     q = db.query(Product).filter(Product.is_active == is_active)
@@ -4820,7 +4859,7 @@ def count_products_for_category_path(
             _e2 = category_field_equals_ci(Product.subcategory, name2)
             if _e2 is not None:
                 q = q.filter(_e2)
-        return _count_products_query(_apply_storefront_filters(q))
+        return _count_listing(_apply_storefront_filters(q))
     name3 = str(name3).strip()
     _ca = category_field_equals_ci(Product.category, name1)
     _ss = category_field_equals_ci(Product.sub_subcategory, name3)
@@ -4845,7 +4884,7 @@ def count_products_for_category_path(
         if not text_parts:
             return base_count
         text_match = and_(*text_parts)
-        extra = _count_products_query(_apply_storefront_filters(
+        extra = _count_listing(_apply_storefront_filters(
             db.query(Product).filter(
                 Product.is_active == is_active,
                 Product.category_id.is_(None),
@@ -4855,7 +4894,7 @@ def count_products_for_category_path(
         return base_count + extra
     if cid is not None and text_parts:
         text_match = and_(*text_parts)
-        return _count_products_query(_apply_storefront_filters(
+        return _count_listing(_apply_storefront_filters(
             db.query(Product)
             .filter(
                 Product.is_active == is_active,
@@ -4863,14 +4902,14 @@ def count_products_for_category_path(
             )
         ))
     if cid is not None:
-        return _count_products_query(_apply_storefront_filters(
+        return _count_listing(_apply_storefront_filters(
             db.query(Product)
             .filter(Product.is_active == is_active, Product.category_id == cid)
         ))
     q = db.query(Product).filter(Product.is_active == is_active)
     for p in text_parts:
         q = q.filter(p)
-    return _count_products_query(_apply_storefront_filters(q))
+    return _count_listing(_apply_storefront_filters(q))
 
 
 _SIZE_ONLY_LEVEL1_RE = re.compile(

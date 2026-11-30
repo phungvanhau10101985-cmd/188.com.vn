@@ -71,7 +71,7 @@ export async function getPublishedLadipageForProduct(
 
   try {
     const res = await fetch(`${getApiBaseUrl()}/ladipages/public/by-product/${productDbId}`, {
-      cache: 'no-store',
+      next: { revalidate: 90 },
       headers: { 'Content-Type': 'application/json', ...ngrokFetchHeaders() },
     });
     if (res.ok) {
@@ -91,7 +91,7 @@ export async function getPublishedLadipageForProduct(
 export async function getPublicLadipage(slug: string): Promise<LadipagePublicDetail | null> {
   try {
     const res = await fetch(`${getApiBaseUrl()}/ladipages/public/${encodeURIComponent(slug)}`, {
-      cache: 'no-store',
+      next: { revalidate: 90 },
       headers: { 'Content-Type': 'application/json', ...ngrokFetchHeaders() },
     });
     if (res.status === 404) return null;
@@ -111,8 +111,8 @@ export async function getPublishedLadipageForProductRecord(
   product: Pick<Product, 'id' | 'published_ladipage_slug'>,
 ): Promise<LadipagePublicDetail | null> {
   // API sản phẩm đã đính kèm slug ladipage khi có. Đa số sản phẩm không có
-  // ladipage, nên không gọi thêm endpoint (no-store) chỉ để nhận 404 trước
-  // khi PDP có thể render.
+  // ladipage, nên không gọi thêm endpoint chỉ để nhận 404 trước khi PDP render.
+  // Bản đã publish cache 90 giây — trang vẫn là layout LadiPage, không fallback PDP thường.
   if (!product.published_ladipage_slug?.trim()) return null;
 
   return getPublishedLadipageForProductCached(product.id, product.published_ladipage_slug);

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -25,6 +26,8 @@ from app.models.seo_cluster import SeoCluster
 logger = logging.getLogger(__name__)
 
 MIN_AUTO_CACHE_PRODUCT_COUNT = 200
+_FACET_REFRESH_LOCK = threading.Lock()
+_FACET_REFRESHING: set[str] = set()
 
 
 def snapshot_product_for_facet_refresh(product: Any) -> SimpleNamespace:
@@ -306,6 +309,8 @@ def try_get_cached_facets(
     db: Session,
     scope_type: str,
     scope_key: str,
+    *,
+    allow_stale: bool = False,
 ) -> Optional[Dict[str, Any]]:
     try:
         from app.core import redis_cache
@@ -318,7 +323,7 @@ def try_get_cached_facets(
         pass
 
     row = facet_cache_crud.get_by_scope(db, scope_type, scope_key)
-    if not row or not row.is_enabled or row.is_stale:
+    if not row or not row.is_enabled or (row.is_stale and not allow_stale):
         return None
     facets = facet_cache_crud.row_to_facets(row)
     try:
@@ -461,6 +466,42 @@ def try_read_cached_listing_facets(db: Session, **listing_kwargs) -> Optional[Di
     return try_get_cached_facets(db, scope[0], scope[1])
 
 
+def _seo_cluster_facet_row_is_stale(db: Session, slug_norm: str) -> bool:
+    row = facet_cache_crud.get_by_scope(db, SCOPE_SEO_CLUSTER, slug_norm)
+    return bool(row and row.is_enabled and row.is_stale)
+
+
+def _schedule_seo_cluster_facet_refresh(slug: str) -> None:
+    """Tính lại facet nền khi bản cache đã stale — request hiện tại không chờ."""
+    key = (slug or "").strip().lower()
+    if not key:
+        return
+    with _FACET_REFRESH_LOCK:
+        if key in _FACET_REFRESHING:
+            return
+        _FACET_REFRESHING.add(key)
+
+    def _run() -> None:
+        from app.db.session import SessionLocal, apply_read_statement_timeout
+
+        db = SessionLocal()
+        try:
+            apply_read_statement_timeout(db, 8)
+            get_seo_cluster_facets_with_cache(db, key, force_recompute=True)
+        except Exception:
+            logger.warning("seo cluster facet refresh failed slug=%s", key, exc_info=True)
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        finally:
+            db.close()
+            with _FACET_REFRESH_LOCK:
+                _FACET_REFRESHING.discard(key)
+
+    threading.Thread(target=_run, name=f"facet-refresh-{key[:24]}", daemon=True).start()
+
+
 def get_seo_cluster_facets_with_cache(
     db: Session,
     slug: str,
@@ -470,56 +511,75 @@ def get_seo_cluster_facets_with_cache(
     filter_size: Optional[str] = None,
     filter_color: Optional[str] = None,
     filter_style_tag: Optional[str] = None,
+    force_recompute: bool = False,
 ) -> Dict[str, Any]:
     from app.crud import product as product_crud
+    from app.db.session import apply_read_statement_timeout
 
+    empty = {"sizes": [], "colors": [], "style_tags": [], "price_min": None, "price_max": None}
     slug_norm = (slug or "").strip().lower()
-    if is_base_facet_request(
-        min_price=min_price,
-        max_price=max_price,
-        filter_size=filter_size,
-        filter_color=filter_color,
-        filter_style_tag=filter_style_tag,
-    ):
-        cached = try_get_cached_facets(db, SCOPE_SEO_CLUSTER, slug_norm)
-        if cached is not None:
-            return cached
-
-    cluster = db.query(SeoCluster).filter(SeoCluster.slug == slug).first()
-    if not cluster:
-        return {"sizes": [], "colors": [], "style_tags": [], "price_min": None, "price_max": None}
-
-    cat_ids = _cluster_cat_ids(db, cluster.id)
-    if not cat_ids:
-        return {"sizes": [], "colors": [], "style_tags": [], "price_min": None, "price_max": None}
-
-    base = db.query(Product).filter(Product.category_id.in_(cat_ids), Product.is_active.is_(True))
-    facets = product_crud.build_dependent_product_facets(
-        base,
+    base_request = is_base_facet_request(
         min_price=min_price,
         max_price=max_price,
         filter_size=filter_size,
         filter_color=filter_color,
         filter_style_tag=filter_style_tag,
     )
+    if base_request and not force_recompute:
+        cached = try_get_cached_facets(db, SCOPE_SEO_CLUSTER, slug_norm, allow_stale=True)
+        if cached is not None:
+            if _seo_cluster_facet_row_is_stale(db, slug_norm):
+                _schedule_seo_cluster_facet_refresh(slug)
+            return cached
 
-    if is_base_facet_request(
-        min_price=min_price,
-        max_price=max_price,
-        filter_size=filter_size,
-        filter_color=filter_color,
-        filter_style_tag=filter_style_tag,
-    ):
-        product_count = base.count()
-        _maybe_save_facets(
-            db,
-            scope_type=SCOPE_SEO_CLUSTER,
-            scope_key=slug_norm,
-            display_label=cluster.name or slug,
-            facets=facets,
-            product_count=product_count,
-            is_manual=False,
+    cluster = db.query(SeoCluster).filter(SeoCluster.slug == slug).first()
+    if not cluster:
+        return empty
+
+    cat_ids = _cluster_cat_ids(db, cluster.id)
+    if not cat_ids:
+        return empty
+
+    base = db.query(Product).filter(Product.category_id.in_(cat_ids), Product.is_active.is_(True))
+    try:
+        apply_read_statement_timeout(db, 8)
+        facets = product_crud.build_dependent_product_facets(
+            base,
+            min_price=min_price,
+            max_price=max_price,
+            filter_size=filter_size,
+            filter_color=filter_color,
+            filter_style_tag=filter_style_tag,
         )
+    except Exception:
+        logger.warning("seo cluster facets slow/failed slug=%s", slug_norm, exc_info=True)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        cached = try_get_cached_facets(db, SCOPE_SEO_CLUSTER, slug_norm, allow_stale=True)
+        if cached is not None:
+            return cached
+        return empty
+
+    if base_request:
+        try:
+            product_count = base.count()
+            _maybe_save_facets(
+                db,
+                scope_type=SCOPE_SEO_CLUSTER,
+                scope_key=slug_norm,
+                display_label=cluster.name or slug,
+                facets=facets,
+                product_count=product_count,
+                is_manual=False,
+            )
+        except Exception:
+            logger.warning("seo cluster facet save skipped slug=%s", slug_norm, exc_info=True)
+            try:
+                db.rollback()
+            except Exception:
+                pass
     return facets
 
 

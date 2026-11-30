@@ -20,13 +20,35 @@ from app.utils.slug import create_slug
 
 logger = logging.getLogger(__name__)
 
+# Cột ladipages.slug là varchar(300). Chừa chỗ cho hậu tố -n khi trùng.
+LADIPAGE_SLUG_MAX = 300
+
+
+def fit_ladipage_slug(slug: str, *, reserve: int = 0) -> str:
+    """Cắt slug kỹ thuật cho vừa cột. Không đụng title hiển thị."""
+    limit = max(1, LADIPAGE_SLUG_MAX - max(0, reserve))
+    text = (slug or "").strip("-") or "ladipage"
+    if len(text) <= limit:
+        return text
+    trimmed = text[:limit].rstrip("-")
+    return trimmed or "ladipage"
+
+
+def single_product_ladipage_slug_source(product: Product) -> str:
+    """Slug tự động chỉ lấy mã định danh, không nối tên + mọi biến thể."""
+    ident = str(getattr(product, "product_id", None) or getattr(product, "code", None) or "").strip()
+    if ident:
+        return ident
+    return f"sp-{int(product.id)}"
+
 
 def _unique_ladipage_slug(db: Session, base: str) -> str:
-    base_slug = create_slug(base) or "ladipage"
+    base_slug = fit_ladipage_slug(create_slug(base) or "ladipage", reserve=8)
     slug = base_slug
     n = 2
     while db.query(Ladipage.id).filter(Ladipage.slug == slug).first():
-        slug = f"{base_slug}-{n}"
+        suffix = f"-{n}"
+        slug = f"{fit_ladipage_slug(base_slug, reserve=len(suffix))}{suffix}"
         n += 1
     return slug
 
@@ -56,7 +78,7 @@ def create_single_product_ladipage_record(
     """Tạo bản ghi ladipage + sections (chưa gọi AI)."""
     title = (product.name or f"Sản phẩm {product.id}").strip()[:500]
     lp = Ladipage(
-        slug=_unique_ladipage_slug(db, title),
+        slug=_unique_ladipage_slug(db, single_product_ladipage_slug_source(product)),
         title=title,
         status="draft",
         source_type="products",

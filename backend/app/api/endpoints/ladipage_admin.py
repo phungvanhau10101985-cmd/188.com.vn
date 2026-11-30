@@ -78,7 +78,9 @@ def _apply_ladipage_kind_filter(q, kind: Optional[str]):
 
 
 def _unique_slug(db: Session, base: str, *, exclude_id: Optional[int] = None) -> str:
-    base_slug = create_slug(base) or "ladipage"
+    from app.services.ladipage_bootstrap import fit_ladipage_slug
+
+    base_slug = fit_ladipage_slug(create_slug(base) or "ladipage", reserve=8)
     slug = base_slug
     n = 2
     while True:
@@ -87,7 +89,8 @@ def _unique_slug(db: Session, base: str, *, exclude_id: Optional[int] = None) ->
             q = q.filter(Ladipage.id != exclude_id)
         if not q.first():
             return slug
-        slug = f"{base_slug}-{n}"
+        suffix = f"-{n}"
+        slug = f"{fit_ladipage_slug(base_slug, reserve=len(suffix))}{suffix}"
         n += 1
 
 
