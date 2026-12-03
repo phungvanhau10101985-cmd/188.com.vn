@@ -398,7 +398,7 @@ def _deepseek_translate_batch(lines: List[str]) -> List[str]:
         "max_tokens": max(200, 80 * len(lines)),
         "thinking": {"type": "disabled"},
     }
-    response = deepseek_chat_completions(payload, timeout=30)
+    response = deepseek_chat_completions(payload, timeout=90)
     if response.status_code >= 400:
         raise RuntimeError(f"DeepSeek HTTP {response.status_code}")
     return _parse_translated_lines(deepseek_message_text(response), len(lines))

@@ -35,7 +35,7 @@ class TextTranslator:
         self.session = requests.Session()
         self.skip_regex = SKIP_REGEX
         self.domain_regex = DOMAIN_REGEX
-        self.error_handler = ErrorHandler()
+        self.error_handler = ErrorHandler("DeepSeek")
         self.chinese_regex = re.compile(r'[\u4e00-\u9fff\u3400-\u4dbf\U00020000-\U0002a6df\U0002a700-\U0002b73f\U0002b740-\U0002b81f\U0002b820-\U0002ceaf]')
         self.translation_cache = {}
         self.target_language = "vi"
@@ -348,10 +348,10 @@ class TextTranslator:
         def _do_request():
             if deepseek_chat_completions is not None:
                 r = deepseek_chat_completions(
-                    payload, timeout=30, api_url=DEEPSEEK_URL, api_key=DEEPSEEK_API_KEY
+                    payload, timeout=90, api_url=DEEPSEEK_URL, api_key=DEEPSEEK_API_KEY
                 )
             else:
-                r = self.session.post(DEEPSEEK_URL, headers=headers, json=payload, timeout=30)
+                r = self.session.post(DEEPSEEK_URL, headers=headers, json=payload, timeout=90)
             if r.status_code >= 400:
                 raise RuntimeError(f"DeepSeek API lỗi HTTP {r.status_code}: {(r.text or '')[:800]}")
             if not r.content: raise Exception("API trả về response rỗng")

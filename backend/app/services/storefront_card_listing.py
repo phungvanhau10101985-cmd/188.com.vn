@@ -54,6 +54,30 @@ def card_listing_query_options():
     )
 
 
+# Cột nhỏ để lọc shop + danh mục. Pool flash sale / cùng shop đọc hàng trăm dòng,
+# không cần ảnh, mô tả, gallery.
+RECOMMENDATION_SCAN_COLUMNS = (
+    Product.id,
+    Product.shop_name,
+    Product.shop_name_chinese,
+    Product.category,
+    Product.subcategory,
+    Product.sub_subcategory,
+    Product.is_active,
+    Product.is_warehouse_clearance,
+    Product.video_link,
+    Product.purchases,
+)
+
+
+def recommendation_scan_query_options():
+    """Pool gợi ý chỉ cần shop và danh mục. Không đọc TOAST mô tả/gallery/ảnh."""
+    return (
+        load_only(*RECOMMENDATION_SCAN_COLUMNS),
+        lazyload(Product.category_rel),
+    )
+
+
 def is_storefront_category_card_request(
     *,
     admin_list: bool,

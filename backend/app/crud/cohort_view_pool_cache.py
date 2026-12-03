@@ -189,9 +189,14 @@ def _hydrate_products(db: Session, product_ids: List[int], limit: int) -> List[P
         return []
     from app.services.warehouse_clearance import apply_catalog_visibility_filter
 
+    from app.services.storefront_card_listing import card_listing_query_options
+
     rows = (
         apply_catalog_visibility_filter(
-            db.query(Product).filter(Product.id.in_(product_ids), Product.is_active == True)  # noqa: E712
+            db.query(Product)
+            .options(*card_listing_query_options())
+            .filter(Product.id.in_(product_ids), Product.is_active == True)  # noqa: E712
+            .populate_existing()
         )
         .all()
     )

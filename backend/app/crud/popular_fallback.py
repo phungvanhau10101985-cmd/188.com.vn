@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence
 
 from sqlalchemy import and_, func as sql_func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, lazyload, load_only
 
 from app.crud.category_hero_suggestions import _text_has_gender_nam, _text_has_gender_nu
 from app.crud.product import _product_view_totals_subquery
@@ -66,7 +66,11 @@ def _fetch_ranked(
 ) -> List[Product]:
     from app.services.product_image_visibility import apply_storefront_image_filter
 
-    query = db.query(Product).filter(Product.is_active == True)  # noqa: E712
+    query = (
+        db.query(Product)
+        .options(load_only(Product.id), lazyload(Product.category_rel))
+        .filter(Product.is_active == True)  # noqa: E712
+    )
     if join_target is not None and join_condition is not None:
         query = query.outerjoin(join_target, join_condition)
     if exclude_ids:
@@ -227,9 +231,13 @@ def get_popular_fallback_products(
 
     # Hydrate Product tươi theo session hiện tại (rẻ — lookup theo primary key) + re-check
     # is_active vì cache có thể vài phút cũ (SP có thể đã bị ẩn/xoá trong lúc đó).
+    from app.services.storefront_card_listing import card_listing_query_options
+
     hydrated = (
         db.query(Product)
+        .options(*card_listing_query_options())
         .filter(Product.id.in_(all_ids), Product.is_active == True)  # noqa: E712
+        .populate_existing()
         .all()
     )
     by_id = {p.id: p for p in hydrated}

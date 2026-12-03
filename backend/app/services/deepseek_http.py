@@ -6,12 +6,22 @@ import logging
 from typing import Any, Dict, Optional
 
 import requests
-from requests.exceptions import SSLError, Timeout
+from requests.exceptions import SSLError
 
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 _ssl_fallback_warned = False
+
+
+def _reraise_unless_deepseek_down(exc: BaseException) -> None:
+    from app.services.ai_run_alert import AiApiStopped
+    from app.services.gemini_http import is_slow_reply_error
+
+    if isinstance(exc, AiApiStopped) or is_slow_reply_error(exc):
+        raise exc
+    _notify_deepseek_down(str(exc))
+    raise AiApiStopped(f"AI_API_STOPPED DeepSeek: {exc}") from exc
 
 
 def _notify_deepseek_down(detail: str) -> None:
@@ -95,24 +105,12 @@ def deepseek_chat_completions(
                 pass
         try:
             response = requests.post(url, headers=headers, json=body, timeout=timeout, verify=False)
-        except Timeout:
-            raise
         except Exception as exc:
-            from app.services.ai_run_alert import AiApiStopped
-
-            if isinstance(exc, AiApiStopped):
-                raise
-            _notify_deepseek_down(str(exc))
-            raise AiApiStopped(f"AI_API_STOPPED DeepSeek: {exc}") from exc
-    except Timeout:
-        raise
-    except Exception as exc:
-        from app.services.ai_run_alert import AiApiStopped
-
-        if isinstance(exc, AiApiStopped):
+            _reraise_unless_deepseek_down(exc)
             raise
-        _notify_deepseek_down(str(exc))
-        raise AiApiStopped(f"AI_API_STOPPED DeepSeek: {exc}") from exc
+    except Exception as exc:
+        _reraise_unless_deepseek_down(exc)
+        raise
     code = int(getattr(response, "status_code", 0) or 0)
     if code in (401, 402, 403, 429) or code >= 500:
         detail = f"HTTP {code} {(response.text or '')[:300]}"

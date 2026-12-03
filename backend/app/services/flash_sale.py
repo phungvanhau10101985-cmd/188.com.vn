@@ -284,11 +284,22 @@ def _fetch_recent_view_ids(
     )
 
 
-def _load_products_by_ids(db: Session, product_ids: Sequence[int]) -> Dict[int, Product]:
+def _load_products_by_ids(
+    db: Session, product_ids: Sequence[int], *, for_cards: bool = False
+) -> Dict[int, Product]:
     ids = [int(pid) for pid in product_ids if pid is not None]
     if not ids:
         return {}
-    rows = db.query(Product).filter(Product.id.in_(ids)).all()
+    from app.services.storefront_card_listing import (
+        card_listing_query_options,
+        recommendation_scan_query_options,
+    )
+
+    options = card_listing_query_options() if for_cards else recommendation_scan_query_options()
+    query = db.query(Product).options(*options).filter(Product.id.in_(ids))
+    if for_cards:
+        query = query.populate_existing()
+    rows = query.all()
     return {int(p.id): p for p in rows}
 
 
@@ -305,8 +316,12 @@ def _candidate_products_for_shop_l3_pairs(
     pair_filters = [
         and_(shop_cn_norm == shop, l3_norm == level3) for shop, level3 in clean
     ]
+    from app.services.storefront_card_listing import recommendation_scan_query_options
+
     query = apply_catalog_visibility_filter(
-        db.query(Product).filter(
+        db.query(Product)
+        .options(*recommendation_scan_query_options())
+        .filter(
             or_(*pair_filters),
             Product.is_active == True,  # noqa: E712
         )
@@ -534,7 +549,7 @@ def list_flash_sale_products(
     if len(assignment.product_ids) < FLASH_SALE_MIN_SHOW:
         return empty
 
-    by_id = _load_products_by_ids(db, assignment.product_ids)
+    by_id = _load_products_by_ids(db, assignment.product_ids, for_cards=True)
     ordered = [by_id[pid] for pid in assignment.product_ids if pid in by_id]
     sellable = [p for p in ordered if not _is_warehouse_row(p) and getattr(p, "is_active", True)]
     if len(sellable) < FLASH_SALE_MIN_SHOW:

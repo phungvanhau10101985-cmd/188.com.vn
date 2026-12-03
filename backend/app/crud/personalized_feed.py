@@ -12,7 +12,11 @@ from sqlalchemy.sql import func as sql_func
 
 from app.models.product import Product
 from app.models.user import UserProductView, UserFavorite
-from app.crud.product import category_field_equals_ci
+from app.crud.product import _count_products_query, category_field_equals_ci
+from app.services.storefront_card_listing import (
+    card_listing_query_options,
+    recommendation_scan_query_options,
+)
 from app.crud import guest_behavior as guest_behavior_crud
 
 
@@ -63,7 +67,9 @@ def _fallback_popularity(db: Session, skip: int, limit: int) -> Tuple[List[Produ
 
     base = apply_catalog_visibility_filter(db.query(Product).filter(Product.is_active == True))  # noqa: E712
     products = (
-        base.order_by(Product.purchases.desc().nullslast(), Product.id)
+        base.options(*card_listing_query_options())
+        .populate_existing()
+        .order_by(Product.purchases.desc().nullslast(), Product.id)
         .offset(skip)
         .limit(limit)
         .all()
@@ -95,7 +101,12 @@ def get_personalized_home_products(
         if not signal_ids:
             return _fallback_popularity(db, skip, limit)
 
-        sig_products = db.query(Product).filter(Product.id.in_(signal_ids)).all()
+        sig_products = (
+            db.query(Product)
+            .options(*recommendation_scan_query_options())
+            .filter(Product.id.in_(signal_ids))
+            .all()
+        )
         if not sig_products:
             return _fallback_popularity(db, skip, limit)
 
@@ -148,9 +159,11 @@ def get_personalized_home_products(
         from app.services.warehouse_clearance import apply_catalog_visibility_filter
 
         base = apply_catalog_visibility_filter(db.query(Product).filter(Product.is_active == True))  # noqa: E712
-        total = base.count()
+        total = _count_products_query(base, cache_seconds=45)
         products = (
-            base.order_by(
+            base.options(*card_listing_query_options())
+            .populate_existing()
+            .order_by(
                 tier_col.desc(),
                 Product.purchases.desc().nullslast(),
                 Product.id,

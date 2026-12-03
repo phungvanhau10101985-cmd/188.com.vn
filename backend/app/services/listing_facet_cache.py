@@ -359,9 +359,11 @@ def count_products_for_scope(
         words = [w.strip() for w in normalized.split() if w.strip()]
         if not words:
             return 0
+        from app.crud.product import _count_products_query
+
         query = db.query(Product).filter(Product.is_active.is_(True))
         query = apply_product_search_word_filters(query, words)
-        return query.count()
+        return _count_products_query(query, cache_seconds=45)
 
     if scope_type == SCOPE_SEO_CLUSTER:
         from sqlalchemy import func as sql_func
@@ -378,8 +380,10 @@ def count_products_for_scope(
             return 0
         from app.services.warehouse_clearance import apply_catalog_visibility_filter
 
+        from app.crud.product import _count_products_query
+
         q = db.query(Product).filter(Product.category_id.in_(cat_ids), Product.is_active.is_(True))
-        return apply_catalog_visibility_filter(q).count()
+        return _count_products_query(apply_catalog_visibility_filter(q), cache_seconds=45)
 
     from app.crud.product import count_products_for_category_path
 
@@ -564,7 +568,9 @@ def get_seo_cluster_facets_with_cache(
 
     if base_request:
         try:
-            product_count = base.count()
+            from app.crud.product import _count_products_query
+
+            product_count = _count_products_query(base, cache_seconds=45)
             _maybe_save_facets(
                 db,
                 scope_type=SCOPE_SEO_CLUSTER,
@@ -680,7 +686,9 @@ def rebuild_search_scope(db: Session, keyword: str, *, is_manual: bool = False) 
     words = [w.strip() for w in normalized.split() if w.strip()]
     q = db.query(Product).filter(Product.is_active.is_(True))
     q = apply_product_search_word_filters(q, words)
-    product_count = q.count()
+    from app.crud.product import _count_products_query
+
+    product_count = _count_products_query(q, cache_seconds=45)
     if not _should_persist_scope(SCOPE_SEARCH_Q, product_count, is_manual):
         row = facet_cache_crud.get_by_scope(db, SCOPE_SEARCH_Q, scope_key)
         if row and not row.is_manual:
@@ -707,8 +715,10 @@ def rebuild_seo_cluster_scope(db: Session, slug: str) -> Optional[ListingFacetCa
     cat_ids = _cluster_cat_ids(db, cluster.id)
     if not cat_ids:
         return None
+    from app.crud.product import _count_products_query
+
     base = db.query(Product).filter(Product.category_id.in_(cat_ids), Product.is_active.is_(True))
-    product_count = base.count()
+    product_count = _count_products_query(base, cache_seconds=45)
     if product_count < MIN_AUTO_CACHE_PRODUCT_COUNT:
         row = facet_cache_crud.get_by_scope(db, SCOPE_SEO_CLUSTER, slug_norm)
         if row and not row.is_manual:

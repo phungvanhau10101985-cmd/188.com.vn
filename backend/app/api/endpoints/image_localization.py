@@ -151,6 +151,33 @@ def _wait_for_deepseek_off_peak_if_enabled(
         time.sleep(min(60, max(1, sec)))
 
 
+def _skip_counterfeit_products(
+    db: Session,
+    blocked_ids: List[str],
+    processed_ids: List[str],
+    processed_set: set[str],
+    skipped: int,
+    skipped_reports: List[Dict[str, Any]],
+) -> int:
+    changed = False
+    for product_id in blocked_ids:
+        if product_id in processed_set:
+            continue
+        skipped += 1
+        _mark_processed_product(processed_ids, processed_set, product_id)
+        skipped_reports.append(
+            {"product_id": product_id, "message": "Nghi hàng giả. Không bản địa hóa."}
+        )
+        row = db.query(Product).filter(Product.product_id == product_id).first()
+        if row is not None:
+            row.image_localization_status = "skipped"
+            row.image_localization_error = "Nghi hàng giả. Không bản địa hóa."
+            changed = True
+    if changed:
+        db.commit()
+    return skipped
+
+
 def _mark_processed_product(processed_ids: List[str], processed_set: set[str], product_id: str) -> bool:
     pid = str(product_id).strip()
     if not pid or pid in processed_set:
@@ -665,19 +692,14 @@ def _run_job(job_id: str, payload: StartImageLocalizationPayload, *, resume: boo
 
         blocked_ids, ready_ids, waiting_ids = split_localization_ids(db, product_ids_to_run)
         if blocked_ids:
-            for product_id in blocked_ids:
-                if product_id in processed_set:
-                    continue
-                skipped += 1
-                _mark_processed_product(processed_ids, processed_set, product_id)
-                skipped_reports.append(
-                    {"product_id": product_id, "message": "Nghi hàng giả. Không bản địa hóa."}
-                )
-                row = db.query(Product).filter(Product.product_id == product_id).first()
-                if row is not None:
-                    row.image_localization_status = "skipped"
-                    row.image_localization_error = "Nghi hàng giả. Không bản địa hóa."
-            db.commit()
+            skipped = _skip_counterfeit_products(
+                db,
+                blocked_ids,
+                processed_ids,
+                processed_set,
+                skipped,
+                skipped_reports,
+            )
             current, percent = _job_progress(done=done, failed=failed, skipped=skipped, total=total)
             _job_update(
                 job_id,
@@ -688,15 +710,35 @@ def _run_job(job_id: str, payload: StartImageLocalizationPayload, *, resume: boo
                 percent=percent,
                 processed_product_ids=processed_ids,
                 skipped_product_reports=skipped_reports[-_JOB_SKIPPED_REPORT_MAX:],
+                resume_count=0,
             )
         if waiting_ids:
             enqueue_products(waiting_ids, resume_job_id=job_id)
+        if not ready_ids:
+            if waiting_ids:
+                _job_update(
+                    job_id,
+                    status="queued",
+                    phase="counterfeit_check",
+                    message="Đang chờ Gemini 3.8 Flash kiểm hàng giả trước khi bản địa hóa. Kết quả trong vòng 24 giờ.",
+                    current_product_id=None,
+                )
+                return
+            current, percent = _job_progress(done=done, failed=failed, skipped=skipped, total=total)
             _job_update(
                 job_id,
-                status="queued",
-                phase="counterfeit_check",
-                message="Đang chờ Gemini 3.8 Flash kiểm hàng giả trước khi bản địa hóa. Kết quả trong vòng 24 giờ.",
+                status="done",
+                phase="done",
+                message="Không bản địa hóa: sản phẩm trong đợt đều nghi hàng giả hoặc không còn ảnh.",
+                finished_at=datetime.now(timezone.utc).isoformat(),
+                percent=100.0 if total else percent,
+                current=current,
+                done=done,
+                failed=failed,
+                skipped=skipped,
                 current_product_id=None,
+                processed_product_ids=processed_ids,
+                skipped_product_reports=skipped_reports[-_JOB_SKIPPED_REPORT_MAX:],
             )
             return
         product_ids_to_run = ready_ids
@@ -1067,9 +1109,22 @@ def _run_job(job_id: str, payload: StartImageLocalizationPayload, *, resume: boo
                     }
                 )
                 if is_image_localization_fatal_dependency_error(exc):
-                    review_failed = "gpt_image_failed" in err_tail.lower() or "gemini_review_failed" in err_tail.lower()
-                    gemini_failed = "gemini_review_failed" in err_tail.lower()
-                    if review_failed:
+                    from app.services.ai_run_alert import (
+                        describe_ai_failure,
+                        failure_should_auto_resume,
+                        flush_pending_ai_alerts,
+                        format_pause_retry_local,
+                        notify_ai_down,
+                    )
+
+                    failure = describe_ai_failure("", err_tail)
+                    account_issue = failure.kind in {"credit", "billing", "missing_key", "auth", "quota"}
+                    review_failed = (
+                        "gpt_image_failed" in err_tail.lower() or "gemini_review_failed" in err_tail.lower()
+                    )
+                    if account_issue and "AI_API_STOPPED" not in err_tail:
+                        notify_ai_down(failure.provider, err_tail)
+                    elif review_failed and not account_issue:
                         try:
                             from app.services.ops_health_alert import notify_ops_health_alert
 
@@ -1080,37 +1135,87 @@ def _run_job(job_id: str, payload: StartImageLocalizationPayload, *, resume: boo
                                 if ink_failed
                                 else (
                                     "Bản địa hóa ảnh dừng vì Gemini đọc ảnh lỗi"
-                                    if gemini_failed
+                                    if "gemini_review_failed" in err_tail.lower()
                                     else "Bản địa hóa ảnh dừng vì GPT Image lỗi"
                                 ),
                                 detail=err_tail,
                                 action=(
                                     "Job bản địa hóa đã dừng, không xử lý sản phẩm tiếp theo. "
-                                    "Mực loang còn sau khi tạo lại thì xem ảnh và chạy lại job. "
-                                    "Kiểm tra GEMINI_API_KEY nếu lỗi đọc ảnh, hoặc OPENAI_API_KEY nếu lỗi GPT Image."
+                                    "Mực loang còn sau khi tạo lại thì xem ảnh và chạy lại job."
                                 ),
                                 force=True,
                             )
                         except Exception:
                             logger.exception("Không gửi được email admin khi hậu kiểm ảnh lỗi")
+                    try:
+                        flush_pending_ai_alerts()
+                    except Exception:
+                        logger.exception("Không đợi xong email cảnh báo AI")
                     _mark_processed_product(processed_ids, processed_set, product_id)
                     current, percent = _job_progress(
                         done=done, failed=failed, skipped=skipped, total=total
                     )
-                    stop_message = (
-                        "Dừng bản địa hóa ảnh vì hậu kiểm Gemini lỗi. Đã gửi email cho admin: "
-                        f"{err_tail}"
-                        if gemini_failed
-                        else (
-                            "Dừng bản địa hóa ảnh vì GPT Image lỗi. Đã gửi email cho admin: "
-                            f"{err_tail}"
-                            if review_failed
-                            else (
-                                "Dừng bản địa hóa ảnh vì OCR/DeepSeek lỗi bắt buộc "
-                                f"(hết quota/tiền, thiếu key hoặc billing lỗi): {err_tail}"
-                            )
+                    if account_issue:
+                        stop_message = (
+                            f"Dừng bản địa hóa ảnh vì {failure.headline}. {failure.action} {failure.sentence}"
                         )
-                    )
+                    elif "Mực loang vẫn còn sau" in err_tail:
+                        stop_message = f"Dừng bản địa hóa ảnh vì mực loang sau khi tạo lại. {err_tail}"
+                    elif "gemini_review_failed" in err_tail.lower():
+                        stop_message = f"Dừng bản địa hóa ảnh vì Gemini đọc ảnh lỗi. {failure.sentence}"
+                    elif "gpt_image_failed" in err_tail.lower():
+                        stop_message = f"Dừng bản địa hóa ảnh vì GPT Image lỗi. {failure.sentence}"
+                    elif failure_should_auto_resume(failure.kind, err_tail):
+                        if failed > 0:
+                            failed -= 1
+                        processed_set.discard(str(product_id).strip())
+                        processed_ids[:] = [pid for pid in processed_ids if pid != str(product_id).strip()]
+                        if results and results[-1].get("product_id") == product_id:
+                            results[-1]["status"] = "retry"
+
+                        def _release_for_retry(sess: Session) -> None:
+                            if product_db_id is None:
+                                return
+                            fresh = sess.query(Product).filter(Product.id == product_db_id).first()
+                            if fresh is None:
+                                return
+                            if (fresh.image_localization_status or "") == "failed":
+                                fresh.image_localization_status = "pending"
+                                fresh.image_localization_error = None
+
+                        try:
+                            run_db_write(SessionLocal, _release_for_retry)
+                        except Exception:
+                            logger.exception("Không trả SP %s về pending để gọi lại", product_id)
+                        when = format_pause_retry_local(failure.provider)
+                        when_bit = f" lúc {when}" if when else " khi hết giờ nghỉ"
+                        wait_message = (
+                            f"{failure.headline}. Job giữ tiến độ và tự chạy tiếp{when_bit}. {failure.sentence}"
+                        )
+                        current, percent = _job_progress(
+                            done=done, failed=failed, skipped=skipped, total=total
+                        )
+                        _job_update(
+                            job_id,
+                            status="queued",
+                            phase="ai_wait",
+                            current=current,
+                            done=done,
+                            failed=failed,
+                            skipped=skipped,
+                            processed_product_ids=processed_ids,
+                            percent=percent,
+                            message=wait_message,
+                            finished_at=None,
+                            recent_results=results[-_JOB_RECENT_RESULTS_MAX:],
+                            current_product_id=None,
+                            skipped_product_reports=skipped_reports[-_JOB_SKIPPED_REPORT_MAX:],
+                        )
+                        return
+                    else:
+                        stop_message = (
+                            f"Dừng bản địa hóa ảnh vì {failure.headline}. {failure.action} {failure.sentence}"
+                        )
                     _job_update(
                         job_id,
                         status="error",
@@ -1181,6 +1286,59 @@ def _run_job(job_id: str, payload: StartImageLocalizationPayload, *, resume: boo
 
         if _job_is_cancelled(job_id):
             return
+
+        remaining = [pid for pid in queue_ids if pid not in processed_set]
+        if remaining:
+            blocked_left, ready_left, waiting_left = split_localization_ids(db, remaining)
+            if blocked_left:
+                skipped = _skip_counterfeit_products(
+                    db,
+                    blocked_left,
+                    processed_ids,
+                    processed_set,
+                    skipped,
+                    skipped_reports,
+                )
+            if waiting_left:
+                enqueue_products(waiting_left, resume_job_id=job_id)
+            current, percent = _job_progress(done=done, failed=failed, skipped=skipped, total=total)
+            if ready_left:
+                _job_update(
+                    job_id,
+                    status="queued",
+                    phase="queued",
+                    current=current,
+                    done=done,
+                    failed=failed,
+                    skipped=skipped,
+                    percent=percent,
+                    message=f"Còn {len(ready_left)} sản phẩm không logo. Tiếp tục bản địa hóa.",
+                    current_product_id=None,
+                    processed_product_ids=processed_ids,
+                    skipped_product_reports=skipped_reports[-_JOB_SKIPPED_REPORT_MAX:],
+                    resume_count=0,
+                )
+                return
+            if waiting_left:
+                _job_update(
+                    job_id,
+                    status="queued",
+                    phase="counterfeit_check",
+                    current=current,
+                    done=done,
+                    failed=failed,
+                    skipped=skipped,
+                    percent=percent,
+                    message=(
+                        f"Đã bản địa hóa sản phẩm không logo. "
+                        f"Còn {len(waiting_left)} sản phẩm chờ kiểm hàng giả."
+                    ),
+                    current_product_id=None,
+                    processed_product_ids=processed_ids,
+                    skipped_product_reports=skipped_reports[-_JOB_SKIPPED_REPORT_MAX:],
+                    resume_count=0,
+                )
+                return
 
         current, _percent = _job_progress(done=done, failed=failed, skipped=skipped, total=total)
         _job_update(

@@ -4333,7 +4333,9 @@ export default function AdminProductsPage() {
                     <div
                       key={job.job_id}
                       className={`rounded-lg border bg-white p-2.5 shadow-sm ${
-                        job.status === 'error'
+                        job.phase === 'ai_wait'
+                          ? 'border-amber-300'
+                          : job.status === 'error'
                           ? 'border-red-200'
                           : job.status === 'cancelled'
                             ? 'border-gray-300'
@@ -4347,7 +4349,13 @@ export default function AdminProductsPage() {
                           <p className="truncate font-mono text-[11px] text-gray-500" title={job.job_id}>
                             {job.job_id}
                           </p>
-                          <p className="text-xs font-semibold capitalize text-gray-800">{job.status}</p>
+                          <p
+                            className={`text-xs font-semibold text-gray-800 ${
+                              job.phase === 'ai_wait' ? '' : 'capitalize'
+                            }`}
+                          >
+                            {job.phase === 'ai_wait' ? 'Chờ gọi lại' : job.status}
+                          </p>
                         </div>
                         {isTerminalImageLocalizationJobStatus(job.status) ? (
                           <button
@@ -4974,7 +4982,10 @@ export default function AdminProductsPage() {
                           <th className="min-w-[5.5rem] whitespace-nowrap bg-gray-50 py-3 px-3 text-left font-semibold text-gray-700">
                             Trạng thái
                           </th>
-                          <th className="min-w-[6rem] whitespace-nowrap bg-gray-50 py-3 px-3 text-left font-semibold text-gray-700">
+                          <th
+                            className="min-w-[6rem] whitespace-nowrap bg-gray-50 py-3 px-3 text-left font-semibold text-gray-700"
+                            title="Xuất xứ lúc cào. Hàng 1688 ghi 1688. Rê chuột vào ô để xem trạng thái kiểm kho."
+                          >
                             Nguồn 1688
                           </th>
                           <th className="min-w-[5.5rem] whitespace-nowrap bg-gray-50 py-3 px-3 text-left font-semibold text-gray-700">
@@ -5280,8 +5291,15 @@ export default function AdminProductsPage() {
                                   {p.is_active !== false ? 'Hiển thị' : 'Ẩn'}
                                 </button>
                               </td>
-                              <td className="whitespace-nowrap py-2 px-3 align-top text-xs text-gray-600">
-                                {p.source_stock_status || '—'}
+                              <td
+                                className="whitespace-nowrap py-2 px-3 align-top text-xs text-gray-800"
+                                title={
+                                  p.source_stock_status
+                                    ? `Kiểm kho nguồn: ${p.source_stock_status}`
+                                    : undefined
+                                }
+                              >
+                                {p.origin || '—'}
                               </td>
                               <td className="whitespace-nowrap py-2 px-3 align-top">
                                 <button

@@ -139,6 +139,25 @@ def test_card_payload_keeps_tile_fields_and_drops_heavy_ones():
     assert slim_product_info_for_card({"specifications": {"a": 1}}) is None
 
 
+def test_recommendation_scan_selects_shop_without_description():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.services.storefront_card_listing import recommendation_scan_query_options
+
+    db = sessionmaker(bind=create_engine("sqlite://"))()
+    try:
+        query = db.query(Product).options(*recommendation_scan_query_options()).filter(Product.id.in_([1]))
+        sql = str(query.statement.compile(compile_kwargs={"literal_binds": True})).lower()
+    finally:
+        db.close()
+    assert "products.description" not in sql
+    assert "products.gallery" not in sql
+    assert "products.images" not in sql
+    assert "products.shop_name_chinese" in sql
+    assert "products.sub_subcategory" in sql
+
+
 def test_card_listing_select_omits_description_and_gallery():
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker

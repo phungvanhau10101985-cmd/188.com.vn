@@ -1231,6 +1231,21 @@ def _excel_str(row: Dict, *keys: str) -> str:
     return ""
 
 
+def _excel_origin(row: Dict[str, Any]) -> str:
+    """Xuất xứ theo link cào. Hàng 1688 ghi 1688, Taobao/Tmall ghi đúng sàn."""
+    origin = _clean_excel_text(row.get("origin"), max_len=100)
+    if origin:
+        return origin
+    link = _clean_excel_text(row.get("product_url") or row.get("link_default"), max_len=500).lower()
+    if "1688.com" in link:
+        return "1688"
+    if "tmall.com" in link:
+        return "tmall"
+    if "taobao.com" in link:
+        return "taobao"
+    return ""
+
+
 def _clean_excel_text(value: Any, *, max_len: Optional[int] = None) -> str:
     """Chuẩn hóa text từ Excel cho cột String: bỏ NaN/rỗng và cắt theo giới hạn DB."""
     if value is None:
@@ -1376,7 +1391,7 @@ def excel_row_to_product(row: Dict) -> Dict:
         product_data = {
             'product_id': product_id,
             'code': _clean_excel_text(row.get('sku'), max_len=100),
-            'origin': _clean_excel_text(row.get('origin'), max_len=100),
+            'origin': _excel_origin(row),
             'brand_name': _clean_excel_text(row.get('brand'), max_len=200),
             'name': product_name,
             'description': _clean_excel_text(row.get('pro_content')),
@@ -1495,7 +1510,7 @@ def product_to_excel_row(product: Product) -> Dict:
         excel_row = {
             'id': product.product_id or '',
             'sku': product.code or '',
-            'origin': '',
+            'origin': (product.origin or '').strip(),
             'brand': '',
             'name': product.name or '',
             'pro_content': product.description or '',

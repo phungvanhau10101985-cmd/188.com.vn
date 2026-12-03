@@ -815,7 +815,17 @@ def get_products_same_shop_as_recent_views(
 
     recent_product_ids = history_product_ids[:SAME_SHOP_RECENT_WINDOW]
 
-    history_products = db.query(Product).filter(Product.id.in_(history_product_ids)).all()
+    from app.services.storefront_card_listing import (
+        card_listing_query_options,
+        recommendation_scan_query_options,
+    )
+
+    history_products = (
+        db.query(Product)
+        .options(*recommendation_scan_query_options())
+        .filter(Product.id.in_(history_product_ids))
+        .all()
+    )
     product_by_id = {p.id: p for p in history_products}
     allowed_pairs: set[Tuple[str, str]] = set()
     shops_lower: set[str] = set()
@@ -863,7 +873,9 @@ def get_products_same_shop_as_recent_views(
 
     candidates = (
         apply_catalog_visibility_filter(
-            db.query(Product).filter(
+            db.query(Product)
+            .options(*recommendation_scan_query_options())
+            .filter(
                 or_(*pair_filters),
                 Product.is_active == True,  # noqa: E712
             )
@@ -907,6 +919,17 @@ def get_products_same_shop_as_recent_views(
         max_per_shop_overrides=max_per_shop_overrides,
         total_items=candidate_total,
     )
+    page_ids = [int(p.id) for p in page if getattr(p, "id", None) is not None]
+    if page_ids:
+        (
+            db.query(Product)
+            .options(*card_listing_query_options())
+            .filter(Product.id.in_(page_ids))
+            .populate_existing()
+            .all()
+        )
+        by_id = {int(p.id): p for p in page}
+        page = [by_id[pid] for pid in page_ids if pid in by_id]
     return page, total, seed
 
 

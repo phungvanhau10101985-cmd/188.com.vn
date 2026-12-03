@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 try:
@@ -63,6 +63,66 @@ def vision_pause_ready(
     if getattr(stamp, "tzinfo", None) is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
     return (now - stamp).total_seconds() >= wait_seconds
+
+
+AI_RETRY_MARK = "tự thử lại sau 1 giờ"
+_AI_RETRY_ADOPT_DAYS = 3
+
+
+def detach_retry_product(processed_ids, recent_results, failed_count):
+    """Bỏ SP vừa lỗi tạm khỏi danh sách đã xử lý để lần chạy lại làm đúng SP đó."""
+    processed = [str(item).strip() for item in (processed_ids or []) if str(item).strip()]
+    recent = list(recent_results or [])
+    failed = int(failed_count or 0)
+    pid = ""
+    last = recent[-1] if recent and isinstance(recent[-1], dict) else None
+    if last is not None and str(last.get("status") or "") == "failed":
+        pid = str(last.get("product_id") or "").strip()
+    if not pid or pid not in processed:
+        return processed, failed, ""
+    return [item for item in processed if item != pid], max(0, failed - 1), pid
+
+
+def adopt_ai_retry_error_jobs(db) -> int:
+    """Job Error cũ ghi 'tự thử lại sau 1 giờ' được mở lại thành chờ, rồi worker chạy khi API ok."""
+    from app.models.image_localization_job import ImageLocalizationJob
+    from app.models.product import Product
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=_AI_RETRY_ADOPT_DAYS)
+    rows = (
+        db.query(ImageLocalizationJob)
+        .filter(
+            ImageLocalizationJob.status == "error",
+            ImageLocalizationJob.cancel_requested.is_(False),
+            ImageLocalizationJob.message.contains(AI_RETRY_MARK),
+        )
+        .all()
+    )
+    changed = 0
+    for row in rows:
+        finished = row.finished_at
+        if finished is not None:
+            if finished.tzinfo is None:
+                finished = finished.replace(tzinfo=timezone.utc)
+            if finished < cutoff:
+                continue
+        processed, failed, pid = detach_retry_product(
+            row.processed_product_ids, row.recent_results, row.failed
+        )
+        if pid:
+            product = db.query(Product).filter(Product.product_id == pid).first()
+            if product is not None and (product.image_localization_status or "") == "failed":
+                product.image_localization_status = "pending"
+                product.image_localization_error = None
+            row.processed_product_ids = processed
+            row.failed = failed
+        row.status = "queued"
+        row.phase = "ai_wait"
+        row.finished_at = None
+        changed += 1
+    if changed:
+        db.commit()
+    return changed
 
 
 def should_abort_auto_resume(*, resume_count: int, max_resume: int) -> bool:
@@ -347,6 +407,12 @@ def _multiprocess_job_entry(job_id: str, payload_dict: dict, resume: bool) -> No
     except Exception:
         logger.exception("image localization subprocess job %s failed", job_id)
     finally:
+        try:
+            from app.services.ai_run_alert import flush_pending_ai_alerts
+
+            flush_pending_ai_alerts()
+        except Exception:
+            logger.exception("không gửi hết email cảnh báo AI trước khi job bản địa hóa thoát")
         _unregister_process(job_id)
         unmark_job_thread_running(job_id)
 
@@ -564,6 +630,7 @@ def resume_pending_jobs(run_job, payload_cls: type) -> None:
 
     db = SessionLocal()
     try:
+        adopt_ai_retry_error_jobs(db)
         rows = job_crud.list_resumable_jobs(db, limit=30)
     finally:
         db.close()
@@ -582,7 +649,7 @@ def resume_pending_jobs(run_job, payload_cls: type) -> None:
             detail,
         )
         for row in rows:
-            if _job_worker_alive(row.job_id):
+            if (row.phase or "") == "ai_wait" or _job_worker_alive(row.job_id):
                 continue
             db_wait = SessionLocal()
             try:
@@ -635,6 +702,12 @@ def resume_pending_jobs(run_job, payload_cls: type) -> None:
                 continue
             if (fresh.phase or "") == "counterfeit_check":
                 continue
+            waiting_on_ai = (fresh.phase or "") == "ai_wait"
+            if waiting_on_ai:
+                from app.services.ai_run_alert import ai_wait_still_blocked
+
+                if ai_wait_still_blocked(fresh.message or ""):
+                    continue
             select_fresh = job_awaits_product_selection(fresh)
             vision_resume = (fresh.phase or "").strip().lower() == "waiting_vision"
             if vision_resume and not vision_pause_ready(fresh.updated_at):
@@ -645,7 +718,8 @@ def resume_pending_jobs(run_job, payload_cls: type) -> None:
                 continue
             resume_n = int(fresh.resume_count or 0)
             if (
-                not vision_resume
+                not waiting_on_ai
+                and not vision_resume
                 and not select_fresh
                 and should_abort_auto_resume(resume_count=resume_n, max_resume=max_resume)
             ):
@@ -708,6 +782,16 @@ def resume_pending_jobs(run_job, payload_cls: type) -> None:
                             "status": "queued",
                             "phase": "queued",
                             "message": "Đang chọn sản phẩm chưa bản địa hóa…",
+                        },
+                    )
+                elif waiting_on_ai:
+                    job_crud.patch_job(
+                        db_patch,
+                        row.job_id,
+                        {
+                            "status": "queued",
+                            "phase": "queued",
+                            "message": "API gọi lại được — tiếp tục job…",
                         },
                     )
                 elif vision_resume:

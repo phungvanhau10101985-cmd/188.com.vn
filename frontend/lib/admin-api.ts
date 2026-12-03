@@ -545,6 +545,8 @@ export interface AdminProduct {
   is_active?: boolean;
   deposit_require?: boolean;
   description?: string;
+  /** Xuất xứ lúc cào. Hàng 1688 ghi `1688`. */
+  origin?: string | null;
   /** Link nguồn Excel `product_url` — dùng cho kiểm tra tồn 1688. */
   link_default?: string | null;
   /** Cache worker kiểm tra trang chi tiết 1688 (`unknown`, `queued`, …). */
@@ -2614,6 +2616,8 @@ export const adminProductAPI = {
   },
 };
 
+export type CounterfeitListStatus = 'unchecked' | 'checked' | 'clean' | 'flagged';
+
 export type AdminCounterfeitReportItem = {
   id: number;
   product_id: string;
@@ -2625,23 +2629,65 @@ export type AdminCounterfeitReportItem = {
   main_image: string;
   hits: string[];
   images: { url: string; hits: string[] }[];
+  checked?: boolean;
+  risk?: boolean;
+  in_batch?: boolean;
 };
 
 export type AdminCounterfeitReport = {
   total: number;
   page: number;
   page_size: number;
+  status?: CounterfeitListStatus;
   items: AdminCounterfeitReportItem[];
 };
 
+export type AdminCounterfeitCounts = {
+  total: number;
+  unchecked: number;
+  checked: number;
+  clean: number;
+  flagged: number;
+  batchable: number;
+};
+
+export type AdminCounterfeitBatch = {
+  queued: number;
+  running: boolean;
+  paused: boolean;
+  retry_at?: string;
+  building: { product_count: number; started_at: string } | null;
+  inflight: { name: string; product_count: number; submitted_at: string }[];
+  accepted?: boolean;
+  message?: string;
+};
+
+export type AdminCounterfeitOverview = {
+  counts: AdminCounterfeitCounts;
+  batch: AdminCounterfeitBatch;
+};
+
 export const adminCounterfeitReportAPI = {
-  list: (params: { page?: number; q?: string } = {}) => {
+  list: (params: { page?: number; q?: string; status?: CounterfeitListStatus } = {}) => {
     const sp = new URLSearchParams();
     sp.set('page', String(params.page || 1));
     sp.set('page_size', '50');
+    sp.set('status', params.status || 'flagged');
     if (params.q) sp.set('q', params.q);
     return fetchAdmin<AdminCounterfeitReport>(`/products/admin/counterfeit-report?${sp.toString()}`);
   },
+  overview: () =>
+    fetchAdmin<AdminCounterfeitOverview>('/products/admin/counterfeit-report/overview'),
+  sendBatch: () =>
+    fetchAdmin<AdminCounterfeitBatch>('/products/admin/counterfeit-report/batch', {
+      method: 'POST',
+      timeoutMs: 120000,
+    }),
+  deleteFlagged: (body: { product_ids?: string[]; all_flagged?: boolean; q?: string }) =>
+    fetchAdmin<{ deleted_count: number; error_count: number; errors: { product_id: string; detail: string }[] }>(
+      '/products/admin/counterfeit-report/delete',
+      { method: 'POST', body: JSON.stringify(body), timeoutMs: 180000 },
+    ),
   exportFile: (q = '') =>
     downloadAdminGetXlsx(
       `/products/admin/counterfeit-report/export?q=${encodeURIComponent(q)}`,

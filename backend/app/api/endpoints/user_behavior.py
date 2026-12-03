@@ -101,12 +101,18 @@ def _product_row_to_api_dict(product: Any, *, sale_state=None, db: Session | Non
 
 def _serialize_product_rows_for_api(db: Session, products: list, user: User | None = None) -> list[dict]:
     from app.services import sale_calendar as sale_calendar_svc
+    from app.services.product_image_visibility import apply_library_cover_to_payload
+    from app.services.storefront_card_listing import build_storefront_card_payload
     from app.services.warehouse_clearance import enrich_listing_product_payloads_batched
 
     sale_state = sale_calendar_svc.resolve_sale_calendar_state(db, user=user)
     pairs: list[tuple[Any, dict]] = []
     for product in products:
-        pairs.append((product, _product_row_to_api_dict(product, sale_state=sale_state, db=None)))
+        payload = build_storefront_card_payload(product)
+        apply_library_cover_to_payload(payload)
+        if sale_state is not None and not getattr(product, "is_warehouse_clearance", False):
+            sale_calendar_svc.enrich_product_payload_with_site_sale(payload, sale_state)
+        pairs.append((product, payload))
     enrich_listing_product_payloads_batched(db, pairs)
     from app.services.flash_sale import enrich_product_payloads_with_flash_sale
 
@@ -548,7 +554,13 @@ def get_home_feed_products(
         logger.exception("Failed to build personalized home feed")
         db.rollback()
         try:
-            base = db.query(ProductRow).filter(ProductRow.is_active == True)  # noqa: E712
+            from app.services.storefront_card_listing import card_listing_query_options
+
+            base = (
+                db.query(ProductRow)
+                .options(*card_listing_query_options())
+                .filter(ProductRow.is_active == True)  # noqa: E712
+            )
             products = (
                 base.order_by(ProductRow.purchases.desc().nullslast(), ProductRow.id)
                 .offset(sk)

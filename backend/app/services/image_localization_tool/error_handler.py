@@ -13,24 +13,6 @@ def _max_slow_waits_from_config() -> int:
         return 1
 
 
-def _notify_model_down(detail: str) -> None:
-    try:
-        from app.services.ai_run_alert import notify_ai_down
-
-        notify_ai_down("Google Vision", detail[:500])
-    except Exception:
-        pass
-
-
-def _mark_model_ok() -> None:
-    try:
-        from app.services.ai_run_alert import mark_ai_ok
-
-        mark_ai_ok("Google Vision")
-    except Exception:
-        pass
-
-
 class FatalDependencyError(RuntimeError):
     """A required paid dependency cannot recover by retrying this job."""
 
@@ -58,7 +40,8 @@ class ErrorHandler:
     Override số vòng chờ tối đa: OCR_SMART_RETRY_MAX_SLOW_WAITS (inject từ FastAPI qua IMAGE_LOCALIZATION_OCR_MAX_SLOW_WAITS).
     """
 
-    def __init__(self):
+    def __init__(self, service_name: str = "Google Vision"):
+        self.service_name = (service_name or "Google Vision").strip() or "Google Vision"
         self.fatal_errors = {
             "insufficient_balance": [
                 "insufficient", "balance", "insufficient_quota", "insufficient balance",
@@ -102,6 +85,22 @@ class ErrorHandler:
         }
         self.error_stats = {}
 
+    def _notify_model_down(self, detail: str) -> None:
+        try:
+            from app.services.ai_run_alert import notify_ai_down
+
+            notify_ai_down(self.service_name, (detail or "")[:500])
+        except Exception:
+            pass
+
+    def _mark_model_ok(self) -> None:
+        try:
+            from app.services.ai_run_alert import mark_ai_ok
+
+            mark_ai_ok(self.service_name)
+        except Exception:
+            pass
+
     def is_fatal_error(self, error_msg: str) -> Tuple[bool, str]:
         error_lower = (error_msg or "").lower()
         for error_type, keywords in self.fatal_errors.items():
@@ -118,7 +117,7 @@ class ErrorHandler:
         while True:
             try:
                 result = func(*args, **kwargs)
-                _mark_model_ok()
+                self._mark_model_ok()
                 return result
             except Exception as e:
                 from app.services.ai_run_alert import AiApiStopped
@@ -137,18 +136,20 @@ class ErrorHandler:
                 if is_transient_vision_denial(error_msg):
                     print(f"\n❌ Google Vision không chạy: {error_msg}")
                     print("🚫 Job dừng, không gọi tiếp.")
-                    _notify_model_down(error_msg)
+                    self._notify_model_down(error_msg)
                     raise FatalDependencyError(
                         "IMAGE_LOCALIZATION_FATAL_DEPENDENCY:vision_denied: "
-                        f"Google Vision không chạy. {error_msg}"
+                        f"{self.service_name} không chạy. {error_msg}"
                     ) from e
 
                 is_fatal, error_type = self.is_fatal_error(error_msg)
                 if is_fatal:
                     print(f"\n❌ LỖI FATAL ({error_type}): {error_msg}")
                     print("🚫 Chương trình buộc phải DỪNG LẠI.")
-                    _notify_model_down(error_msg)
-                    raise FatalDependencyError(f"IMAGE_LOCALIZATION_FATAL_DEPENDENCY:{error_type}: {error_msg}") from e
+                    self._notify_model_down(error_msg)
+                    raise FatalDependencyError(
+                        f"IMAGE_LOCALIZATION_FATAL_DEPENDENCY:{error_type}: {self.service_name}: {error_msg}"
+                    ) from e
 
                 if immediate_retry_count < max_immediate_retries:
                     immediate_retry_count += 1
@@ -158,11 +159,11 @@ class ErrorHandler:
                     continue
 
                 if max_slow and slow_rounds_completed >= max_slow:
-                    _notify_model_down(error_msg)
+                    self._notify_model_down(error_msg)
                     raise FatalDependencyError(
                         f"IMAGE_LOCALIZATION_FATAL_DEPENDENCY:retry_exhausted: "
-                        f"OCR/DeepSeek chờ đủ {max_slow} vòng ({long_wait_minutes} phút/vòng sau retry nhanh): {error_msg}. "
-                        "Kiểm tra Google Vision/DeepSeek API key, quota/billing/số dư và kết nối HTTPS rồi chạy lại."
+                        f"{self.service_name} chờ đủ {max_slow} vòng "
+                        f"({long_wait_minutes} phút/vòng sau retry nhanh): {error_msg}."
                     ) from e
 
                 slow_rounds_completed += 1

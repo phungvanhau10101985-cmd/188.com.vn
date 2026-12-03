@@ -4,8 +4,10 @@ from datetime import datetime, timedelta, timezone
 
 from types import SimpleNamespace
 
+from app.services.ai_run_alert import ai_wait_still_blocked, failure_should_auto_resume
 from app.services.image_localization_job_runtime import (
     cmdline_looks_like_imgloc_worker,
+    detach_retry_product,
     job_awaits_product_selection,
     job_updated_at_is_stalled,
     should_abort_auto_resume,
@@ -87,6 +89,37 @@ def test_abort_auto_resume_only_after_consecutive_empty_resumes():
     assert should_abort_auto_resume(resume_count=5, max_resume=6) is False
     assert should_abort_auto_resume(resume_count=6, max_resume=6) is True
     assert should_abort_auto_resume(resume_count=20, max_resume=0) is False
+
+
+def test_server_error_waits_for_retry_but_credit_and_ink_do_not():
+    server = 'HTTP 500 {"error":{"message":"The server had an error while processing your request."}}'
+    assert failure_should_auto_resume("other", server) is True
+    assert failure_should_auto_resume("credit", "You have no credits remaining.") is False
+    assert failure_should_auto_resume("other", "gpt_image_failed: mực loang") is False
+
+
+def test_detach_retry_product_puts_the_failed_one_back_in_queue():
+    processed, failed, pid = detach_retry_product(
+        ["a", "b"],
+        [{"product_id": "a", "status": "done"}, {"product_id": "b", "status": "failed"}],
+        1,
+    )
+    assert processed == ["a"]
+    assert failed == 0
+    assert pid == "b"
+
+
+def test_ai_wait_blocks_only_while_named_provider_is_paused(monkeypatch):
+    paused = {"openai": True}
+
+    monkeypatch.setattr(
+        "app.services.ai_run_alert.ai_is_paused",
+        lambda name="": bool(paused.get(name, False)),
+    )
+    message = "OpenAI GPT Image không gọi được. Job giữ tiến độ và tự chạy tiếp lúc 23:29 30/11."
+    assert ai_wait_still_blocked(message) is True
+    paused["openai"] = False
+    assert ai_wait_still_blocked(message) is False
 
 
 def test_stall_detection_uses_updated_at():

@@ -29,6 +29,9 @@ _BATCH_CHUNK = 400
 _MAX_INFLIGHT = 40
 _SWEEP_LIMIT = 2000
 _POLL_SECONDS = 180
+_STUCK_BUILD_SECONDS = 1800
+_STUCK_RESULT_SECONDS = 3600
+_STUCK_INFLIGHT_SECONDS = 25 * 3600
 _ALERT_MODEL = "gemini-3.8-flash"
 
 _PROMPT = (
@@ -179,6 +182,115 @@ def _response_text(line: Dict[str, Any]) -> str:
     return "\n".join(str(part.get("text") or "") for part in parts if isinstance(part, dict))
 
 
+def public_batch_status() -> Dict[str, Any]:
+    """Trạng thái batch trên đĩa. Không gọi Gemini."""
+    with _LOCK:
+        state = _load_state()
+    pending = state.get("pending") if isinstance(state.get("pending"), dict) else None
+    building = None
+    if isinstance(pending, dict) and pending.get("status") == "building" and not pending.get("name"):
+        ids = pending.get("product_ids") or []
+        building = {
+            "product_count": len(ids) if isinstance(ids, list) else 0,
+            "started_at": str(pending.get("started_at") or ""),
+        }
+    inflight: List[Dict[str, Any]] = []
+    for job in _named_inflight(state):
+        ids = job.get("sent_ids") or job.get("product_ids") or []
+        inflight.append(
+            {
+                "name": str(job.get("name") or ""),
+                "product_count": len(ids) if isinstance(ids, list) else 0,
+                "submitted_at": str(job.get("submitted_at") or ""),
+            }
+        )
+    queued = [str(item) for item in (state.get("queued_product_ids") or []) if str(item).strip()]
+    paused = False
+    retry_at = ""
+    try:
+        from app.services.ai_run_alert import ai_is_paused, ai_pause_retry_at
+
+        paused = bool(ai_is_paused("gemini"))
+        retry_at = ai_pause_retry_at("gemini") if paused else ""
+    except Exception:
+        paused = False
+    return {
+        "queued": len(queued),
+        "inflight": inflight,
+        "building": building,
+        "running": bool(inflight) or building is not None,
+        "paused": paused,
+        "retry_at": retry_at,
+    }
+
+
+def batch_busy_product_ids() -> set:
+    """Sản phẩm đang nằm trong hàng đợi hoặc batch đã gửi."""
+    with _LOCK:
+        state = _load_state()
+    busy = {str(item) for item in (state.get("queued_product_ids") or []) if str(item).strip()}
+    pending = state.get("pending")
+    if isinstance(pending, dict):
+        for item in pending.get("product_ids") or []:
+            token = str(item).strip()
+            if token:
+                busy.add(token)
+    for job in _named_inflight(state):
+        for item in job.get("sent_ids") or job.get("product_ids") or []:
+            token = str(item).strip()
+            if token:
+                busy.add(token)
+    return busy
+
+
+def forget_queued_products(product_ids: Iterable[str]) -> None:
+    """Bỏ sản phẩm đã xóa khỏi hàng đợi. Batch đã gửi Gemini thì giữ nguyên."""
+    drop = {str(item).strip() for item in product_ids if str(item).strip()}
+    if not drop:
+        return
+    with _LOCK:
+        state = _load_state()
+        state["queued_product_ids"] = [
+            item for item in (state.get("queued_product_ids") or []) if str(item) not in drop
+        ]
+        pending = state.get("pending")
+        if isinstance(pending, dict):
+            pending["product_ids"] = [
+                item for item in (pending.get("product_ids") or []) if str(item) not in drop
+            ]
+            state["pending"] = pending
+        waiting = dict(state.get("waiting_by_job") or {})
+        for job_id, ids in list(waiting.items()):
+            left = [str(item) for item in ids if str(item) not in drop]
+            if left:
+                waiting[job_id] = left
+            else:
+                waiting.pop(job_id, None)
+        state["waiting_by_job"] = waiting
+        _save_state(state)
+
+
+def request_admin_batch() -> Dict[str, Any]:
+    """Admin bấm gửi. Nút luôn gửi được, kể cả khi lần tự động đang nghỉ 1 giờ."""
+    _release_stuck()
+    sweep_unchecked_products()
+    with _LOCK:
+        state = _load_state()
+        queued = [str(item) for item in (state.get("queued_product_ids") or []) if str(item).strip()]
+        should_submit = _can_submit(state) and bool(queued)
+    if should_submit:
+        threading.Thread(target=submit_queued_batch, kwargs={"force": True}, daemon=True).start()
+    status = public_batch_status()
+    status["accepted"] = bool(should_submit)
+    if should_submit:
+        status["message"] = "Đã xếp sản phẩm chưa kiểm tra. Batch đang chạy, kết quả có thể về trong 24 giờ."
+    elif status.get("building") or status["running"]:
+        status["message"] = "Đã có batch đang chạy. File hoặc batch kẹt quá hạn thì hệ thống tự nhả."
+    else:
+        status["message"] = "Không còn sản phẩm đang bán, có ảnh, chưa kiểm tra để gửi."
+    return status
+
+
 def enqueue_products(product_ids: Iterable[str], *, resume_job_id: str = "") -> None:
     """Xếp sản phẩm để kiểm hàng giả trước khi bản địa hóa. Một file nếu chưa có batch."""
     ids = [str(item).strip() for item in product_ids if str(item).strip()]
@@ -279,48 +391,33 @@ def sweep_unchecked_products() -> None:
 
 
 def _stop_waiting_jobs(detail: str) -> None:
-    """Gemini không chạy: job bản địa hóa đang chờ kiểm phải dừng, không gọi tiếp."""
-    from app.crud import image_localization_job as job_crud
-    from app.db.session import SessionLocal
+    """Gemini không gửi thêm batch. Job bản địa hóa giữ sản phẩm đã sạch để chạy tiếp."""
+    logger.warning(
+        "counterfeit batch chưa gửi được (%s). Sản phẩm đã kiểm sạch vẫn được bản địa hóa.",
+        str(detail)[:300],
+    )
 
-    with _LOCK:
-        waiting = list((_load_state().get("waiting_by_job") or {}).keys())
-    if not waiting:
+
+def submit_queued_batch(force: bool = False) -> None:
+    from app.services.ai_run_alert import ai_is_paused, allow_paused_ai_write
+
+    if not force and ai_is_paused("gemini"):
+        logger.warning("counterfeit batch dừng: Gemini lỗi, tự gửi lại sau 1 giờ")
+        _stop_waiting_jobs("Gemini lỗi, tự gửi lại sau 1 giờ")
         return
-    db = SessionLocal()
+    bypass = allow_paused_ai_write() if force else None
+    if bypass is not None:
+        bypass.__enter__()
     try:
-        for job_id in waiting:
-            row = job_crud.get_job(db, str(job_id))
-            if row is None:
-                continue
-            status = (row.status or "").strip().lower()
-            if status in {"cancelled", "done", "error"} or (row.phase or "") != "counterfeit_check":
-                continue
-            job_crud.patch_job(
-                db,
-                str(job_id),
-                {
-                    "status": "error",
-                    "phase": "error",
-                    "message": f"Dừng job: Gemini không chạy. {str(detail)[:700]}",
-                    "finished_at": datetime.now(timezone.utc),
-                },
-            )
+        _submit_one_chunk()
     finally:
-        db.close()
-    with _LOCK:
-        state = _load_state()
-        state["waiting_by_job"] = {}
-        _save_state(state)
+        if bypass is not None:
+            bypass.__exit__(None, None, None)
 
 
-def submit_queued_batch() -> None:
-    from app.services.ai_run_alert import AiApiStopped, ai_is_paused
+def _submit_one_chunk() -> None:
+    from app.services.ai_run_alert import AiApiStopped
 
-    if ai_is_paused("gemini"):
-        logger.warning("counterfeit batch dừng: Gemini chưa chạy lại")
-        _stop_waiting_jobs("Gemini chưa chạy lại")
-        return
     with _LOCK:
         state = _load_state()
         if not _can_submit(state):
@@ -387,6 +484,93 @@ def _drop_inflight(name: str) -> None:
         _save_state(state)
 
 
+def _age_seconds(raw: Any, now: datetime) -> Optional[float]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        started = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return (now - started).total_seconds()
+
+
+def _prepend_queued(state: Dict[str, Any], product_ids: Iterable[str]) -> None:
+    queued = [str(item) for item in (state.get("queued_product_ids") or []) if str(item).strip()]
+    seen = set(queued)
+    front: List[str] = []
+    for item in product_ids:
+        token = str(item).strip()
+        if token and token not in seen:
+            front.append(token)
+            seen.add(token)
+    state["queued_product_ids"] = front + queued
+
+
+def _release_stuck() -> None:
+    """Nhả file đang dựng quá 30 phút, batch quá 25 giờ, hoặc không đọc được kết quả quá 1 giờ."""
+    now = datetime.now(timezone.utc)
+    with _LOCK:
+        state = _load_state()
+        changed = False
+        pending = state.get("pending")
+        if isinstance(pending, dict) and pending.get("status") == "building" and not pending.get("name"):
+            age = _age_seconds(pending.get("started_at"), now)
+            if age is None or age >= _STUCK_BUILD_SECONDS:
+                _prepend_queued(state, pending.get("product_ids") or [])
+                state["pending"] = None
+                changed = True
+                logger.warning("counterfeit batch nhả file đang dựng vì kẹt")
+        kept: List[Dict[str, Any]] = []
+        returned: List[str] = []
+        for job in state.get("inflight") or []:
+            if not isinstance(job, dict):
+                continue
+            age = _age_seconds(job.get("submitted_at"), now)
+            failed_age = _age_seconds(job.get("result_failed_at"), now) if job.get("result_failed_at") else None
+            stuck = (age is not None and age >= _STUCK_INFLIGHT_SECONDS) or (
+                failed_age is not None and failed_age >= _STUCK_RESULT_SECONDS
+            )
+            if stuck:
+                returned.extend(job.get("sent_ids") or job.get("product_ids") or [])
+                changed = True
+                logger.warning("counterfeit batch nhả %s vì kẹt", job.get("name"))
+                continue
+            kept.append(job)
+        if not changed:
+            return
+        state["inflight"] = kept
+        _prepend_queued(state, returned)
+        _save_state(state)
+
+
+def _note_result_failure(name: str) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    with _LOCK:
+        state = _load_state()
+        changed = False
+        for job in state.get("inflight") or []:
+            if isinstance(job, dict) and str(job.get("name") or "") == name and not job.get("result_failed_at"):
+                job["result_failed_at"] = now
+                changed = True
+        if changed:
+            _save_state(state)
+
+
+def _clear_result_failure(name: str) -> None:
+    with _LOCK:
+        state = _load_state()
+        changed = False
+        for job in state.get("inflight") or []:
+            if isinstance(job, dict) and str(job.get("name") or "") == name and job.get("result_failed_at"):
+                job.pop("result_failed_at", None)
+                changed = True
+        if changed:
+            _save_state(state)
+
+
 def _poll_one_batch(job: Dict[str, Any]) -> None:
     name = str(job.get("name") or "")
     if not name:
@@ -395,9 +579,13 @@ def _poll_one_batch(job: Dict[str, Any]) -> None:
         body = _get_batch(name)
     except Exception:
         logger.warning("counterfeit gemini batch: chưa đọc được trạng thái %s", name, exc_info=True)
+        _note_result_failure(name)
         return
     status = _batch_status(body)
-    if status in {"running", "pending", "unknown"}:
+    if status in {"running", "pending"}:
+        _clear_result_failure(name)
+        return
+    if status == "unknown":
         return
     if status == "failed":
         logger.warning("counterfeit gemini batch lỗi %s: %s", name, str(body)[:400])
@@ -411,6 +599,7 @@ def _poll_one_batch(job: Dict[str, Any]) -> None:
         checked = _apply_output(output)
     except Exception:
         logger.exception("counterfeit gemini batch: không đọc được kết quả %s", name)
+        _note_result_failure(name)
         return
     sent = [str(item) for item in (job.get("sent_ids") or [])]
     _drop_inflight(name)
@@ -419,29 +608,16 @@ def _poll_one_batch(job: Dict[str, Any]) -> None:
 
 
 def poll_pending_batch() -> None:
+    _release_stuck()
     with _LOCK:
         state = _load_state()
-        pending = state.get("pending")
         jobs = list(_named_inflight(state))
-    if isinstance(pending, dict) and pending.get("status") == "building" and not pending.get("name"):
-        started = str(pending.get("started_at") or "")
-        try:
-            age = datetime.now(timezone.utc) - datetime.fromisoformat(started)
-        except ValueError:
-            age = None
-        if age is not None and age.total_seconds() >= 1800:
-            _clear_pending_keep_queue()
-            with _LOCK:
-                fresh = _load_state()
-                ids = [str(item) for item in (pending.get("product_ids") or [])]
-                queued = list(fresh.get("queued_product_ids") or [])
-                fresh["queued_product_ids"] = ids + [item for item in queued if item not in set(ids)]
-                _save_state(fresh)
     for job in jobs:
         _poll_one_batch(job)
     sweep_unchecked_products()
     if _load_state().get("queued_product_ids"):
         submit_queued_batch()
+    nudge_ready_localization_jobs()
 
 
 def _requeue_ids(product_ids: List[str]) -> None:
@@ -461,6 +637,7 @@ def _requeue_ids(product_ids: List[str]) -> None:
 
 
 def _release_screened(product_ids: List[str]) -> List[str]:
+    """Bỏ id đã có kết quả khỏi hàng chờ. Job được mở lại dù còn sản phẩm chưa kiểm."""
     done = {str(item).strip() for item in product_ids if str(item).strip()}
     if not done:
         return []
@@ -469,15 +646,49 @@ def _release_screened(product_ids: List[str]) -> List[str]:
         state = _load_state()
         waiting = dict(state.get("waiting_by_job") or {})
         for job_id, ids in list(waiting.items()):
-            left = [str(item) for item in ids if str(item) not in done]
+            current = [str(item) for item in ids]
+            left = [item for item in current if item not in done]
+            if len(left) == len(current):
+                continue
+            ready.append(str(job_id))
             if left:
                 waiting[job_id] = left
             else:
                 waiting.pop(job_id, None)
-                ready.append(str(job_id))
         state["waiting_by_job"] = waiting
         _save_state(state)
     return ready
+
+
+def nudge_ready_localization_jobs() -> None:
+    """Job đang chờ kiểm: sản phẩm đã có cờ sạch hoặc cờ hàng giả thì cho chạy tiếp."""
+    from app.crud import image_localization_job as job_crud
+    from app.db.session import SessionLocal
+
+    db = SessionLocal()
+    reopen: List[str] = []
+    try:
+        for row in job_crud.list_resumable_jobs(db, limit=30):
+            if (row.phase or "") != "counterfeit_check":
+                continue
+            processed = {str(item).strip() for item in (row.processed_product_ids or []) if str(item).strip()}
+            remaining = [
+                str(item).strip()
+                for item in (row.queue_product_ids or [])
+                if str(item).strip() and str(item).strip() not in processed
+            ]
+            if not remaining:
+                reopen.append(str(row.job_id))
+                continue
+            blocked, ready, _waiting = split_localization_ids(db, remaining)
+            if blocked or ready:
+                reopen.append(str(row.job_id))
+    except Exception:
+        logger.exception("counterfeit gemini batch: không mở được job bản địa hóa đã kiểm sạch")
+        return
+    finally:
+        db.close()
+    _open_ready_jobs(reopen)
 
 
 def _open_ready_jobs(job_ids: List[str]) -> None:
@@ -584,18 +795,32 @@ def _batch_status(body: Dict[str, Any]) -> str:
 
 
 def _find_output_file(node: Any) -> str:
+    """File kết quả do Gemini sinh. inputConfig.fileName là file JSONL đã upload, không tải được."""
+    found = _find_file_value(node, ("responsesFile", "responses_file"))
+    if found:
+        return found
+    return _find_file_value(
+        node,
+        ("fileName", "file_name", "file"),
+        skip=("inputConfig", "input_config"),
+    )
+
+
+def _find_file_value(node: Any, keys: tuple, skip: tuple = ()) -> str:
     if isinstance(node, dict):
-        for key in ("responsesFile", "responses_file", "fileName", "file_name", "file"):
+        for key in keys:
             value = node.get(key)
             if isinstance(value, str) and value.startswith("files/"):
                 return value
-        for value in node.values():
-            found = _find_output_file(value)
+        for key, value in node.items():
+            if key in skip:
+                continue
+            found = _find_file_value(value, keys, skip)
             if found:
                 return found
     elif isinstance(node, list):
         for value in node:
-            found = _find_output_file(value)
+            found = _find_file_value(value, keys, skip)
             if found:
                 return found
     return ""
@@ -672,7 +897,9 @@ def _download_output(body: Dict[str, Any]) -> str:
         params={"alt": "media"},
         timeout=180,
     )
-    response.raise_for_status()
+    if response.status_code >= 400:
+        detail = (response.text or "").replace("\n", " ")[:300]
+        raise RuntimeError(f"Tải {file_name} lỗi HTTP {response.status_code}: {detail}")
     return response.text
 
 
