@@ -31,6 +31,10 @@ def _pg_connect_options() -> str:
     stmt_sec = int(getattr(settings, "DATABASE_STATEMENT_TIMEOUT_SECONDS", 0) or 0)
     if stmt_sec > 0:
         parts.append(f"-c statement_timeout={max(10, stmt_sec)}s")
+    # JIT Postgres biên dịch ~1.3s mỗi query listing có cost ước lượng cao (home-feed, facets)
+    # trong khi thực thi chỉ vài giây — với tải storefront JIT làm chậm hơn. Tắt mặc định.
+    if not bool(getattr(settings, "DATABASE_ENABLE_JIT", False)):
+        parts.append("-c jit=off")
     return " ".join(parts)
 
 

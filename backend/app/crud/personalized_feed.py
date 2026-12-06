@@ -62,18 +62,43 @@ def _signal_ids_for_guest(db: Session, guest_session_id: str) -> List[int]:
     return _merge_signal_product_ids(view_ids, fav_ids)
 
 
-def _fallback_popularity(db: Session, skip: int, limit: int) -> Tuple[List[Product], int, bool]:
+# Thứ tự «phổ biến» giống nhau cho mọi khách chưa có tín hiệu — query quét ~50k SP (~2–4s),
+# nên cache danh sách id theo trang; tải lại SP theo PK (rẻ) để giá/tồn vẫn mới.
+_POPULARITY_IDS_TTL_SEC = 120
+
+
+def _popularity_page_ids(db: Session, skip: int, limit: int) -> List[int]:
     from app.services.warehouse_clearance import apply_catalog_visibility_filter
 
-    base = apply_catalog_visibility_filter(db.query(Product).filter(Product.is_active == True))  # noqa: E712
-    products = (
-        base.options(*card_listing_query_options())
-        .populate_existing()
-        .order_by(Product.purchases.desc().nullslast(), Product.id)
+    base = apply_catalog_visibility_filter(db.query(Product.id).filter(Product.is_active == True))  # noqa: E712
+    rows = (
+        base.order_by(Product.purchases.desc().nullslast(), Product.id)
         .offset(skip)
         .limit(limit)
         .all()
     )
+    return [int(r[0]) for r in rows]
+
+
+def _fallback_popularity(db: Session, skip: int, limit: int) -> Tuple[List[Product], int, bool]:
+    from app.utils.ttl_cache import cache as ttl_cache
+
+    ids: List[int] = ttl_cache.get_or_fetch(
+        f"home_feed_popularity_ids:{int(skip)}:{int(limit)}",
+        _POPULARITY_IDS_TTL_SEC,
+        lambda: _popularity_page_ids(db, skip, limit),
+    )
+    if not ids:
+        return [], -1, False
+    loaded = (
+        db.query(Product)
+        .options(*card_listing_query_options())
+        .populate_existing()
+        .filter(Product.id.in_(ids), Product.is_active == True)  # noqa: E712
+        .all()
+    )
+    by_id = {p.id: p for p in loaded}
+    products = [by_id[i] for i in ids if i in by_id]
     # Không COUNT(*) toàn catalog — tránh giữ transaction lâu khi pool DB đầy (trang chủ / home-feed).
     total = -1
     return products, total, False

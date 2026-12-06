@@ -17,6 +17,7 @@ import math
 import logging
 import json
 import copy
+import functools
 import time
 import threading
 from datetime import datetime, timezone
@@ -3418,7 +3419,12 @@ _FASHION_STYLE_TAGS = _APPAREL_ONLY_STYLE_TAGS | frozenset({"Cổ cao"})
 
 
 def _canonical_size_label(raw: Any) -> str:
-    t = re.sub(r"\s+", " ", str(raw or "")).strip()
+    return _canonical_size_label_str(str(raw or ""))
+
+
+@functools.lru_cache(maxsize=8192)
+def _canonical_size_label_str(raw: str) -> str:
+    t = re.sub(r"\s+", " ", raw).strip()
     if not t or t.lower() in ("nan", "none", "null"):
         return ""
 
@@ -3447,18 +3453,56 @@ def _canonical_size_label(raw: Any) -> str:
     return str(int(value)) if value == int(value) else str(value).rstrip("0").rstrip(".")
 
 
+def _word_boundary_pattern(needle_no_accents: str) -> "re.Pattern[str]":
+    return re.compile(rf"(^|[^a-z0-9]){re.escape(needle_no_accents)}([^a-z0-9]|$)")
+
+
+@functools.lru_cache(maxsize=1)
+def _canonical_color_patterns() -> Tuple[Tuple["re.Pattern[str]", str], ...]:
+    return tuple(
+        (_word_boundary_pattern(remove_vietnamese_accents(hint.lower())), label)
+        for hint, label in _CANONICAL_COLOR_HINTS
+    )
+
+
 def _canonical_color_label(raw: Any) -> str:
-    t = re.sub(r"\s+", " ", str(raw or "")).strip()
+    return _canonical_color_label_str(str(raw or ""))
+
+
+@functools.lru_cache(maxsize=8192)
+def _canonical_color_label_str(raw: str) -> str:
+    t = re.sub(r"\s+", " ", raw).strip()
     if not t or t.lower() in ("nan", "none", "null"):
         return ""
     # Bỏ mã đầu dòng/SKU thường gặp: "2825 Màu Đen" -> "Màu Đen".
     t = re.sub(r"^[A-Za-z]?\d+[A-Za-z0-9_-]*\s+", "", t).strip()
     t_norm = remove_vietnamese_accents(t.lower())
-    for hint, label in _CANONICAL_COLOR_HINTS:
-        needle = remove_vietnamese_accents(hint.lower())
-        if re.search(rf"(^|[^a-z0-9]){re.escape(needle)}([^a-z0-9]|$)", t_norm):
+    for pattern, label in _canonical_color_patterns():
+        if pattern.search(t_norm):
             return label
     return ""
+
+
+@functools.lru_cache(maxsize=1)
+def _name_color_needles() -> Tuple[Tuple[str, str], ...]:
+    """(needle không dấu, nhãn màu chuẩn) cho gợi ý màu theo tên SP — tính một lần."""
+    out: List[Tuple[str, str]] = []
+    for hint in _NAME_COLOR_HINTS_ORDERED:
+        needle = remove_vietnamese_accents(hint.lower())
+        if len(needle) < 2:
+            continue
+        lab = _canonical_color_label(hint)
+        if lab:
+            out.append((needle, lab))
+    return tuple(out)
+
+
+@functools.lru_cache(maxsize=1)
+def _style_tag_patterns() -> Tuple[Tuple[str, Tuple["re.Pattern[str]", ...]], ...]:
+    return tuple(
+        (label, tuple(_word_boundary_pattern(remove_vietnamese_accents(a.lower())) for a in aliases))
+        for label, aliases in _STYLE_TAG_ALIASES.items()
+    )
 
 
 def _text_for_style_tags(*values: Any) -> str:
@@ -3481,10 +3525,9 @@ def style_tags_from_product_row(*values: Any) -> Set[str]:
     out: Set[str] = set()
     if not text:
         return out
-    for label, aliases in _STYLE_TAG_ALIASES.items():
-        for alias in aliases:
-            needle = remove_vietnamese_accents(alias.lower())
-            if re.search(rf"(^|[^a-z0-9]){re.escape(needle)}([^a-z0-9]|$)", text):
+    for label, patterns in _style_tag_patterns():
+        for pattern in patterns:
+            if pattern.search(text):
                 out.add(label)
                 break
     return out
@@ -3559,12 +3602,9 @@ def color_labels_from_product_row(
                 out.add(lab)
     nm = name or ""
     nn = remove_vietnamese_accents(nm.lower())
-    for hint in _NAME_COLOR_HINTS_ORDERED:
-        needle = remove_vietnamese_accents(hint.lower())
-        if len(needle) >= 2 and needle in nn:
-            lab = _canonical_color_label(hint)
-            if lab:
-                out.add(lab)
+    for needle, lab in _name_color_needles():
+        if needle in nn:
+            out.add(lab)
     return out
 
 
@@ -3893,7 +3933,8 @@ def _facet_listing_dimensions_present(
     return False
 
 
-def _aggregate_product_facet_rows(rows) -> Dict[str, Any]:
+def _aggregate_product_facet_rows(rows, *, include_style_tags: bool = True) -> Dict[str, Any]:
+    """include_style_tags=False khi caller tự đếm tag (build_dependent_product_facets) — bỏ quét regex thừa."""
     sizes_acc: Set[str] = set()
     colors_acc: Set[str] = set()
     style_tags_acc: Set[str] = set()
@@ -3904,7 +3945,7 @@ def _aggregate_product_facet_rows(rows) -> Dict[str, Any]:
             sizes_acc.add(sz)
         for lab in color_labels_from_product_row(name, color_col, colors_val):
             colors_acc.add(lab)
-        if len(row) > 5:
+        if include_style_tags and len(row) > 5:
             for tag in style_tags_from_product_row(name, *row[5:]):
                 style_tags_acc.add(tag)
         try:
@@ -4014,13 +4055,19 @@ def _facet_style_tags_from_rows(
     """
     counts: Dict[str, int] = {}
     labels = allowed_labels if allowed_labels is not None else set(_STYLE_TAG_ALIASES.keys())
+    label_aliases = [
+        (label, [a for a in (str(x).strip().lower() for x in _STYLE_TAG_ALIASES.get(label, [label])) if a])
+        for label in labels
+    ]
     for row in rows:
         if not row or len(row) < 5:
             continue
         name = row[3]
         tail = row[5:] if len(row) > 5 else ()
-        for label in labels:
-            if _facet_row_matches_style_tag(name, tail, label):
+        # Dựng chuỗi tìm một lần mỗi hàng (trước đây json.dumps lại cho từng nhãn).
+        text = _style_tag_search_text_from_facet_row(name, tail)
+        for label, aliases in label_aliases:
+            if any(a in text for a in aliases):
                 counts[label] = counts.get(label, 0) + 1
     valid = [lab for lab, cnt in counts.items() if cnt >= min_count]
     return sorted(valid, key=lambda x: (_STYLE_TAG_ORDER.get(x, 999), x.lower()))
@@ -4110,7 +4157,7 @@ def build_dependent_product_facets(
 
     if not has_dependent_filters:
         rows = query.with_entities(*facet_columns).all()
-        facets = _aggregate_product_facet_rows(rows)
+        facets = _aggregate_product_facet_rows(rows, include_style_tags=False)
         style_tags = _facet_style_tags_from_rows(rows, allowed_labels=style_allowed)
         return {
             "sizes": facets["sizes"],
@@ -4130,7 +4177,7 @@ def build_dependent_product_facets(
         size_query = apply_product_style_tag_filter(size_query, filter_style_tag)
     size_query = _apply_product_price_filters(size_query, min_price, max_price)
     size_rows = size_query.with_entities(*facet_columns).all()
-    size_facets = _aggregate_product_facet_rows(size_rows)
+    size_facets = _aggregate_product_facet_rows(size_rows, include_style_tags=False)
 
     color_query = query
     if filter_size:
@@ -4139,7 +4186,7 @@ def build_dependent_product_facets(
         color_query = apply_product_style_tag_filter(color_query, filter_style_tag)
     color_query = _apply_product_price_filters(color_query, min_price, max_price)
     color_rows = color_query.with_entities(*facet_columns).all()
-    color_facets = _aggregate_product_facet_rows(color_rows)
+    color_facets = _aggregate_product_facet_rows(color_rows, include_style_tags=False)
 
     price_query = query
     if filter_size:
@@ -4149,7 +4196,7 @@ def build_dependent_product_facets(
     if filter_style_tag:
         price_query = apply_product_style_tag_filter(price_query, filter_style_tag)
     price_rows = price_query.with_entities(*facet_columns).all()
-    price_facets = _aggregate_product_facet_rows(price_rows)
+    price_facets = _aggregate_product_facet_rows(price_rows, include_style_tags=False)
 
     return {
         "sizes": size_facets["sizes"],

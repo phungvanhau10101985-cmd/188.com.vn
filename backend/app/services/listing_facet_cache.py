@@ -467,7 +467,63 @@ def try_read_cached_listing_facets(db: Session, **listing_kwargs) -> Optional[Di
     )
     if not scope:
         return None
-    return try_get_cached_facets(db, scope[0], scope[1])
+    # Stale-while-revalidate: bản cũ vẫn đúng gần hết — trả ngay, tính lại ở nền.
+    # Trước đây stale => tính đồng bộ (danh mục lớn hàng chục giây), khách bỏ đi trước khi lưu
+    # nên cache kẹt stale mãi và mỗi lượt xem lại đốt một worker.
+    cached = try_get_cached_facets(db, scope[0], scope[1], allow_stale=True)
+    if cached is not None:
+        row = facet_cache_crud.get_by_scope(db, scope[0], scope[1])
+        if row is not None and row.is_stale:
+            _schedule_listing_facet_refresh(scope[0], scope[1], listing_kwargs)
+    return cached
+
+
+def _schedule_listing_facet_refresh(scope_type: str, scope_key: str, listing_kwargs: Dict[str, Any]) -> None:
+    """Rebuild một scope danh mục / từ khóa ở nền, mỗi scope tối đa một luồng mỗi process."""
+    refresh_key = f"{scope_type}:{scope_key}"
+    with _FACET_REFRESH_LOCK:
+        if refresh_key in _FACET_REFRESHING:
+            return
+        _FACET_REFRESHING.add(refresh_key)
+
+    category = listing_kwargs.get("category")
+    subcategory = listing_kwargs.get("subcategory")
+    sub_subcategory = listing_kwargs.get("sub_subcategory")
+    q = listing_kwargs.get("q")
+
+    def _run() -> None:
+        from app.db.session import SessionLocal
+
+        db = SessionLocal()
+        try:
+            if scope_type == SCOPE_SEARCH_Q:
+                rebuild_search_scope(db, q or scope_key)
+            else:
+                rebuild_category_scope(
+                    db,
+                    category=category,
+                    subcategory=subcategory,
+                    sub_subcategory=sub_subcategory,
+                )
+            try:
+                from app.core import redis_cache
+
+                if redis_cache.is_enabled():
+                    redis_cache.delete(redis_cache.facet_cache_key(scope_type, scope_key))
+            except Exception:
+                pass
+        except Exception:
+            logger.warning("listing facet refresh failed scope=%s", refresh_key, exc_info=True)
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        finally:
+            db.close()
+            with _FACET_REFRESH_LOCK:
+                _FACET_REFRESHING.discard(refresh_key)
+
+    threading.Thread(target=_run, name=f"facet-refresh-{refresh_key[:24]}", daemon=True).start()
 
 
 def _seo_cluster_facet_row_is_stale(db: Session, slug_norm: str) -> bool:
