@@ -677,6 +677,34 @@ def _parse_traced_at_date(value: Any) -> Optional[date]:
     return None
 
 
+def _event_is_delivered(description: str) -> bool:
+    text = (description or "").lower()
+    if "phát hoàn" in text or "chuyển hoàn" in text:
+        return False
+    compact = text.replace(" ", "")
+    if "phát thành công" in text or "delivered successfully" in text:
+        return True
+    if "[cod]đãthutiền" in compact or "đãthutiềnbưutá" in compact:
+        return True
+    return False
+
+
+def _delivered_date_from_ems_events(events: Any) -> Optional[date]:
+    """Ngày phát sớm nhất trên hành trình EMS."""
+    if not isinstance(events, list):
+        return None
+    found: list[date] = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        if not _event_is_delivered(str(event.get("description") or "")):
+            continue
+        parsed = _parse_traced_at_date(event.get("traced_at"))
+        if parsed is not None:
+            found.append(parsed)
+    return min(found) if found else None
+
+
 def _merge_cod_paid_from_ems_tracking(result: dict[str, Any], ems: dict[str, Any]) -> None:
     """Không ghi cod_paid_* từ hành trình EMS — chỉ file đối soát COD quyết định EMS trả shop.
 
@@ -1043,6 +1071,9 @@ def process_ems_import_row(
         result["ems_reference_code"] = ems.get("reference_code") or reference_code
         result["ems_status"] = ems_status
         result["ems_phase"] = ems_phase
+        delivered_on = _delivered_date_from_ems_events(ems.get("events"))
+        if delivered_on is not None:
+            result["ems_delivered_at"] = delivered_on.isoformat()
         _merge_cod_paid_from_ems_tracking(result, ems)
     else:
         ems_status = ""
@@ -1236,7 +1267,9 @@ def _record_to_dict(record: EmsShippingRecord) -> dict[str, Any]:
     if not is_cod_settlement_paid(settlement):
         cod_paid_amount = None
         cod_paid_date = None
-    return _apply_return_to_shop_fields(
+    from app.services.shipping_operations import cod_manual_review_meta
+
+    row = _apply_return_to_shop_fields(
         {
             "id": record.id,
             "row_number": record.excel_row_number or 0,
@@ -1259,6 +1292,9 @@ def _record_to_dict(record: EmsShippingRecord) -> dict[str, Any]:
             "cod_paid_date": cod_paid_date,
             "cod_settlement_status": record.cod_settlement_status,
             "cod_settlement_message": record.cod_settlement_message,
+            "cod_unpaid_reason": (record.cod_unpaid_reason or "").strip() or None,
+            "ems_delivered_at": _isoformat_value(record.ems_delivered_at),
+            "cod_manual_confirmed_at": _isoformat_value(record.cod_manual_confirmed_at),
             "freight_amount": int(record.freight_amount) if record.freight_amount is not None else None,
             "freight_settled_at": _isoformat_value(record.freight_settled_at),
             "freight_settlement_status": record.freight_settlement_status,
@@ -1270,6 +1306,8 @@ def _record_to_dict(record: EmsShippingRecord) -> dict[str, Any]:
             "order_sync_message": "",
         }
     )
+    row.update(cod_manual_review_meta(record))
+    return row
 
 
 def _result_has_ems_tracking_payload(result: dict[str, Any]) -> bool:
@@ -1365,7 +1403,7 @@ def _upsert_record(
     cod = result.get("cod_amount")
     record.cod_amount = int(cod) if cod is not None else None
     settlement = (record.cod_settlement_status or "").strip().lower()
-    # COD EMS trả shop — file đối soát khớp, hoặc shop đã xác nhận trả đủ.
+    # COD EMS trả shop — file đối soát khớp, xác nhận trả đủ, hoặc duyệt thủ công.
     if not is_cod_settlement_paid(settlement):
         record.cod_paid_amount = None
         record.cod_paid_date = None
@@ -1377,6 +1415,15 @@ def _upsert_record(
 
     clear_inherited_shop_return_stamp(record)
     _apply_return_to_shop_on_record(record)
+    delivered_raw = result.get("ems_delivered_at")
+    if delivered_raw:
+        parsed_delivered = _parse_traced_at_date(delivered_raw)
+        if parsed_delivered is not None:
+            current_delivered = getattr(record, "ems_delivered_at", None)
+            if isinstance(current_delivered, datetime):
+                current_delivered = current_delivered.date()
+            if current_delivered is None or parsed_delivered < current_delivered:
+                record.ems_delivered_at = parsed_delivered
     db.flush()
     return record, created
 

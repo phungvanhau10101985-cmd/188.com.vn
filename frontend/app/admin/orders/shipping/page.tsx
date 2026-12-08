@@ -77,6 +77,7 @@ const TIMELINE_BUCKET_LABELS: Record<OpsBucketKey, string> = {
   cod_in_transit_unpaid: 'COD đang giao · chưa trả',
   cod_delivered_unpaid: 'Giao OK · EMS chưa trả COD',
   cod_paid: 'COD EMS trả shop',
+  cod_manual_confirmed: 'Đơn duyệt thủ công đã trả COD',
   cod_received_in_period: 'COD nhận trong kỳ',
   cod_returned_unpaid: 'COD hoàn · chưa trả',
   cod_pending_unpaid: 'COD chưa rõ trạng thái',
@@ -338,6 +339,8 @@ const SYNC_BADGE: Record<string, string> = {
 
 const COD_RECONCILE_LABELS: Record<string, string> = {
   matched: 'Khớp tiền',
+  confirmed_full: 'Đã xác nhận trả đủ',
+  manual_confirmed: 'Duyệt thủ công',
   amount_mismatch: 'Lệch tiền',
   record_not_found: 'Không có trong DB',
   parse_error: 'Lỗi dữ liệu',
@@ -346,6 +349,7 @@ const COD_RECONCILE_LABELS: Record<string, string> = {
 const COD_RECONCILE_BADGE: Record<string, string> = {
   matched: 'bg-emerald-100 text-emerald-800 border-emerald-200',
   confirmed_full: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+  manual_confirmed: 'bg-amber-100 text-amber-950 border-amber-300',
   amount_mismatch: 'bg-amber-100 text-amber-900 border-amber-200',
   record_not_found: 'bg-red-100 text-red-800 border-red-200',
   parse_error: 'bg-gray-100 text-gray-800 border-gray-200',
@@ -391,7 +395,14 @@ function formatCodAmount(amount: number | null | undefined): string {
 
 function isCodPaidStatus(status: string | null | undefined): boolean {
   const key = (status || '').trim().toLowerCase();
-  return key === 'matched' || key === 'confirmed_full';
+  return key === 'matched' || key === 'confirmed_full' || key === 'manual_confirmed';
+}
+
+function isManualCodConfirmed(row: EmsShippingImportRow): boolean {
+  return (
+    Boolean(row.cod_manual_confirmed_at) ||
+    (row.cod_settlement_status || '').trim().toLowerCase() === 'manual_confirmed'
+  );
 }
 
 function isCodMismatchStatus(status: string | null | undefined): boolean {
@@ -401,6 +412,7 @@ function isCodMismatchStatus(status: string | null | undefined): boolean {
 function codRecordStatusLabel(status: string | null | undefined): string {
   if (isCodMismatchStatus(status)) return 'Đã đối soát nhưng lệch';
   if ((status || '').trim().toLowerCase() === 'confirmed_full') return 'Đã xác nhận trả đủ';
+  if ((status || '').trim().toLowerCase() === 'manual_confirmed') return 'Duyệt thủ công';
   return COD_RECONCILE_LABELS[status || ''] || status || '';
 }
 
@@ -426,6 +438,9 @@ function formatCodPaidDisplay(row: EmsShippingImportRow): ReactNode {
       ) : null}
       {(row.cod_settlement_status || '').trim().toLowerCase() === 'confirmed_full' ? (
         <span className="block text-xs text-emerald-700 mt-0.5 font-medium">Đã xác nhận trả đủ</span>
+      ) : null}
+      {isManualCodConfirmed(row) ? (
+        <span className="block text-xs text-amber-800 mt-0.5 font-medium">Duyệt thủ công</span>
       ) : null}
     </>
   );
@@ -868,22 +883,126 @@ function DetailField({ label, children }: { label: string; children: ReactNode }
   );
 }
 
+function CodUnpaidNoteEditor({
+  row,
+  onSaved,
+  onConfirm,
+}: {
+  row: EmsShippingImportRow;
+  onSaved: (row: EmsShippingImportRow) => void;
+  onConfirm: (row: EmsShippingImportRow) => void;
+}) {
+  const saved = (row.cod_unpaid_reason || '').trim();
+  const [draft, setDraft] = useState(row.cod_unpaid_reason || '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraft(row.cod_unpaid_reason || '');
+    setError(null);
+  }, [row.id, row.cod_unpaid_reason]);
+
+  const dirty = draft.trim() !== saved;
+  const canConfirm = !dirty && !busy && Boolean(row.cod_manual_confirm_eligible) && saved.length > 0;
+  const fieldId = `cod-unpaid-reason-${row.id ?? row.reference_code}`;
+
+  return (
+    <div className="rounded-lg border border-amber-200 bg-white px-3 py-3 space-y-2">
+      <label htmlFor={fieldId} className="block text-xs font-medium text-amber-950">
+        Lý do chưa trả COD
+      </label>
+      <textarea
+        id={fieldId}
+        value={draft}
+        maxLength={2000}
+        rows={2}
+        onChange={(e) => setDraft(e.target.value)}
+        placeholder="Ví dụ: EMS đã thu nhưng kỳ đối soát chưa có mã này"
+        className="w-full rounded-lg border border-amber-200 px-3 py-2 text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-amber-200"
+      />
+      {row.cod_manual_confirm_hint ? <p className="text-xs text-amber-900">{row.cod_manual_confirm_hint}</p> : null}
+      {error ? (
+        <p className="text-xs text-red-700">
+          {error}{' '}
+          <button
+            type="button"
+            className="underline font-medium"
+            onClick={() => {
+              if (row.id == null || busy) return;
+              setBusy(true);
+              setError(null);
+              void adminCodSettlementAPI
+                .saveUnpaidReason(row.id, draft.trim())
+                .then((res) => onSaved(res.row))
+                .catch((err: unknown) => {
+                  setError(err instanceof Error ? err.message : 'Không lưu được lý do');
+                })
+                .finally(() => setBusy(false));
+            }}
+          >
+            Thử lại
+          </button>
+        </p>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          disabled={busy || row.id == null || !dirty}
+          onClick={() => {
+            if (row.id == null) return;
+            setBusy(true);
+            setError(null);
+            void adminCodSettlementAPI
+              .saveUnpaidReason(row.id, draft.trim())
+              .then((res) => onSaved(res.row))
+              .catch((err: unknown) => {
+                setError(err instanceof Error ? err.message : 'Không lưu được lý do');
+              })
+              .finally(() => setBusy(false));
+          }}
+          className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-sm font-medium text-amber-950 hover:bg-amber-100 disabled:opacity-50"
+        >
+          {busy ? 'Đang lưu…' : 'Lưu lý do'}
+        </button>
+        {canConfirm ? (
+          <button
+            type="button"
+            onClick={() => onConfirm(row)}
+            className="rounded-lg bg-amber-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-amber-800"
+          >
+            Xác nhận thủ công đã trả COD
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 function EmsSearchResultCard({
   row,
   onViewStatus,
   onRefresh,
   refreshing,
   onConfirmCodFull,
+  onCodReasonSaved,
+  onConfirmCodManual,
 }: {
   row: EmsShippingImportRow;
   onViewStatus: (row: EmsShippingImportRow) => void;
   onRefresh?: (row: EmsShippingImportRow) => void;
   refreshing?: boolean;
   onConfirmCodFull?: (row: EmsShippingImportRow) => void;
+  onCodReasonSaved?: (row: EmsShippingImportRow) => void;
+  onConfirmCodManual?: (row: EmsShippingImportRow) => void;
 }) {
   const codMismatch = isCodMismatchStatus(row.cod_settlement_status);
+  const manualCod = isManualCodConfirmed(row);
   return (
-    <article className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-3">
+    <article
+      className={`rounded-xl border p-4 space-y-3 ${
+        manualCod ? 'border-amber-300 bg-amber-50/60' : 'border-emerald-200 bg-emerald-50/40'
+      }`}
+    >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <div className="font-semibold text-gray-900 font-mono">{row.reference_code || '—'}</div>
@@ -905,6 +1024,11 @@ function EmsSearchResultCard({
           </div>
         </div>
         <div className="flex flex-wrap justify-end gap-1.5">
+          {manualCod ? (
+            <span className="inline-flex rounded-full border border-amber-300 bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-950">
+              Duyệt thủ công
+            </span>
+          ) : null}
           {codMismatch ? (
             <span className="inline-flex rounded-full border border-amber-200 bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-900">
               Đã đối soát nhưng lệch
@@ -959,6 +1083,22 @@ function EmsSearchResultCard({
         <p className="text-xs text-gray-600 bg-white/70 rounded-lg px-3 py-2 border border-emerald-100">
           {row.sync_message}
         </p>
+      ) : null}
+
+      {manualCod ? (
+        <div className="rounded-lg border border-amber-200 bg-white px-3 py-2 text-sm text-amber-950">
+          <p className="font-medium">Đã duyệt thủ công — EMS đã trả COD</p>
+          {row.cod_manual_confirmed_at ? (
+            <p className="text-xs mt-1">
+              Ngày duyệt: {formatCodPaidDate(row.cod_manual_confirmed_at) || row.cod_manual_confirmed_at}
+            </p>
+          ) : null}
+          {row.cod_unpaid_reason ? (
+            <p className="text-xs mt-1 whitespace-pre-wrap">Lý do: {row.cod_unpaid_reason}</p>
+          ) : null}
+        </div>
+      ) : row.cod_unpaid_note_enabled && onCodReasonSaved && onConfirmCodManual ? (
+        <CodUnpaidNoteEditor row={row} onSaved={onCodReasonSaved} onConfirm={onConfirmCodManual} />
       ) : null}
 
       {row.order_code || (row.id != null && onRefresh) || (codMismatch && row.id != null && onConfirmCodFull) ? (
@@ -1083,6 +1223,9 @@ export default function AdminShippingPage() {
   const [codFullConfirm, setCodFullConfirm] = useState<EmsShippingImportRow | null>(null);
   const [codFullConfirmBusy, setCodFullConfirmBusy] = useState(false);
   const [codFullConfirmError, setCodFullConfirmError] = useState<string | null>(null);
+  const [codManualConfirm, setCodManualConfirm] = useState<EmsShippingImportRow | null>(null);
+  const [codManualConfirmBusy, setCodManualConfirmBusy] = useState(false);
+  const [codManualConfirmError, setCodManualConfirmError] = useState<string | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [deleteConfirmKeys, setDeleteConfirmKeys] = useState<string[] | null>(null);
   const [orderStatusModal, setOrderStatusModal] = useState<OrderStatusModalState | null>(null);
@@ -1323,6 +1466,13 @@ export default function AdminShippingPage() {
     ],
   );
 
+  const patchShippingRow = useCallback((next: EmsShippingImportRow) => {
+    const merge = (row: EmsShippingImportRow) =>
+      row.id != null && row.id === next.id ? { ...row, ...next } : row;
+    setResult((prev) => (prev?.rows ? { ...prev, rows: prev.rows.map(merge) } : prev));
+    setOpsBucketRows((rows) => rows.map(merge));
+  }, []);
+
   const submitCodFullConfirm = useCallback(async () => {
     if (codFullConfirm?.id == null) return;
     setCodFullConfirmBusy(true);
@@ -1339,6 +1489,23 @@ export default function AdminShippingPage() {
       setCodFullConfirmBusy(false);
     }
   }, [activeOpsBucket, codFullConfirm, loadOpsBucketRecords, loadOpsStats, loadRecords, opsBucketPage]);
+
+  const submitCodManualConfirm = useCallback(async () => {
+    if (codManualConfirm?.id == null) return;
+    setCodManualConfirmBusy(true);
+    setCodManualConfirmError(null);
+    try {
+      await adminCodSettlementAPI.confirmManualPaid(codManualConfirm.id);
+      setCodManualConfirm(null);
+      await loadRecords({ silent: true });
+      await loadOpsStats({ silent: true });
+      if (activeOpsBucket) await loadOpsBucketRecords(activeOpsBucket, opsBucketPage);
+    } catch (err) {
+      setCodManualConfirmError(err instanceof Error ? err.message : 'Không xác nhận được.');
+    } finally {
+      setCodManualConfirmBusy(false);
+    }
+  }, [activeOpsBucket, codManualConfirm, loadOpsBucketRecords, loadOpsStats, loadRecords, opsBucketPage]);
 
   const closeOpsBucketModal = useCallback(() => {
     setActiveOpsBucket(null);
@@ -2422,6 +2589,11 @@ export default function AdminShippingPage() {
                       setCodFullConfirmError(null);
                       setCodFullConfirm(r);
                     }}
+                    onCodReasonSaved={patchShippingRow}
+                    onConfirmCodManual={(r) => {
+                      setCodManualConfirmError(null);
+                      setCodManualConfirm(r);
+                    }}
                   />
                 ))}
                 {filteredTotal > EMS_SEARCH_PREVIEW_LIMIT ? (
@@ -2611,7 +2783,19 @@ export default function AdminShippingPage() {
                   onClick={() => openOpsBucket(bucket, label)}
                 />
               ))}
+              <OpsStatCard
+                label="Đơn duyệt thủ công"
+                count={opsStats.cod_manual_confirmed_count ?? 0}
+                amount={opsStats.cod_manual_confirmed_total ?? 0}
+                color="text-amber-900"
+                compact
+                active={activeOpsBucket === 'cod_manual_confirmed'}
+                onClick={() => openOpsBucket('cod_manual_confirmed', 'Đơn duyệt thủ công đã trả COD')}
+              />
             </div>
+            <p className="text-xs text-amber-900">
+              Đơn giao thành công quá 1 tháng, đã ghi lý do và được xác nhận tay là EMS đã trả COD. Bấm ô «Đơn duyệt thủ công» để xem lại.
+            </p>
 
             <p className="text-xs text-gray-500 pt-1 border-t border-gray-100">
               Dòng dưới mỗi ô là tổng tiền thu hộ COD của nhóm đó (đồng).
@@ -2627,6 +2811,14 @@ export default function AdminShippingPage() {
             <p className="text-sm text-gray-600 mt-1">
               Thống kê vận đơn EMS theo ngày import vào hệ thống (múi giờ Việt Nam). Các cột trạng thái cộng khớp tổng kỳ.
             </p>
+            <button
+              type="button"
+              onClick={() => openOpsBucket('cod_manual_confirmed', 'Đơn duyệt thủ công đã trả COD')}
+              className="mt-2 text-sm font-medium text-amber-800 hover:underline"
+            >
+              Danh sách đơn duyệt thủ công
+              {opsStats ? ` (${(opsStats.cod_manual_confirmed_count ?? 0).toLocaleString('vi-VN')})` : ''}
+            </button>
           </div>
           <div className="flex flex-wrap gap-2">
             {(Object.keys(TIMELINE_GRANULARITY_LABELS) as EmsShippingTimelineGranularity[]).map((key) => (
@@ -4651,6 +4843,11 @@ export default function AdminShippingPage() {
                             ) : (
                               formatCodCollectedHint(row)
                             )}
+                            {row.cod_unpaid_reason && !isCodPaidStatus(row.cod_settlement_status) ? (
+                              <div className="mt-0.5 max-w-[180px] text-[11px] text-amber-900 line-clamp-2">
+                                Lý do: {row.cod_unpaid_reason}
+                              </div>
+                            ) : null}
                             {row.cod_settlement_status ? (
                               <span
                                 className={`inline-flex mt-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
@@ -4891,6 +5088,8 @@ export default function AdminShippingPage() {
                         {row.ems_tracking_code ? ` · ${row.ems_tracking_code}` : ''}
                         {row.reference_code ? ` · ${row.reference_code}` : ''}
                         {isCodMismatchStatus(row.cod_settlement_status) ? ' · Đã đối soát nhưng lệch' : ''}
+                        {isManualCodConfirmed(row) ? ' · duyệt thủ công' : ''}
+                        {(row.cod_unpaid_reason || '').trim() && !isManualCodConfirmed(row) ? ' · đã ghi lý do' : ''}
                       </li>
                     ))}
                   </ul>
@@ -4909,6 +5108,11 @@ export default function AdminShippingPage() {
                     onConfirmCodFull={(r) => {
                       setCodFullConfirmError(null);
                       setCodFullConfirm(r);
+                    }}
+                    onCodReasonSaved={patchShippingRow}
+                    onConfirmCodManual={(r) => {
+                      setCodManualConfirmError(null);
+                      setCodManualConfirm(r);
                     }}
                   />
                 ))
@@ -4992,6 +5196,63 @@ export default function AdminShippingPage() {
                 className="rounded-lg bg-amber-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-amber-800 disabled:opacity-50"
               >
                 {codFullConfirmBusy ? 'Đang ghi…' : 'Xác nhận'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {codManualConfirm ? (
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cod-manual-confirm-title"
+          onClick={() => {
+            if (!codManualConfirmBusy) setCodManualConfirm(null);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-xl bg-white shadow-xl border border-gray-200 p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 id="cod-manual-confirm-title" className="text-lg font-semibold text-gray-900">
+              Xác nhận thủ công đã trả COD
+            </h3>
+            <p className="mt-2 text-sm text-gray-600">
+              Đơn{' '}
+              <strong>
+                {codManualConfirm.order_code ||
+                  codManualConfirm.reference_code ||
+                  codManualConfirm.ems_tracking_code ||
+                  '—'}
+              </strong>{' '}
+              giao thành công đã quá 1 tháng, thu hộ <strong>{formatVnd(codManualConfirm.cod_amount)}</strong>. EMS
+              chưa có file đối soát. Xác nhận đã trả COD cho shop? Đơn được đánh dấu để xem lại trong danh sách duyệt
+              thủ công.
+            </p>
+            {codManualConfirm.cod_unpaid_reason ? (
+              <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950 whitespace-pre-wrap">
+                Lý do: {codManualConfirm.cod_unpaid_reason}
+              </p>
+            ) : null}
+            {codManualConfirmError ? <p className="mt-2 text-sm text-red-700">{codManualConfirmError}</p> : null}
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={codManualConfirmBusy}
+                onClick={() => setCodManualConfirm(null)}
+                className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={codManualConfirmBusy}
+                onClick={() => void submitCodManualConfirm()}
+                className="rounded-lg bg-amber-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-amber-800 disabled:opacity-50"
+              >
+                {codManualConfirmBusy ? 'Đang ghi…' : 'Xác nhận đã trả COD'}
               </button>
             </div>
           </div>

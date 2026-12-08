@@ -5101,6 +5101,14 @@ export interface EmsShippingImportRow {
   cod_paid_date?: string | null;
   cod_settlement_status?: string | null;
   cod_settlement_message?: string | null;
+  cod_unpaid_reason?: string | null;
+  ems_delivered_at?: string | null;
+  cod_manual_confirmed_at?: string | null;
+  /** Hiện ô lý do khi giao OK mà EMS chưa trả COD. */
+  cod_unpaid_note_enabled?: boolean;
+  /** Đủ 1 tháng, đã lưu lý do — được xác nhận thủ công. */
+  cod_manual_confirm_eligible?: boolean;
+  cod_manual_confirm_hint?: string | null;
   freight_amount?: number | null;
   freight_settled_at?: string | null;
   freight_settlement_status?: string | null;
@@ -5599,6 +5607,8 @@ export interface EmsShippingOperationsStats {
   cod_in_transit_unpaid_count: number;
   cod_delivered_unpaid_count: number;
   cod_paid_count: number;
+  cod_manual_confirmed_count?: number;
+  cod_manual_confirmed_total?: number;
   cod_returned_unpaid_count: number;
   cod_pending_unpaid_count: number;
   cod_in_transit_unpaid_total: number;
@@ -5753,6 +5763,7 @@ export type OpsBucketKey =
   | 'cod_in_transit_unpaid'
   | 'cod_delivered_unpaid'
   | 'cod_paid'
+  | 'cod_manual_confirmed'
   | 'cod_received_in_period'
   | 'cod_returned_unpaid'
   | 'cod_pending_unpaid'
@@ -5876,6 +5887,18 @@ export const adminCodSettlementAPI = {
 
   confirmPaidInFull: (recordId: number) =>
     fetchAdmin<{ ok: boolean; row: EmsShippingImportRow }>('/orders/admin/shipping/cod-confirm-full', {
+      method: 'POST',
+      body: JSON.stringify({ record_id: recordId }),
+    }),
+
+  saveUnpaidReason: (recordId: number, reason: string) =>
+    fetchAdmin<{ ok: boolean; row: EmsShippingImportRow }>('/orders/admin/shipping/cod-unpaid-reason', {
+      method: 'POST',
+      body: JSON.stringify({ record_id: recordId, reason }),
+    }),
+
+  confirmManualPaid: (recordId: number) =>
+    fetchAdmin<{ ok: boolean; row: EmsShippingImportRow }>('/orders/admin/shipping/cod-manual-confirm', {
       method: 'POST',
       body: JSON.stringify({ record_id: recordId }),
     }),

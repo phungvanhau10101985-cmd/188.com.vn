@@ -170,8 +170,78 @@ def _record_cod_amount(record: EmsShippingRecord) -> int:
 
 
 def _is_cod_paid(record: EmsShippingRecord) -> bool:
-    """EMS đã trả tiền thu hộ về shop — chỉ khi import file đối soát COD khớp."""
+    """EMS đã trả tiền thu hộ về shop — file đối soát, xác nhận trả đủ, hoặc duyệt thủ công."""
     return is_cod_settlement_paid(record.cod_settlement_status)
+
+
+MANUAL_COD_CONFIRM_WAIT_DAYS = 30
+
+
+def _as_vn_date(value: Any) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        local = _to_vn_datetime(value)
+        return local.date() if local else None
+    if isinstance(value, date):
+        return value
+    return None
+
+
+def _cod_manual_anchor_date(record: EmsShippingRecord) -> tuple[date | None, str | None]:
+    """Ngày tính 1 tháng: ngày phát EMS nếu có, không thì ngày nhập vận đơn."""
+    delivered = _as_vn_date(getattr(record, "ems_delivered_at", None))
+    if delivered is not None:
+        return delivered, "delivered"
+    if _delivery_bucket(record) == "delivered":
+        imported = _as_vn_date(getattr(record, "created_at", None))
+        if imported is not None:
+            return imported, "imported"
+    return None, None
+
+
+def cod_manual_review_meta(record: EmsShippingRecord) -> dict[str, Any]:
+    """Cờ ô lý do / nút duyệt thủ công cho đơn giao OK mà EMS chưa trả COD."""
+    reason = (getattr(record, "cod_unpaid_reason", None) or "").strip()
+    confirmed_at = getattr(record, "cod_manual_confirmed_at", None)
+    stored_delivered = _as_vn_date(getattr(record, "ems_delivered_at", None))
+    anchor, basis = _cod_manual_anchor_date(record)
+    note_enabled = (
+        confirmed_at is None
+        and _has_cod(record)
+        and not _is_cod_paid(record)
+        and _delivery_bucket(record) == "delivered"
+    )
+    eligible = False
+    hint: str | None = None
+    if note_enabled and anchor is not None:
+        eligible_on = anchor + timedelta(days=MANUAL_COD_CONFIRM_WAIT_DAYS)
+        when = anchor.strftime("%d/%m/%Y")
+        open_on = eligible_on.strftime("%d/%m/%Y")
+        if basis == "imported":
+            age_line = f"Chưa có ngày phát từ EMS. Tính 1 tháng từ ngày nhập vận đơn {when}."
+        else:
+            age_line = f"Giao thành công ngày {when}."
+        if _vn_today() < eligible_on:
+            hint = f"{age_line} Nút xác nhận thủ công mở từ {open_on}."
+        elif not reason:
+            hint = f"{age_line} Đã đủ 1 tháng chưa trả COD — lưu lý do để hiện nút xác nhận thủ công."
+        else:
+            eligible = True
+            hint = f"{age_line} Đã đủ 1 tháng chưa trả COD. Có thể xác nhận thủ công đã trả COD."
+    elif note_enabled:
+        hint = "Chưa xác định ngày giao. Lưu lý do; nút xác nhận thủ công mở khi đủ 1 tháng."
+    confirmed_iso = None
+    if confirmed_at is not None and hasattr(confirmed_at, "isoformat"):
+        confirmed_iso = confirmed_at.isoformat()
+    return {
+        "cod_unpaid_reason": reason or None,
+        "cod_manual_confirmed_at": confirmed_iso,
+        "ems_delivered_at": stored_delivered.isoformat() if stored_delivered else None,
+        "cod_unpaid_note_enabled": note_enabled,
+        "cod_manual_confirm_eligible": eligible,
+        "cod_manual_confirm_hint": hint,
+    }
 
 
 def _record_cod_paid_date(record: EmsShippingRecord) -> date | None:
@@ -253,6 +323,8 @@ def get_shipping_operations_stats(db: Session) -> dict[str, Any]:
     cod_paid_total = 0
     cod_returned_unpaid_total = 0
     cod_pending_unpaid_total = 0
+    cod_manual_confirmed_count = 0
+    cod_manual_confirmed_total = 0
     total_cod_sum = 0
     total_cod_amount = 0
     delivery_cod_totals: dict[DeliveryBucket, int] = {
@@ -302,6 +374,10 @@ def get_shipping_operations_stats(db: Session) -> dict[str, Any]:
         elif cod_bucket == "paid":
             cod_paid_total += int(record.cod_paid_amount or cod_amt)
 
+        if getattr(record, "cod_manual_confirmed_at", None) is not None:
+            cod_manual_confirmed_count += 1
+            cod_manual_confirmed_total += _record_cod_paid_amount(record)
+
     total_ems_records = len(records)
     total_with_cod = sum(cod_counts.values())
 
@@ -329,6 +405,8 @@ def get_shipping_operations_stats(db: Session) -> dict[str, Any]:
         "cod_in_transit_unpaid_count": cod_counts["in_transit_unpaid"],
         "cod_delivered_unpaid_count": cod_counts["delivered_unpaid"],
         "cod_paid_count": cod_counts["paid"],
+        "cod_manual_confirmed_count": cod_manual_confirmed_count,
+        "cod_manual_confirmed_total": cod_manual_confirmed_total,
         "cod_returned_unpaid_count": cod_counts["returned_unpaid"],
         "cod_pending_unpaid_count": cod_counts["pending_unpaid"],
         "cod_in_transit_unpaid_total": cod_in_transit_unpaid_total,
@@ -772,6 +850,7 @@ _OPS_BUCKET_LABELS: dict[str, str] = {
     "cod_in_transit_unpaid": "COD đang giao · chưa trả",
     "cod_delivered_unpaid": "Giao OK · EMS chưa trả COD cho shop",
     "cod_paid": "COD EMS đã trả shop",
+    "cod_manual_confirmed": "Đơn duyệt thủ công đã trả COD",
     "cod_received_in_period": "COD nhận trong kỳ",
     "cod_returned_unpaid": "COD hoàn · chưa trả",
     "cod_pending_unpaid": "COD chưa rõ trạng thái",
@@ -808,6 +887,8 @@ def _matches_ops_bucket(record: EmsShippingRecord, bucket: str) -> bool:
         return cod_bucket == "delivered_unpaid"
     if bucket == "cod_paid":
         return cod_bucket == "paid"
+    if bucket == "cod_manual_confirmed":
+        return getattr(record, "cod_manual_confirmed_at", None) is not None
     if bucket == "cod_received_in_period":
         return _is_cod_paid(record) and _record_cod_paid_date(record) is not None
     if bucket == "cod_returned_unpaid":
@@ -825,6 +906,21 @@ def _matches_ops_bucket(record: EmsShippingRecord, bucket: str) -> bool:
     if bucket == "shop_shipping":
         return (record.order_status or "").strip().lower() == OrderStatus.SHIPPING.value
     return False
+
+
+def _sort_ops_bucket_records(records: list[EmsShippingRecord], bucket: str) -> list[EmsShippingRecord]:
+    if bucket != "cod_manual_confirmed":
+        return records
+
+    def _stamp(record: EmsShippingRecord) -> float:
+        at = getattr(record, "cod_manual_confirmed_at", None)
+        if not isinstance(at, datetime):
+            return 0.0
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        return at.timestamp()
+
+    return sorted(records, key=lambda record: (_stamp(record), record.id or 0), reverse=True)
 
 
 def list_timeline_bucket_records(
@@ -883,6 +979,7 @@ def list_timeline_bucket_records(
         if _matches_ops_bucket(record, key):
             matched.append(record)
 
+    matched = _sort_ops_bucket_records(matched, key)
     total = len(matched)
     page_records = matched[skip : skip + limit]
     rows = [_enrich_row_from_live_order(db, _record_to_dict(record)) for record in page_records]
@@ -1024,6 +1121,7 @@ def list_operations_bucket_records(
         .all()
     )
     matched = [record for record in records if _matches_ops_bucket(record, key)]
+    matched = _sort_ops_bucket_records(matched, key)
     total = len(matched)
     page_records = matched[skip : skip + limit]
     rows = [_enrich_row_from_live_order(db, _record_to_dict(record)) for record in page_records]

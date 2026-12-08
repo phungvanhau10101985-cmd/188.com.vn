@@ -856,6 +856,42 @@ def admin_confirm_cod_paid_in_full(
     return {"ok": True, "row": row}
 
 
+@router.post("/admin/shipping/cod-unpaid-reason")
+def admin_save_cod_unpaid_reason(
+    record_id: int = Body(...),
+    reason: str = Body(""),
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("ems_shipping")),
+):
+    """Ghi lý do đơn giao thành công nhưng EMS chưa trả COD."""
+    del current_admin
+    try:
+        row = cod_settlement_svc.save_cod_unpaid_reason(db, record_id, reason)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "row": row}
+
+
+@router.post("/admin/shipping/cod-manual-confirm")
+def admin_confirm_cod_paid_manually(
+    record_id: int = Body(..., embed=True),
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("ems_shipping")),
+):
+    """Giao thành công quá 1 tháng, đã ghi lý do — xác nhận thủ công EMS đã trả COD."""
+    try:
+        row = cod_settlement_svc.confirm_cod_paid_manually(
+            db,
+            record_id,
+            admin_id=current_admin.id,
+        )
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "row": row}
+
+
 @router.get("/admin/shipping/operations-stats")
 def admin_shipping_operations_stats(
     view: str | None = None,

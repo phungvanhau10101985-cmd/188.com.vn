@@ -70,6 +70,8 @@ class EmsShippingOperationsStatsResponse(BaseModel):
     cod_in_transit_unpaid_count: int = 0
     cod_delivered_unpaid_count: int = 0
     cod_paid_count: int = 0
+    cod_manual_confirmed_count: int = 0
+    cod_manual_confirmed_total: int = 0
     cod_returned_unpaid_count: int = 0
     cod_pending_unpaid_count: int = 0
     cod_in_transit_unpaid_total: int = 0
@@ -245,6 +247,12 @@ class EmsShippingImportRowResponse(BaseModel):
     cod_paid_date: Optional[str] = None
     cod_settlement_status: Optional[str] = None
     cod_settlement_message: Optional[str] = None
+    cod_unpaid_reason: Optional[str] = None
+    ems_delivered_at: Optional[str] = None
+    cod_manual_confirmed_at: Optional[str] = None
+    cod_unpaid_note_enabled: bool = False
+    cod_manual_confirm_eligible: bool = False
+    cod_manual_confirm_hint: Optional[str] = None
     freight_amount: Optional[int] = None
     freight_settled_at: Optional[str] = None
     freight_settlement_status: Optional[str] = None

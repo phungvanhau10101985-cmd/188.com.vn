@@ -447,3 +447,61 @@ def confirm_cod_paid_in_full(db: Session, record_id: int) -> dict[str, Any]:
     db.commit()
     db.refresh(record)
     return _record_to_dict(record)
+
+
+def save_cod_unpaid_reason(db: Session, record_id: int, reason: str) -> dict[str, Any]:
+    """Ghi lý do EMS đã giao nhưng chưa trả COD. Chưa đổi trạng thái đã trả."""
+    from app.services.ems_shipment_import import _enrich_row_from_live_order, _record_to_dict
+    from app.services.shipping_operations import _delivery_bucket, _has_cod, _is_cod_paid
+
+    record = db.query(EmsShippingRecord).filter(EmsShippingRecord.id == record_id).first()
+    if not record:
+        raise ValueError("Không tìm thấy vận đơn.")
+    if getattr(record, "cod_manual_confirmed_at", None) is not None:
+        raise ValueError("Đơn đã duyệt thủ công. Xem lại trong danh sách đơn duyệt thủ công.")
+    if not _has_cod(record) or _is_cod_paid(record) or _delivery_bucket(record) != "delivered":
+        raise ValueError("Chỉ ghi lý do cho đơn giao thành công mà EMS chưa trả COD.")
+    text = (reason or "").strip()
+    if len(text) > 2000:
+        raise ValueError("Lý do tối đa 2000 ký tự.")
+    record.cod_unpaid_reason = text or None
+    db.commit()
+    db.refresh(record)
+    return _enrich_row_from_live_order(db, _record_to_dict(record))
+
+
+def confirm_cod_paid_manually(
+    db: Session,
+    record_id: int,
+    *,
+    admin_id: Optional[int] = None,
+) -> dict[str, Any]:
+    """Giao thành công quá 1 tháng, đã có lý do — shop xác nhận thủ công EMS đã trả COD."""
+    from app.services.ems_shipment_import import _enrich_row_from_live_order, _record_to_dict
+    from app.services.shipping_operations import cod_manual_review_meta
+
+    record = db.query(EmsShippingRecord).filter(EmsShippingRecord.id == record_id).first()
+    if not record:
+        raise ValueError("Không tìm thấy vận đơn.")
+    if getattr(record, "cod_manual_confirmed_at", None) is not None:
+        raise ValueError("Đơn này đã được duyệt thủ công.")
+    meta = cod_manual_review_meta(record)
+    if not meta.get("cod_manual_confirm_eligible"):
+        raise ValueError(meta.get("cod_manual_confirm_hint") or "Chưa đủ điều kiện xác nhận thủ công.")
+    try:
+        cod = int(record.cod_amount or 0)
+    except (TypeError, ValueError):
+        cod = 0
+    if cod <= 0:
+        raise ValueError("Vận đơn không có tiền thu hộ để xác nhận.")
+    reason = (record.cod_unpaid_reason or "").strip()
+    now_vn = datetime.now(timezone(timedelta(hours=7)))
+    record.cod_paid_amount = cod
+    record.cod_paid_date = now_vn.date()
+    record.cod_settlement_status = "manual_confirmed"
+    record.cod_settlement_message = f"Duyệt thủ công đã trả COD. Lý do: {reason}"
+    record.cod_manual_confirmed_at = now_vn
+    record.cod_manual_confirmed_by_admin_id = admin_id
+    db.commit()
+    db.refresh(record)
+    return _enrich_row_from_live_order(db, _record_to_dict(record))

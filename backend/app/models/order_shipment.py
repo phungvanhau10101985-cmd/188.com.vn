@@ -50,6 +50,15 @@ class EmsShippingRecord(Base):
     cod_paid_date = Column(Date, nullable=True, index=True)
     cod_settlement_status = Column(String(40), nullable=True, index=True)
     cod_settlement_message = Column(Text, nullable=True)
+    """Lý do shop ghi khi giao thành công nhưng EMS chưa trả COD."""
+    cod_unpaid_reason = Column(Text, nullable=True)
+    """Ngày EMS phát thành công, lấy từ hành trình — không phải ngày import."""
+    ems_delivered_at = Column(Date, nullable=True, index=True)
+    """Xác nhận thủ công EMS đã trả COD. Giữ mốc này để mở lại danh sách duyệt tay."""
+    cod_manual_confirmed_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    cod_manual_confirmed_by_admin_id = Column(
+        Integer, ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True
+    )
     freight_amount = Column(Numeric(15, 0), nullable=True)
     freight_settled_at = Column(DateTime(timezone=True), nullable=True, index=True)
     freight_settlement_status = Column(String(40), nullable=True, index=True)
