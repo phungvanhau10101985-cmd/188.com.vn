@@ -302,7 +302,10 @@ def _latest_campaign_icon(
 
 
 def _icon_auto_retry_blocked(
-    row: MarketingIconAsset, *, now: Optional[datetime] = None
+    row: MarketingIconAsset,
+    *,
+    db: Optional[Session] = None,
+    now: Optional[datetime] = None,
 ) -> bool:
     """Hết credit thì nghỉ 12 giờ. Lỗi khác dừng sau 3 lần, giống banner."""
     if (row.status or "") != "failed":
@@ -313,7 +316,53 @@ def _icon_auto_retry_blocked(
             return True
         current = now or datetime.now(timezone.utc)
         return current - updated < BILLING_RETRY_AFTER
+    if db is not None:
+        failed_rows = (
+            db.query(MarketingIconAsset.error_message)
+            .filter(
+                MarketingIconAsset.kind == row.kind,
+                MarketingIconAsset.campaign_key == row.campaign_key,
+                MarketingIconAsset.status == "failed",
+            )
+            .all()
+        )
+        if any(_is_billing_exhausted(msg or "") for (msg,) in failed_rows):
+            non_billing_failures = sum(
+                1 for (msg,) in failed_rows if not _is_billing_exhausted(msg or "")
+            )
+            return non_billing_failures >= MAX_SALE_ICON_ATTEMPTS
     return int(row.version or 0) >= MAX_SALE_ICON_ATTEMPTS
+
+
+def _reload_icon_asset(db: Session, asset_id: int) -> MarketingIconAsset:
+    """Tải lại icon sau Gemini/Bunny — rollback + đóng connection nếu SSL đã chết."""
+    from app.db.retry import is_transient_db_error, safe_rollback
+
+    last_exc: Optional[BaseException] = None
+    for attempt in range(3):
+        try:
+            return (
+                db.query(MarketingIconAsset)
+                .filter(MarketingIconAsset.id == asset_id)
+                .one()
+            )
+        except Exception as exc:
+            last_exc = exc
+            safe_rollback(db)
+            try:
+                db.close()
+            except Exception:
+                pass
+            if not is_transient_db_error(exc) or attempt >= 2:
+                raise
+            logger.warning(
+                "Tải lại icon %s lần %s vì DB rớt kết nối: %s",
+                asset_id,
+                attempt + 1,
+                exc,
+            )
+    assert last_exc is not None
+    raise last_exc
 
 
 def _find_generating_asset(
@@ -477,7 +526,7 @@ def generate_sale_icon(
         raw = gemini_edit_square_icon(source_bytes, source_mime, prompt, image_model=model)
         squared, width, height = _image_square_png(raw)
         image_url = _upload_icon(squared, key=key, version=version)
-        row = db.query(MarketingIconAsset).filter(MarketingIconAsset.id == asset_id).one()
+        row = _reload_icon_asset(db, asset_id)
         (
             db.query(MarketingIconAsset)
             .filter(
@@ -497,17 +546,23 @@ def generate_sale_icon(
         db.commit()
         db.refresh(row)
         _delete_superseded_campaign_assets(db, kind=kind, key=key, keep_id=int(row.id))
-        row = db.query(MarketingIconAsset).filter(MarketingIconAsset.id == asset_id).one()
+        row = _reload_icon_asset(db, asset_id)
         if notify_admin:
             _admin_preview_email(db, row)
         return row
     except Exception as exc:
-        row = db.query(MarketingIconAsset).filter(MarketingIconAsset.id == asset_id).first()
-        if row is not None:
+        from app.db.retry import safe_rollback
+
+        safe_rollback(db)
+        try:
+            row = _reload_icon_asset(db, asset_id)
             row.status = "failed"
             row.error_message = str(exc)[:4000]
             row.is_active = False
             db.commit()
+        except Exception:
+            logger.exception("Không ghi được trạng thái failed cho icon %s", key)
+            safe_rollback(db)
         if _is_billing_exhausted(str(exc)):
             logger.error("Tạo icon sale %s dừng vì Gemini hết credit", key)
         else:
@@ -640,7 +695,7 @@ def ensure_daily_sale_icons(
     if generating:
         _mark_stale_generating(db, generating)
     latest = _latest_campaign_icon(db, kind="sale", key=key)
-    if latest is not None and _icon_auto_retry_blocked(latest):
+    if latest is not None and _icon_auto_retry_blocked(latest, db=db):
         stats["stopped"] += 1
         return stats
     if max_create <= 0:

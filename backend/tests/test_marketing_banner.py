@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 
 from PIL import Image
@@ -644,3 +644,112 @@ def test_generate_holiday_banner_reuses_and_batch_skips_ready(monkeypatch):
     assert tet["status"] == "ready"
     assert batch["holiday"]["reused"] >= 1
     assert svc.find_active_holiday_asset(db, "tet").id == first.id
+
+
+def test_banner_billing_402_backs_off_then_retries_after_cooldown(monkeypatch):
+    db = _session(with_users=True)
+    recent = datetime.now(timezone.utc) - timedelta(minutes=10)
+    for version in (1, 2, 3):
+        db.add(
+            MarketingBannerAsset(
+                kind="sale",
+                campaign_key="sale-12-12-p8",
+                date_key="12-12",
+                discount_percent=8,
+                aspect_ratio="21:9",
+                prompt="test",
+                provider="gemini",
+                model="gemini-test",
+                status="failed",
+                version=version,
+                is_active=False,
+                error_message="Gemini HTTP 402: Your prepayment credits are depleted. [đã báo admin]",
+                created_at=recent,
+                updated_at=recent,
+            )
+        )
+    db.commit()
+
+    monkeypatch.setattr(
+        svc,
+        "list_upcoming_events",
+        lambda db, limit=12: [{"event_date": "2026-12-12", "discount_percent": 8.0}],
+    )
+    import app.services.warehouse_clearance as warehouse_svc
+    import app.services.marketing_icon as icon_svc
+
+    monkeypatch.setattr(warehouse_svc, "get_warehouse_clearance_settings", lambda db: (False, 0))
+    monkeypatch.setattr(
+        icon_svc,
+        "ensure_daily_sale_icons",
+        lambda *a, **k: {"created": 0, "reused": 0, "failed": 0, "pending": 0, "skipped": 1, "stopped": 0},
+    )
+
+    called = {"n": 0}
+
+    def _fake_generate(db, **kwargs):
+        called["n"] += 1
+        return MarketingBannerAsset(status="ready")
+
+    monkeypatch.setattr(svc, "generate_banner", _fake_generate)
+
+    # Trong 12h cooldown: tạm dừng, không gọi Gemini.
+    during_cooldown = svc.ensure_daily_banners(db, today=date(2026, 12, 12), max_create=1, notify_admin=False)
+    assert during_cooldown["sale"]["stopped"] == 1
+    assert called["n"] == 0
+
+    # Sau 12h: tự thử lại và tạo mới.
+    old = datetime.now(timezone.utc) - timedelta(hours=13)
+    db.query(MarketingBannerAsset).update({"created_at": old, "updated_at": old})
+    db.commit()
+
+    after_cooldown = svc.ensure_daily_banners(db, today=date(2026, 12, 12), max_create=1, notify_admin=False)
+    assert after_cooldown["sale"]["created"] == 1
+    assert after_cooldown["sale"]["stopped"] == 0
+    assert called["n"] == 1
+
+
+def test_banner_non_billing_failure_after_billing_retries_keeps_three_attempts():
+    db = _session()
+    old = datetime.now(timezone.utc) - timedelta(hours=13)
+    for version in (1, 2, 3, 4):
+        db.add(
+            MarketingBannerAsset(
+                kind="sale",
+                campaign_key="sale-12-12-p8",
+                date_key="12-12",
+                discount_percent=8,
+                aspect_ratio="21:9",
+                prompt="test",
+                provider="gemini",
+                model="gemini-test",
+                status="failed",
+                version=version,
+                is_active=False,
+                error_message="Gemini HTTP 402: credits are depleted",
+                created_at=old,
+                updated_at=old,
+            )
+        )
+    db.add(
+        MarketingBannerAsset(
+            kind="sale",
+            campaign_key="sale-12-12-p8",
+            date_key="12-12",
+            discount_percent=8,
+            aspect_ratio="21:9",
+            prompt="test",
+            provider="gemini",
+            model="gemini-test",
+            status="failed",
+            version=5,
+            is_active=False,
+            error_message="Tạo ảnh bị treo (generating quá hạn).",
+            created_at=old,
+            updated_at=old,
+        )
+    )
+    db.commit()
+
+    blocked, _ = svc._banner_auto_retry_blocked(db, kind="sale", key="sale-12-12-p8")
+    assert blocked is False

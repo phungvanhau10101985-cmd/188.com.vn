@@ -269,3 +269,66 @@ def test_ensure_daily_sale_icons_stops_after_three_non_billing_failures(monkeypa
     assert stats["stopped"] == 1
     assert called["n"] == 0
     db.close()
+
+
+def test_ensure_daily_sale_icons_allows_retry_after_billing_then_one_stale(monkeypatch):
+    db = _session()
+    for v in (1, 2, 3, 4):
+        db.add(
+            _failed_icon(
+                version=v,
+                error_message="Gemini HTTP 402: credits are depleted",
+                age=timedelta(hours=24),
+            )
+        )
+    db.add(
+        _failed_icon(
+            version=5,
+            error_message="Tạo icon bị treo (generating quá hạn).",
+            age=timedelta(minutes=5),
+        )
+    )
+    db.commit()
+    called = {"n": 0}
+
+    def _ok(*args, **kwargs):
+        called["n"] += 1
+        return MarketingIconAsset(status="ready")
+
+    monkeypatch.setattr(svc, "generate_sale_icon", _ok)
+    stats = svc.ensure_daily_sale_icons(
+        db, day=9, month=9, discount_percent=6, notify_admin=False
+    )
+    assert called["n"] == 1
+    assert stats["created"] == 1
+    assert stats["stopped"] == 0
+    db.close()
+
+
+def test_reload_icon_asset_recovers_from_transient_ssl_disconnect():
+    from sqlalchemy.exc import OperationalError
+
+    db = _session()
+    row = _failed_icon(version=1, error_message="ok", age=timedelta(minutes=1))
+    db.add(row)
+    db.commit()
+    asset_id = int(row.id)
+
+    attempts = {"n": 0}
+    real_query = db.query
+
+    def _flaky_query(*args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise OperationalError(
+                "SELECT 1",
+                {},
+                Exception("SSL connection has been closed unexpectedly"),
+            )
+        return real_query(*args, **kwargs)
+
+    db.query = _flaky_query  # type: ignore[method-assign]
+    reloaded = svc._reload_icon_asset(db, asset_id)
+    assert reloaded.id == asset_id
+    assert attempts["n"] == 2
+    db.close()

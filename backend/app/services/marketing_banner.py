@@ -45,6 +45,7 @@ BANNER_KINDS = ("sale", "birthday", "warehouse", "holiday")
 WAREHOUSE_DATE_KEY = "kho"
 HOLIDAY_DATE_KEY = "le"
 MAX_BANNER_CREATE_ATTEMPTS = 3
+BILLING_RETRY_AFTER = timedelta(hours=12)
 ADMIN_NOTIFIED_MARKER = "[đã báo admin]"
 
 
@@ -850,6 +851,71 @@ def _admin_recipient_emails(db: Session) -> list[str]:
     ]
 
 
+def _is_billing_exhausted(message: str) -> bool:
+    blob = (message or "").lower()
+    return any(
+        needle in blob
+        for needle in (
+            "402",
+            "prepayment credits",
+            "credits are depleted",
+            "resource_exhausted",
+            "payment required",
+        )
+    )
+
+
+def _latest_campaign_banner(
+    db: Session, *, kind: str, key: str
+) -> Optional[MarketingBannerAsset]:
+    return (
+        db.query(MarketingBannerAsset)
+        .filter(
+            MarketingBannerAsset.kind == kind,
+            MarketingBannerAsset.campaign_key == key,
+        )
+        .order_by(MarketingBannerAsset.version.desc())
+        .first()
+    )
+
+
+def _banner_auto_retry_blocked(
+    db: Session,
+    *,
+    kind: str,
+    key: str,
+    now: Optional[datetime] = None,
+) -> tuple[bool, Optional[MarketingBannerAsset]]:
+    """Hết credit thì nghỉ 12 giờ rồi tự thử lại. Lỗi khác dừng sau 3 lần."""
+    latest = _latest_campaign_banner(db, kind=kind, key=key)
+    if latest is None:
+        return False, None
+    if (latest.status or "") != "failed":
+        return False, latest
+    if _is_billing_exhausted(latest.error_message or ""):
+        updated = _aware_utc(latest.updated_at) or _aware_utc(latest.created_at)
+        if updated is None:
+            return True, latest
+        current = now or datetime.now(timezone.utc)
+        return (current - updated < BILLING_RETRY_AFTER), latest
+    failed_rows = (
+        db.query(MarketingBannerAsset.error_message)
+        .filter(
+            MarketingBannerAsset.kind == kind,
+            MarketingBannerAsset.campaign_key == key,
+            MarketingBannerAsset.status == "failed",
+        )
+        .all()
+    )
+    has_billing_failure = any(_is_billing_exhausted(msg or "") for (msg,) in failed_rows)
+    if has_billing_failure:
+        non_billing_failures = sum(
+            1 for (msg,) in failed_rows if not _is_billing_exhausted(msg or "")
+        )
+        return non_billing_failures >= MAX_BANNER_CREATE_ATTEMPTS, latest
+    return int(latest.version or 0) >= MAX_BANNER_CREATE_ATTEMPTS, latest
+
+
 def _campaign_attempt_count(db: Session, *, kind: str, key: str) -> int:
     latest = (
         db.query(MarketingBannerAsset.version)
@@ -884,8 +950,12 @@ def _send_banner_error_email(db: Session, row: MarketingBannerAsset, *, reason: 
     if ADMIN_NOTIFIED_MARKER in reason_text:
         reason_text = reason_text.replace(ADMIN_NOTIFIED_MARKER, "").strip()
     attempt = int(row.version or 0)
-    stopped = attempt >= MAX_BANNER_CREATE_ATTEMPTS
-    if stopped:
+    billing_error = _is_billing_exhausted(reason_text)
+    stopped = (not billing_error) and attempt >= MAX_BANNER_CREATE_ATTEMPTS
+    if billing_error:
+        subject = f"[188.com.vn] Banner {title} {row.date_key} tạm dừng vì hết credit Gemini"
+        follow = "Hệ thống sẽ tự thử lại sau 12 giờ khi đã nạp lại credit."
+    elif stopped:
         subject = f"[188.com.vn] Banner {title} {row.date_key} lỗi lần {attempt} — dừng tạo"
         follow = "Hệ thống không tự tạo thêm. Có thể tạo lại thủ công."
     else:
@@ -1318,16 +1388,8 @@ def ensure_daily_banners(
             return
         if generating:
             _mark_stale_generating(db, generating)
-        if _campaign_attempt_count(db, kind=kind, key=key) >= MAX_BANNER_CREATE_ATTEMPTS:
-            latest_stopped = (
-                db.query(MarketingBannerAsset)
-                .filter(
-                    MarketingBannerAsset.kind == kind,
-                    MarketingBannerAsset.campaign_key == key,
-                )
-                .order_by(MarketingBannerAsset.version.desc())
-                .first()
-            )
+        blocked, latest_stopped = _banner_auto_retry_blocked(db, kind=kind, key=key)
+        if blocked:
             if latest_stopped is not None:
                 _notify_banner_error(
                     db,
