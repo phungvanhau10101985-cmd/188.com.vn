@@ -1,15 +1,20 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import AdminOrderDetailModal from '@/components/admin/AdminOrderDetailModal';
+import EmsDispatchModal from '@/components/admin/EmsDispatchModal';
 import ExternalOrderModal from '@/components/admin/ExternalOrderModal';
-import PurchaseItemsPanel from '@/components/admin/PurchaseItemsPanel';
+import PurchaseSheetTable, { type QuickStatusCode } from '@/components/admin/PurchaseSheetTable';
 import PurchaseScanBar from '@/components/admin/PurchaseScanBar';
 import OrderSourcesModal from '@/components/admin/OrderSourcesModal';
 import {
   adminOrderAPI,
   type AdminOrder,
   type DepositedNoEmsReceivable,
+  type EmsDispatchDateGroup,
+  type EmsDispatchResult,
+  type OrderTagUsage,
   type PurchaseStage,
 } from '@/lib/admin-api';
 
@@ -30,14 +35,180 @@ type StageTab = 'all' | PurchaseStage;
 
 const STAGE_TABS: { key: StageTab; label: string; hint: string }[] = [
   {
+    key: 'all_orders',
+    label: 'Tất cả đơn',
+    hint: 'Toàn bộ đơn đã cọc hoặc không cần cọc (gồm cả đơn chưa gửi và đơn đã gửi), mới nhất lên trên.',
+  },
+  {
     key: 'all',
     label: 'Tất cả chưa gửi',
     hint: 'Đơn khách đã cọc hoặc sản phẩm không cần cọc, đã xác nhận, chưa có mã vận chuyển EMS.',
   },
-  { key: 'need_purchase', label: 'Cần đặt TQ', hint: 'Còn sản phẩm chưa có mã đơn 1688/Taobao. Mở link TQ, đặt hàng rồi dán mã đơn.' },
-  { key: 'waiting_arrival', label: 'Chờ hàng về', hint: 'Đã đặt đủ, chờ hàng về kho. Nhập mã vận chuyển TQ; đặt quá 10 ngày chưa về hiện chữ đỏ.' },
+  {
+    key: 'need_purchase',
+    label: 'Chưa đặt hàng',
+    hint: 'Đơn TQ còn sản phẩm chưa mua. Mở link TQ, đặt hàng rồi dán mã đơn hoặc chọn «Đã đặt».',
+  },
+  { key: 'purchased', label: 'Đã đặt', hint: 'Đơn TQ đã mua đủ mọi sản phẩm, chưa gửi khách.' },
+  {
+    key: 'has_tq_order',
+    label: 'Có mã đơn TQ',
+    hint: 'Đơn TQ chưa gửi có sản phẩm đã điền mã đơn đặt hàng (1688/Taobao).',
+  },
+  {
+    key: 'no_tq_order',
+    label: 'Chưa có mã đơn TQ',
+    hint: 'Đơn TQ chưa gửi còn sản phẩm chưa điền mã đơn đặt hàng (1688/Taobao).',
+  },
+  {
+    key: 'no_tracking',
+    label: 'Chưa có mã VC',
+    hint: 'Đơn có sản phẩm đã mua nhưng chưa có mã vận chuyển TQ (và chưa về kho).',
+  },
+  {
+    key: 'has_tracking',
+    label: 'Đã có mã VC',
+    hint: 'Đơn TQ chưa gửi có sản phẩm đã điền mã vận chuyển TQ.',
+  },
+  { key: 'waiting_arrival', label: 'Chờ hàng về', hint: 'Đã mua đủ, chờ hàng về kho. Đặt quá 10 ngày chưa về hiện chữ đỏ.' },
   { key: 'ready_to_ship', label: 'Đủ hàng – chờ gửi', hint: 'Mọi sản phẩm đã về kho — ghép đơn và gửi khách.' },
+  { key: 'shipped', label: 'Đã gửi', hint: 'Đơn đã gửi khách (có mã vận chuyển / EMS hoặc đã giao), gửi gần nhất lên trên.' },
+  {
+    key: 'out_of_stock',
+    label: 'Hết hàng',
+    hint: 'Đơn (chưa huỷ) có sản phẩm ở trạng thái «Hết hàng» — báo khách đổi mẫu hoặc hoàn cọc.',
+  },
+  {
+    key: 'returned',
+    label: 'Đơn hoàn',
+    hint: 'Đơn đã chuyển «Đã hoàn», hoặc vận đơn EMS đang báo hoàn (chưa giao thành công, chưa trả COD). Mới nhất lên trên.',
+  },
 ];
+
+/** Các tag mặc định cũ đã trùng với trạng thái sẵn có — ẩn đi nếu không có đơn nào gắn. */
+const STAGE_DUPLICATE_TAGS = new Set(['đã mua', 'đã gửi', 'hết hàng']);
+
+/** Các tag cố định không được xoá (ẩn nút ×). */
+const LOCKED_TAGS = new Set(['sửa cod', 'đã xác nhận', 'đang đóng hàng']);
+
+/** Mục mặc định / tự động — chỉ dùng để lọc, không đánh số để gõ. */
+const AUTO_ONLY_STAGES = new Set<PurchaseStage>([
+  'all_orders',
+  'need_purchase',
+  'has_tq_order',
+  'no_tq_order',
+  'no_tracking',
+  'has_tracking',
+  'waiting_arrival',
+]);
+
+type PillPalette = {
+  idle: string;
+  solid: string;
+};
+
+const STAGE_PALETTE: Record<StageTab, PillPalette> = {
+  all_orders: {
+    idle: 'bg-slate-100 text-slate-800 ring-1 ring-slate-200 hover:bg-slate-200/70',
+    solid: '#1e293b',
+  },
+  all: {
+    idle: 'bg-amber-50 text-amber-800 ring-1 ring-amber-300 hover:bg-amber-100',
+    solid: '#d97706',
+  },
+  need_purchase: {
+    idle: 'bg-orange-50 text-orange-800 ring-1 ring-orange-200 hover:bg-orange-100',
+    solid: '#ea580c',
+  },
+  purchased: {
+    idle: 'bg-blue-50 text-blue-800 ring-1 ring-blue-200 hover:bg-blue-100',
+    solid: '#2563eb',
+  },
+  has_tq_order: {
+    idle: 'bg-sky-50 text-sky-800 ring-1 ring-sky-200 hover:bg-sky-100',
+    solid: '#0284c7',
+  },
+  no_tq_order: {
+    idle: 'bg-yellow-50 text-yellow-800 ring-1 ring-yellow-300 hover:bg-yellow-100',
+    solid: '#ca8a04',
+  },
+  no_tracking: {
+    idle: 'bg-amber-50 text-amber-800 ring-1 ring-amber-200 hover:bg-amber-100',
+    solid: '#d97706',
+  },
+  has_tracking: {
+    idle: 'bg-teal-50 text-teal-800 ring-1 ring-teal-200 hover:bg-teal-100',
+    solid: '#0d9488',
+  },
+  waiting_arrival: {
+    idle: 'bg-indigo-50 text-indigo-800 ring-1 ring-indigo-200 hover:bg-indigo-100',
+    solid: '#4f46e5',
+  },
+  ready_to_ship: {
+    idle: 'bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200 hover:bg-emerald-100',
+    solid: '#059669',
+  },
+  shipped: {
+    idle: 'bg-green-50 text-green-800 ring-1 ring-green-200 hover:bg-green-100',
+    solid: '#16a34a',
+  },
+  out_of_stock: {
+    idle: 'bg-red-50 text-red-700 ring-1 ring-red-200 hover:bg-red-100',
+    solid: '#dc2626',
+  },
+  returned: {
+    idle: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200 hover:bg-rose-100',
+    solid: '#e11d48',
+  },
+};
+
+function orderMatchesSearchInstant(order: AdminOrder, rawQuery: string): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+  const hayParts: string[] = [
+    order.order_code || '',
+    order.customer_name || '',
+    order.customer_phone || '',
+    order.tracking_number || '',
+  ];
+  for (const it of order.items || []) {
+    if (it.tq_tracking_no) hayParts.push(it.tq_tracking_no);
+    if (it.tq_order_no) hayParts.push(it.tq_order_no);
+    if (it.product_sku) hayParts.push(it.product_sku);
+  }
+  const hay = hayParts.join(' ').toLowerCase();
+  const hayCompact = hay.replace(/\s+/g, '');
+  return q
+    .split(/\s+/)
+    .filter(Boolean)
+    .every((tok) => hay.includes(tok) || hayCompact.includes(tok.replace(/-/g, '')));
+}
+
+function tagPillPalette(tag: string): PillPalette {
+  const k = tag.trim().toLowerCase();
+  if (k === 'sửa cod') {
+    return {
+      idle: 'bg-amber-100 text-amber-900 ring-1 ring-amber-300 hover:bg-amber-200/70',
+      solid: '#d97706',
+    };
+  }
+  if (k === 'hết hàng') {
+    return {
+      idle: 'bg-red-100 text-red-800 ring-1 ring-red-200 hover:bg-red-200/70',
+      solid: '#dc2626',
+    };
+  }
+  if (k === 'đã gửi') {
+    return {
+      idle: 'bg-green-100 text-green-800 ring-1 ring-green-200 hover:bg-green-200/70',
+      solid: '#16a34a',
+    };
+  }
+  return {
+    idle: 'bg-violet-100 text-violet-900 ring-1 ring-violet-200 hover:bg-violet-200/70',
+    solid: '#7c3aed',
+  };
+}
 
 const CHANNEL_LABEL: Record<string, string> = {
   zalo: 'Zalo',
@@ -52,32 +223,9 @@ function formatVnd(n: number | string) {
   return new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' }).format(v);
 }
 
-function daysSinceDeposit(order: AdminOrder): number | null {
-  const iso = order.deposit_paid_at || order.created_at;
-  if (!iso) return null;
-  const start = new Date(iso);
-  if (Number.isNaN(start.getTime())) return null;
-  const dayKey = (d: Date) =>
-    new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(d);
-  const elapsed = Date.parse(`${dayKey(new Date())}T00:00:00Z`) - Date.parse(`${dayKey(start)}T00:00:00Z`);
-  if (!Number.isFinite(elapsed)) return null;
-  return Math.max(0, Math.round(elapsed / 86_400_000));
-}
-
-function amountDue(order: AdminOrder): number {
-  return Math.max(0, Math.round(Number(order.total_amount || 0) - Number(order.deposit_paid || 0)));
-}
-
-function productLine(order: AdminOrder): string {
-  const items = order.items || [];
-  const name = (items[0]?.product_name || '').trim();
-  if (!name) return 'Chưa có tên sản phẩm';
-  if (items.length <= 1) return name;
-  return `${name} (+${items.length - 1})`;
-}
-
 export default function UnshippedReceivablePage() {
-  const [loading, setLoading] = useState(true);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [orders, setOrders] = useState<AdminOrder[]>([]);
   const [receivable, setReceivable] = useState<DepositedNoEmsReceivable | null>(null);
@@ -88,10 +236,111 @@ export default function UnshippedReceivablePage() {
   const [period, setPeriod] = useState<DepositPeriod>('all');
   const [detailOrder, setDetailOrder] = useState<AdminOrder | null>(null);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
-  const [stage, setStage] = useState<StageTab>('all');
+  const [selectedStages, setSelectedStages] = useState<PurchaseStage[]>([]);
   const [stageCounts, setStageCounts] = useState<Record<PurchaseStage, number> | null>(null);
   const [externalOpen, setExternalOpen] = useState(false);
   const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [shopFilter, setShopFilter] = useState<string | null>(null);
+  const [tagUsage, setTagUsage] = useState<OrderTagUsage[]>([]);
+  const [newTag, setNewTag] = useState('');
+  const [addingTag, setAddingTag] = useState(false);
+  const [confirmDeleteTagId, setConfirmDeleteTagId] = useState<number | null>(null);
+  const [tagBusy, setTagBusy] = useState(false);
+  const [exportTarget, setExportTarget] = useState<string>('current');
+  const [exporting, setExporting] = useState(false);
+  const [selectedOrderIds, setSelectedOrderIds] = useState<Set<number>>(new Set());
+  const [selectedOrderCache, setSelectedOrderCache] = useState<Record<number, AdminOrder>>({});
+  const [dispatchOpen, setDispatchOpen] = useState(false);
+  const [dispatchOrders, setDispatchOrders] = useState<AdminOrder[]>([]);
+  const [dispatchSourceLabel, setDispatchSourceLabel] = useState<string>('');
+  const [dispatchLoading, setDispatchLoading] = useState(false);
+  const [dispatchDates, setDispatchDates] = useState<EmsDispatchDateGroup[]>([]);
+  const [selectedDispatchDate, setSelectedDispatchDate] = useState<string>('');
+  const [selectedDispatchBatch, setSelectedDispatchBatch] = useState<string>('all');
+  const [exportingEms, setExportingEms] = useState(false);
+  const [lastDispatch, setLastDispatch] = useState<EmsDispatchResult | null>(null);
+  const loadSeqRef = useRef(0);
+  const lastSearchSyncRef = useRef(0);
+
+  const hasAnyFilter = selectedStages.length > 0 || selectedTags.length > 0 || !!shopFilter;
+
+  const visibleTags = tagUsage.filter(
+    (t) => t.count > 0 || !STAGE_DUPLICATE_TAGS.has(t.tag.trim().toLowerCase()),
+  );
+
+  // Chỉ đánh số cho các mục thao tác được (bỏ «Tất cả chưa gửi» và các mục tự động như «Chưa có mã VC», «Chờ hàng về»).
+  const stageCodeTabs = STAGE_TABS.filter(
+    (t): t is { key: PurchaseStage; label: string; hint: string } =>
+      t.key !== 'all' && !AUTO_ONLY_STAGES.has(t.key),
+  );
+  const stageCodeByKey = new Map<PurchaseStage, number>(stageCodeTabs.map((t, idx) => [t.key, idx + 1]));
+  const quickCodes: QuickStatusCode[] = [
+    ...stageCodeTabs.map((t, idx) => ({
+      code: idx + 1,
+      kind: 'stage' as const,
+      stage: t.key,
+      label: t.label,
+    })),
+    ...visibleTags.map((t, idx) => ({
+      code: stageCodeTabs.length + idx + 1,
+      kind: 'tag' as const,
+      tag: t.tag,
+      label: t.tag,
+    })),
+  ];
+
+  const activeFilterLabels = [
+    ...selectedStages.map((s) => STAGE_TABS.find((t) => t.key === s)?.label ?? s),
+    ...selectedTags,
+    ...(shopFilter ? [`Shop TQ: ${shopFilter}`] : []),
+  ];
+
+  const refreshTags = useCallback(() => {
+    adminOrderAPI
+      .getOrderTags()
+      .then(setTagUsage)
+      .catch(() => undefined);
+  }, []);
+
+  const refreshDispatchBatches = useCallback((preferDate?: string, preferBatchId?: number) => {
+    adminOrderAPI
+      .listEmsDispatchBatches()
+      .then((res) => {
+        const dates = res.dates || [];
+        setDispatchDates(dates);
+        if (dates.length === 0) {
+          setSelectedDispatchDate('');
+          setSelectedDispatchBatch('all');
+          return;
+        }
+        const targetDate =
+          (preferDate && dates.some((d) => d.dispatch_date === preferDate) ? preferDate : null) ||
+          dates[0].dispatch_date;
+        setSelectedDispatchDate((cur) => {
+          if (preferDate && dates.some((d) => d.dispatch_date === preferDate)) return preferDate;
+          if (cur && dates.some((d) => d.dispatch_date === cur)) return cur;
+          return targetDate;
+        });
+        if (preferBatchId != null) {
+          setSelectedDispatchBatch(String(preferBatchId));
+        }
+      })
+      .catch(() => undefined);
+  }, []);
+
+  const refreshCounts = useCallback(() => {
+    adminOrderAPI
+      .getPurchaseCounts()
+      .then(setStageCounts)
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    refreshCounts();
+    refreshTags();
+    refreshDispatchBatches();
+  }, [refreshCounts, refreshTags, refreshDispatchBatches]);
 
   const notify = (type: 'ok' | 'err', msg: string) => {
     setToast({ type, msg });
@@ -99,21 +348,23 @@ export default function UnshippedReceivablePage() {
   };
 
   const load = useCallback(async () => {
-    setLoading(true);
+    const seq = ++loadSeqRef.current;
+    setRefreshing(true);
     setError(null);
     try {
-      adminOrderAPI
-        .getPurchaseCounts()
-        .then(setStageCounts)
-        .catch(() => undefined);
       const data = await adminOrderAPI.getAllOrders({
-        ...(stage === 'all'
-          ? { preset: 'awaiting_ship' as const, deposit_preset: period === 'all' ? undefined : period }
-          : { purchase_stage: stage }),
+        ...(hasAnyFilter
+          ? {
+              purchase_stage: selectedStages.length > 0 ? selectedStages.join(',') : undefined,
+              tag: selectedTags.length > 0 ? selectedTags.join(',') : undefined,
+              shop_name_chinese: shopFilter || undefined,
+            }
+          : { preset: 'awaiting_ship' as const, deposit_preset: period === 'all' ? undefined : period }),
         q: appliedSearch || undefined,
         skip: (page - 1) * PAGE_SIZE,
         limit: PAGE_SIZE,
       });
+      if (seq !== loadSeqRef.current) return;
       const total = data.pagination?.filtered_total ?? data.items.length;
       const maxPage = Math.max(1, Math.ceil(total / PAGE_SIZE));
       if (total > 0 && page > maxPage) {
@@ -121,16 +372,25 @@ export default function UnshippedReceivablePage() {
         return;
       }
       setOrders(data.items);
+      setSelectedOrderCache((prev) => {
+        const next = { ...prev };
+        for (const o of data.items) {
+          if (next[o.id]) next[o.id] = o;
+        }
+        return next;
+      });
       setFilteredTotal(total);
-      if (stage === 'all' || data.receivable) setReceivable(data.receivable ?? null);
+      if (data.receivable) setReceivable(data.receivable);
     } catch (err: unknown) {
-      setOrders([]);
-      setReceivable(null);
+      if (seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Không tải được danh sách đơn chưa gửi');
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setInitialLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, [appliedSearch, page, period, stage]);
+  }, [appliedSearch, hasAnyFilter, page, period, selectedStages, selectedTags, shopFilter]);
 
   const openOrderByCode = async (code: string) => {
     try {
@@ -140,31 +400,178 @@ export default function UnshippedReceivablePage() {
     }
   };
 
-  const refreshCounts = () => {
-    adminOrderAPI
-      .getPurchaseCounts()
-      .then(setStageCounts)
-      .catch(() => undefined);
-  };
-
   useEffect(() => {
     void load();
   }, [load]);
 
+  // Lọc trực tiếp theo từng ký tự / cụm số (leading + trailing 60ms): gõ số nào tự lọc ngay, không cần bấm Enter.
   useEffect(() => {
+    const trimmed = search.trim();
+    if (trimmed === appliedSearch) return;
+    const elapsed = Date.now() - lastSearchSyncRef.current;
+    const delay = elapsed >= 60 ? 0 : 60 - elapsed;
     const timer = window.setTimeout(() => {
-      setAppliedSearch(search.trim());
+      lastSearchSyncRef.current = Date.now();
+      setAppliedSearch(trimmed);
       setPage(1);
-    }, 400);
+    }, delay);
     return () => window.clearTimeout(timer);
-  }, [search]);
+  }, [search, appliedSearch]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredTotal / PAGE_SIZE));
-  const displayFrom = filteredTotal === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
-  const displayTo = Math.min(page * PAGE_SIZE, filteredTotal);
+  const handleExportExcel = async () => {
+    setExporting(true);
+    try {
+      if (exportTarget === 'current') {
+        await adminOrderAPI.exportPurchaseExcel({
+          ...(hasAnyFilter
+            ? {
+                purchase_stage: selectedStages.length > 0 ? selectedStages.join(',') : undefined,
+                tag: selectedTags.length > 0 ? selectedTags.join(',') : undefined,
+                shop_name_chinese: shopFilter || undefined,
+              }
+            : { preset: 'awaiting_ship' as const, deposit_preset: period === 'all' ? undefined : period }),
+          q: appliedSearch || undefined,
+        });
+      } else if (exportTarget === 'preset:awaiting_ship') {
+        await adminOrderAPI.exportPurchaseExcel({ preset: 'awaiting_ship' });
+      } else if (exportTarget.startsWith('stage:')) {
+        const st = exportTarget.slice('stage:'.length) as PurchaseStage;
+        await adminOrderAPI.exportPurchaseExcel({ purchase_stage: st });
+      } else if (exportTarget.startsWith('tag:')) {
+        const t = exportTarget.slice('tag:'.length);
+        await adminOrderAPI.exportPurchaseExcel({ tag: t });
+      }
+      notify('ok', 'Đã xuất file Excel');
+    } catch (err: unknown) {
+      notify('err', err instanceof Error ? err.message : 'Không xuất được file Excel');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleToggleOrderSelect = (orderId: number) => {
+    const found = orders.find((o) => o.id === orderId);
+    setSelectedOrderIds((prev) => {
+      const n = new Set(prev);
+      if (n.has(orderId)) n.delete(orderId);
+      else n.add(orderId);
+      return n;
+    });
+    if (found) {
+      setSelectedOrderCache((prev) => ({ ...prev, [orderId]: found }));
+    }
+  };
+
+  const handleToggleSelectAll = (visibleIds: number[]) => {
+    const allIn = visibleIds.length > 0 && visibleIds.every((id) => selectedOrderIds.has(id));
+    setSelectedOrderIds((prev) => {
+      const n = new Set(prev);
+      if (allIn) visibleIds.forEach((id) => n.delete(id));
+      else visibleIds.forEach((id) => n.add(id));
+      return n;
+    });
+    if (!allIn) {
+      setSelectedOrderCache((prev) => {
+        const next = { ...prev };
+        for (const o of orders) next[o.id] = o;
+        return next;
+      });
+    }
+  };
+
+  const selectedOrdersList: AdminOrder[] = [...selectedOrderIds]
+    .map((id) => orders.find((o) => o.id === id) || selectedOrderCache[id])
+    .filter((o): o is AdminOrder => Boolean(o));
+
+  const packingTagCount =
+    tagUsage.find((t) => t.tag.trim().toLowerCase() === 'đang đóng hàng')?.count ?? 0;
+
+  const handleOpenDispatch = async () => {
+    if (selectedOrdersList.length > 0) {
+      setDispatchOrders(selectedOrdersList);
+      setDispatchSourceLabel(`${selectedOrdersList.length} đơn đã tích chọn`);
+      setDispatchOpen(true);
+      return;
+    }
+    setDispatchLoading(true);
+    try {
+      const first = await adminOrderAPI.getAllOrders({
+        preset: 'awaiting_ship',
+        tag: 'Đang đóng hàng',
+        skip: 0,
+        limit: 200,
+      });
+      let items = [...first.items];
+      const total = first.pagination?.filtered_total ?? items.length;
+      while (items.length < total) {
+        const next = await adminOrderAPI.getAllOrders({
+          preset: 'awaiting_ship',
+          tag: 'Đang đóng hàng',
+          skip: items.length,
+          limit: 200,
+        });
+        if (!next.items.length) break;
+        items = [...items, ...next.items];
+      }
+      if (items.length === 0) {
+        notify('err', 'Chưa có đơn nào đang gắn tag «Đang đóng hàng» (hoặc tích chọn đơn để gửi EMS)');
+        return;
+      }
+      setDispatchOrders(items);
+      setDispatchSourceLabel(`${items.length} đơn «Đang đóng hàng»`);
+      setDispatchOpen(true);
+    } catch (err: unknown) {
+      notify('err', err instanceof Error ? err.message : 'Không tải được danh sách đơn đang đóng hàng');
+    } finally {
+      setDispatchLoading(false);
+    }
+  };
+
+  const activeDateGroup = dispatchDates.find((d) => d.dispatch_date === selectedDispatchDate) || dispatchDates[0] || null;
+
+  const handleExportEmsExcel = async (override?: { batch_id?: number; dispatch_date?: string }) => {
+    setExportingEms(true);
+    try {
+      if (override) {
+        await adminOrderAPI.exportEmsDispatchExcel(override);
+      } else if (!activeDateGroup) {
+        notify('err', 'Chưa có đợt gửi hàng EMS nào để xuất');
+        return;
+      } else if (selectedDispatchBatch === 'all' || activeDateGroup.batches.length === 1) {
+        if (activeDateGroup.batches.length === 1) {
+          await adminOrderAPI.exportEmsDispatchExcel({ batch_id: activeDateGroup.batches[0].id });
+        } else {
+          await adminOrderAPI.exportEmsDispatchExcel({ dispatch_date: activeDateGroup.dispatch_date });
+        }
+      } else {
+        await adminOrderAPI.exportEmsDispatchExcel({ batch_id: Number(selectedDispatchBatch) });
+      }
+      notify('ok', 'Đã xuất file Excel gửi EMS');
+    } catch (err: unknown) {
+      notify('err', err instanceof Error ? err.message : 'Không xuất được file Excel gửi EMS');
+    } finally {
+      setExportingEms(false);
+    }
+  };
+
+  // Khi toàn bộ kết quả đã nằm trên trang hiện tại và người dùng đang gõ thêm ký tự, lọc tức thì 0ms trước khi server trả kết quả xác nhận.
+  const trimmedSearch = search.trim();
+  const useInstantNarrow =
+    trimmedSearch.length > 0 &&
+    trimmedSearch !== appliedSearch &&
+    filteredTotal <= orders.length &&
+    (!appliedSearch || trimmedSearch.toLowerCase().includes(appliedSearch.toLowerCase()));
+  const displayedOrders = useInstantNarrow
+    ? orders.filter((o) => orderMatchesSearchInstant(o, trimmedSearch))
+    : orders;
+  const displayedTotal = useInstantNarrow ? displayedOrders.length : filteredTotal;
+
+  const totalPages = Math.max(1, Math.ceil(displayedTotal / PAGE_SIZE));
+  const displayFrom = displayedTotal === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
+  const displayTo = Math.min(page * PAGE_SIZE, displayedTotal);
 
   return (
-    <div className="mx-auto max-w-5xl p-4 sm:p-6">
+    <div className="mx-auto max-w-[1700px] p-4 sm:p-6">
       {toast ? (
         <div
           className={`fixed top-24 right-4 z-[100] max-w-[min(20rem,calc(100vw-2rem))] rounded-lg px-4 py-2 shadow-lg sm:right-6 ${
@@ -182,9 +589,52 @@ export default function UnshippedReceivablePage() {
         onCreated={(order) => {
           setExternalOpen(false);
           notify('ok', `Đã tạo đơn ${order.order_code}`);
+          // Đưa đơn vừa tạo nhảy ngay lên đầu danh sách (hàng #1)
+          setOrders((prev) => [order, ...prev.filter((row) => row.id !== order.id)]);
+          setFilteredTotal((n) => n + 1);
+          const alreadyDefault =
+            selectedStages.length === 0 &&
+            selectedTags.length === 0 &&
+            !shopFilter &&
+            period === 'all' &&
+            !appliedSearch &&
+            page === 1;
+          setSelectedStages([]);
+          setSelectedTags([]);
+          setShopFilter(null);
+          setPeriod('all');
+          setSearch('');
+          setAppliedSearch('');
           setPage(1);
-          if (order.fulfillment_source === 'china') setStage('need_purchase');
-          else void load();
+          refreshCounts();
+          refreshTags();
+          if (alreadyDefault) {
+            void load();
+          }
+        }}
+      />
+      <EmsDispatchModal
+        open={dispatchOpen}
+        orders={dispatchOrders}
+        sourceLabel={dispatchSourceLabel}
+        onClose={() => setDispatchOpen(false)}
+        onDispatched={(res) => {
+          setDispatchOpen(false);
+          setDispatchOrders([]);
+          setSelectedOrderIds(new Set());
+          setLastDispatch(res);
+          const skippedMsg =
+            res.skipped_already_sent.length > 0
+              ? ` (bỏ qua ${res.skipped_already_sent.length} đơn đã gửi trước đó)`
+              : '';
+          notify(
+            'ok',
+            `Đã gửi ${res.parcel_count} gói sang Vận chuyển EMS (Đợt ${res.dispatch_seq} · ${res.reference_codes[0]}…)${skippedMsg}`,
+          );
+          refreshDispatchBatches(res.dispatch_date, res.batch_id);
+          refreshCounts();
+          refreshTags();
+          void load();
         }}
       />
 
@@ -192,7 +642,7 @@ export default function UnshippedReceivablePage() {
         <div>
           <h1 className="text-xl font-bold text-gray-900 sm:text-2xl">Quản lý đơn đặt và gửi</h1>
           <p className="mt-1 text-sm text-gray-600">
-            Lên đơn → đặt hàng TQ → nhập mã vận chuyển → hàng về ghép đúng khách → gửi. Đơn chờ lâu nhất xếp trên.
+            Lên đơn → đặt hàng TQ → nhập mã vận chuyển → hàng về ghép đúng khách → gửi. Đơn mới nhất xếp trên.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -206,9 +656,9 @@ export default function UnshippedReceivablePage() {
           <button
             type="button"
             onClick={() => setExternalOpen(true)}
-            className="rounded-lg border border-[#ea580c] px-4 py-2 text-sm font-medium text-[#ea580c] hover:bg-orange-50"
+            className="rounded-lg bg-[#ea580c] px-4 py-2 text-sm font-medium text-white hover:bg-[#c2410c]"
           >
-            + Tạo đơn ngoài (Zalo/FB)
+            + Thêm đơn Zalo / FB
           </button>
         </div>
       </div>
@@ -225,7 +675,7 @@ export default function UnshippedReceivablePage() {
       <section className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-4 sm:px-5" aria-label="Tổng tiền cần thu">
         <p className="text-sm font-medium text-amber-900">Tổng tiền cần thu chưa gửi</p>
         <p className="mt-1 text-2xl font-bold tabular-nums text-amber-950 sm:text-3xl">
-          {receivable ? formatVnd(receivable.amount_due) : loading ? '…' : formatVnd(0)}
+          {receivable ? formatVnd(receivable.amount_due) : initialLoading ? '…' : formatVnd(0)}
         </p>
         <p className="mt-2 text-sm text-amber-900/80">
           {receivable ? `${receivable.order_count} đơn` : '—'}
@@ -237,18 +687,21 @@ export default function UnshippedReceivablePage() {
         </p>
       </section>
 
-      <div className={`mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6 ${stage === 'all' ? '' : 'hidden'}`} role="group" aria-label="Thống kê theo kỳ">
+      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6" role="group" aria-label="Thống kê theo kỳ">
         {PERIOD_OPTIONS.map((option) => {
           const stat =
             option.key === 'all'
               ? receivable
               : receivable?.periods?.find((row) => row.key === option.key);
-          const selected = period === option.key;
+          const selected = !hasAnyFilter && period === option.key;
           return (
             <button
               key={option.key}
               type="button"
               onClick={() => {
+                setSelectedStages([]);
+                setSelectedTags([]);
+                setShopFilter(null);
                 setPeriod(option.key);
                 setPage(1);
               }}
@@ -279,65 +732,521 @@ export default function UnshippedReceivablePage() {
         />
       </div>
 
-      <div className="flex flex-wrap gap-2" role="tablist" aria-label="Giai đoạn đơn">
+      <div className="flex flex-wrap items-center gap-1.5" role="toolbar" aria-label="Lọc trạng thái và tag đơn">
         {STAGE_TABS.map((t) => {
           const count =
             t.key === 'all' ? receivable?.order_count : stageCounts?.[t.key as PurchaseStage];
-          const selected = stage === t.key;
+          const selected =
+            t.key === 'all' ? !hasAnyFilter : selectedStages.includes(t.key as PurchaseStage);
+          const code = t.key === 'all' ? null : stageCodeByKey.get(t.key) ?? null;
+          const pal = STAGE_PALETTE[t.key];
           return (
             <button
               key={t.key}
               type="button"
-              role="tab"
-              aria-selected={selected}
+              aria-pressed={selected}
               onClick={() => {
-                setStage(t.key);
+                if (t.key === 'all') {
+                  setSelectedStages([]);
+                  setSelectedTags([]);
+                  setShopFilter(null);
+                } else if (t.key === 'all_orders') {
+                  setSelectedStages((prev) => (prev.includes('all_orders') ? [] : ['all_orders']));
+                } else {
+                  const key = t.key as PurchaseStage;
+                  setSelectedStages((prev) => {
+                    const clean: PurchaseStage[] = prev.filter((x) => x !== 'all_orders');
+                    return clean.includes(key) ? clean.filter((x) => x !== key) : [...clean, key];
+                  });
+                }
                 setPage(1);
               }}
-              className={`rounded-lg px-3 py-2 text-sm font-medium ${
-                selected ? 'bg-[#ea580c] text-white' : 'bg-white text-gray-700 ring-1 ring-gray-200 hover:bg-gray-50'
+              style={selected ? { backgroundColor: pal.solid, color: '#ffffff' } : undefined}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors sm:text-sm ${
+                selected ? 'shadow-sm' : pal.idle
               }`}
+              title={t.key === 'all' ? 'Bỏ toàn bộ bộ lọc' : 'Bấm để chọn / bỏ chọn (có thể chọn nhiều mục cùng lúc)'}
             >
-              {t.label} ({count ?? '—'})
+              {code != null ? (
+                <span
+                  style={
+                    selected
+                      ? { backgroundColor: '#ffffff', color: pal.solid }
+                      : { backgroundColor: pal.solid, color: '#ffffff' }
+                  }
+                  className="inline-flex h-4 min-w-[1.15rem] items-center justify-center rounded px-1 font-mono text-[10px] font-bold"
+                >
+                  {code}
+                </span>
+              ) : null}
+              <span>
+                {t.label} ({count ?? '—'})
+              </span>
             </button>
           );
         })}
+
+        {visibleTags.length > 0 ? (
+          <span className="mx-0.5 hidden h-5 w-px bg-gray-300 sm:inline-block" aria-hidden="true" />
+        ) : null}
+
+        {visibleTags.map((t, idx) => {
+          const selected = selectedTags.some((x) => x.toLowerCase() === t.tag.toLowerCase());
+          const confirming = confirmDeleteTagId === t.id;
+          const isLocked = Boolean(t.locked) || LOCKED_TAGS.has(t.tag.trim().toLowerCase());
+          const code = stageCodeTabs.length + idx + 1;
+          const pal = tagPillPalette(t.tag);
+          return (
+            <span
+              key={t.id}
+              style={selected ? { backgroundColor: pal.solid, color: '#ffffff' } : undefined}
+              className={`inline-flex items-center rounded-lg text-xs font-medium transition-colors ${
+                selected ? 'shadow-sm' : pal.idle
+              }`}
+            >
+              <button
+                type="button"
+                aria-pressed={selected}
+                onClick={() => {
+                  setConfirmDeleteTagId(null);
+                  setSelectedTags((prev) =>
+                    selected
+                      ? prev.filter((x) => x.toLowerCase() !== t.tag.toLowerCase())
+                      : [...prev, t.tag],
+                  );
+                  setPage(1);
+                }}
+                className={`inline-flex items-center gap-1.5 py-1.5 pl-2 ${isLocked ? 'pr-2.5' : 'pr-1'}`}
+                title={`Mã ${code} — Bấm để chọn / bỏ chọn tag «${t.tag}» (có thể chọn nhiều mục & tag cùng lúc)`}
+              >
+                <span
+                  style={
+                    selected
+                      ? { backgroundColor: '#ffffff', color: pal.solid }
+                      : { backgroundColor: pal.solid, color: '#ffffff' }
+                  }
+                  className="inline-flex h-4 min-w-[1.15rem] items-center justify-center rounded px-1 font-mono text-[10px] font-bold"
+                >
+                  {code}
+                </span>
+                <span>
+                  {t.tag} ({t.count})
+                </span>
+              </button>
+              {isLocked ? null : confirming ? (
+                <button
+                  type="button"
+                  disabled={tagBusy}
+                  onClick={async () => {
+                    setTagBusy(true);
+                    try {
+                      await adminOrderAPI.deleteOrderTagOption(t.id);
+                      if (selected) {
+                        setSelectedTags((prev) => prev.filter((x) => x.toLowerCase() !== t.tag.toLowerCase()));
+                      }
+                      setConfirmDeleteTagId(null);
+                      refreshTags();
+                      void load();
+                      notify('ok', `Đã xoá tag «${t.tag}»`);
+                    } catch (err: unknown) {
+                      notify('err', err instanceof Error ? err.message : 'Không xoá được tag');
+                    } finally {
+                      setTagBusy(false);
+                    }
+                  }}
+                  className="mr-1 rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-red-700"
+                  aria-label={`Xác nhận xoá tag ${t.tag}`}
+                >
+                  Xoá?
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={tagBusy}
+                  onClick={() => {
+                    setConfirmDeleteTagId(t.id);
+                    window.setTimeout(() => {
+                      setConfirmDeleteTagId((cur) => (cur === t.id ? null : cur));
+                    }, 4000);
+                  }}
+                  className="py-1.5 pl-0.5 pr-2 opacity-50 hover:text-red-600 hover:opacity-100"
+                  aria-label={`Xoá tag ${t.tag}`}
+                  title="Bấm để xoá tag"
+                >
+                  ×
+                </button>
+              )}
+            </span>
+          );
+        })}
+
+        {addingTag ? (
+          <form
+            className="inline-flex items-center gap-1"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const name = newTag.trim();
+              if (!name) return;
+              setTagBusy(true);
+              try {
+                await adminOrderAPI.addOrderTagOption(name);
+                setNewTag('');
+                setAddingTag(false);
+                refreshTags();
+                notify('ok', `Đã thêm tag «${name}»`);
+              } catch (err: unknown) {
+                notify('err', err instanceof Error ? err.message : 'Không thêm được tag');
+              } finally {
+                setTagBusy(false);
+              }
+            }}
+          >
+            <input
+              autoFocus
+              value={newTag}
+              onChange={(e) => setNewTag(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setAddingTag(false);
+                  setNewTag('');
+                }
+              }}
+              maxLength={30}
+              placeholder="Tên tag…"
+              className="w-28 rounded-lg border border-violet-300 bg-white px-2 py-1 text-xs focus:border-violet-500 focus:outline-none"
+              aria-label="Tên tag mới"
+            />
+            <button
+              type="submit"
+              disabled={tagBusy || !newTag.trim()}
+              className="rounded-lg bg-violet-600 px-2 py-1 text-xs font-medium text-white hover:bg-violet-700 disabled:opacity-40"
+            >
+              Lưu
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAddingTag(false);
+                setNewTag('');
+              }}
+              className="rounded-lg px-1.5 py-1 text-xs text-gray-500 hover:bg-gray-100"
+              aria-label="Huỷ thêm tag"
+            >
+              ×
+            </button>
+          </form>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setAddingTag(true)}
+            className="rounded-lg border border-dashed border-gray-300 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-600 hover:border-violet-400 hover:text-violet-700"
+          >
+            + Thêm tag
+          </button>
+        )}
       </div>
-      <p className="mt-2 text-xs text-gray-500">{STAGE_TABS.find((t) => t.key === stage)?.hint}</p>
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+        <p className="min-h-[1rem] text-xs text-gray-500">
+          {!hasAnyFilter
+            ? STAGE_TABS.find((t) => t.key === 'all')?.hint
+            : selectedStages.length === 1 && selectedTags.length === 0 && !shopFilter
+              ? STAGE_TABS.find((t) => t.key === selectedStages[0])?.hint
+              : `Đang lọc kết hợp: ${activeFilterLabels.join(' + ')} (bấm lại mục đang chọn để bỏ).`}
+        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Xuất Excel file gửi EMS 16 cột theo ngày & đợt gửi */}
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-blue-200 bg-blue-50/70 px-2 py-1">
+            <span className="text-[11px] font-semibold text-blue-800">File gửi EMS:</span>
+            {dispatchDates.length > 0 ? (
+              <>
+                <select
+                  value={activeDateGroup?.dispatch_date || ''}
+                  onChange={(e) => {
+                    setSelectedDispatchDate(e.target.value);
+                    setSelectedDispatchBatch('all');
+                  }}
+                  disabled={exportingEms}
+                  aria-label="Chọn ngày gửi EMS"
+                  className="rounded border border-blue-200 bg-white px-2 py-1 text-xs text-gray-800 focus:border-blue-500 focus:outline-none"
+                >
+                  {dispatchDates.map((d) => (
+                    <option key={d.dispatch_date} value={d.dispatch_date}>
+                      {d.label} ({d.parcel_count} gói)
+                    </option>
+                  ))}
+                </select>
+                {activeDateGroup && activeDateGroup.batches.length > 1 ? (
+                  <select
+                    value={selectedDispatchBatch}
+                    onChange={(e) => setSelectedDispatchBatch(e.target.value)}
+                    disabled={exportingEms}
+                    aria-label="Chọn đợt gửi EMS trong ngày"
+                    className="rounded border border-blue-200 bg-white px-2 py-1 text-xs text-gray-800 focus:border-blue-500 focus:outline-none"
+                  >
+                    <option value="all">Cả ngày ({activeDateGroup.parcel_count} gói)</option>
+                    {activeDateGroup.batches.map((b) => (
+                      <option key={b.id} value={String(b.id)}>
+                        Đợt {b.dispatch_seq}
+                        {b.time_label ? ` (${b.time_label})` : ''} · {b.parcel_count} gói
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => void handleExportEmsExcel()}
+                  disabled={exportingEms}
+                  className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-3.5 w-3.5" aria-hidden="true">
+                    <path d="M10 3v9m0 0l-3.5-3.5M10 12l3.5-3.5M4 15.5h12" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                  <span>{exportingEms ? 'Đang xuất…' : 'Xuất file gửi EMS'}</span>
+                </button>
+              </>
+            ) : (
+              <span className="text-[11px] text-blue-700/70">Chưa có đợt gửi nào</span>
+            )}
+          </div>
+
+          {/* Xuất Excel danh sách quản lý theo trạng thái */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <select
+              value={exportTarget}
+              onChange={(e) => setExportTarget(e.target.value)}
+              disabled={exporting}
+              aria-label="Chọn trạng thái đơn cần xuất Excel"
+              className="rounded-lg border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-700 focus:border-emerald-600 focus:outline-none focus:ring-1 focus:ring-emerald-600 disabled:opacity-50"
+            >
+              <option value="current">Theo bộ lọc đang xem</option>
+              <optgroup label="Theo trạng thái đơn">
+                {STAGE_TABS.map((t) => (
+                  <option key={t.key} value={t.key === 'all' ? 'preset:awaiting_ship' : `stage:${t.key}`}>
+                    {t.label}
+                  </option>
+                ))}
+              </optgroup>
+              {visibleTags.length > 0 ? (
+                <optgroup label="Theo tag">
+                  {visibleTags.map((t) => (
+                    <option key={t.id} value={`tag:${t.tag}`}>
+                      Tag: {t.tag}
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
+            </select>
+            <button
+              type="button"
+              onClick={() => void handleExportExcel()}
+              disabled={exporting}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-emerald-700 disabled:opacity-60"
+            >
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-3.5 w-3.5" aria-hidden="true">
+                <path d="M10 3v9m0 0l-3.5-3.5M10 12l3.5-3.5M4 15.5h12" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              <span>{exporting ? 'Đang xuất…' : 'Xuất Excel'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
 
       <div className="mt-3">
         <label htmlFor="unshipped-search" className="sr-only">
-          Tìm đơn chưa gửi
+          Tìm mã vận chuyển, mã đơn, tên hoặc số điện thoại
         </label>
-        <input
-          id="unshipped-search"
-          type="search"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Tìm mã đơn, tên, số điện thoại"
-          className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"
-        />
+        <div className="relative">
+          <input
+            id="unshipped-search"
+            type="text"
+            inputMode="search"
+            autoComplete="off"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && search) {
+                e.preventDefault();
+                setSearch('');
+                setAppliedSearch('');
+                setPage(1);
+              }
+            }}
+            placeholder="Gõ mã vận chuyển (TQ / EMS), cụm số, mã đơn, mã SP, tên, SĐT — tự lọc ngay không cần Enter"
+            className="w-full rounded-lg border border-gray-300 bg-white py-2 pl-3 pr-36 text-sm focus:border-[#ea580c] focus:outline-none focus:ring-1 focus:ring-[#ea580c]"
+          />
+          {search.trim() ? (
+            <div className="absolute inset-y-0 right-2 flex items-center gap-1.5">
+              <span
+                className={`rounded-full px-2 py-0.5 text-xs font-semibold tabular-nums ${
+                  refreshing && !useInstantNarrow
+                    ? 'bg-gray-100 text-gray-500'
+                    : displayedTotal === 0
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-orange-100 text-[#ea580c]'
+                }`}
+              >
+                {refreshing && !useInstantNarrow ? 'Đang lọc…' : `${displayedTotal} đơn khớp`}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch('');
+                  setAppliedSearch('');
+                  setPage(1);
+                }}
+                className="flex h-5 w-5 items-center justify-center rounded-full text-gray-400 hover:bg-gray-100 hover:text-gray-700"
+                aria-label="Xoá từ khoá tìm kiếm"
+                title="Xoá tìm kiếm (Esc)"
+              >
+                ×
+              </button>
+            </div>
+          ) : null}
+        </div>
       </div>
 
       <section className="mt-4" aria-label="Danh sách đơn chưa gửi">
         <div className="mb-2 flex items-baseline justify-between gap-3">
-          <h2 className="text-sm font-semibold text-gray-800">
-            {STAGE_TABS.find((t) => t.key === stage)?.label}
-            {stage === 'all' && period !== 'all'
-              ? ` · ${PERIOD_OPTIONS.find((option) => option.key === period)?.label}`
-              : ''}
-          </h2>
-          <button
-            type="button"
-            onClick={() => void load()}
-            className="text-sm font-medium text-[#ea580c] hover:underline"
-          >
-            Làm mới
-          </button>
+          <div className="flex flex-wrap items-baseline gap-2">
+            <h2 className="text-sm font-semibold text-gray-800">
+              {hasAnyFilter
+                ? activeFilterLabels.join(' + ')
+                : `${STAGE_TABS.find((t) => t.key === 'all')?.label}${
+                    period !== 'all'
+                      ? ` · ${PERIOD_OPTIONS.find((option) => option.key === period)?.label}`
+                      : ''
+                  }`}
+            </h2>
+            {shopFilter ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-orange-100 px-2.5 py-0.5 text-xs font-medium text-[#ea580c]">
+                <span className="max-w-[16rem] truncate" title={shopFilter}>
+                  Shop TQ: {shopFilter}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShopFilter(null);
+                    setPage(1);
+                  }}
+                  className="opacity-70 hover:text-red-600 hover:opacity-100"
+                  aria-label="Bỏ lọc shop Trung Quốc"
+                >
+                  ×
+                </button>
+              </span>
+            ) : null}
+            {hasAnyFilter ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedStages([]);
+                  setSelectedTags([]);
+                  setShopFilter(null);
+                  setPage(1);
+                }}
+                className="text-xs font-medium text-gray-500 hover:text-[#ea580c] hover:underline"
+              >
+                Xoá lọc
+              </button>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {refreshing && !initialLoading ? (
+              <span className="text-xs text-gray-400">Đang cập nhật…</span>
+            ) : null}
+            <button
+              type="button"
+              disabled={dispatchLoading}
+              onClick={() => void handleOpenDispatch()}
+              title={
+                selectedOrdersList.length > 0
+                  ? `Gửi ${selectedOrdersList.length} đơn đã tích chọn sang Vận chuyển EMS`
+                  : 'Tự động lấy toàn bộ đơn đang gắn tag «Đang đóng hàng» để gửi sang Vận chuyển EMS'
+              }
+              className={`rounded-lg px-3 py-1 text-xs font-semibold shadow-sm transition-colors disabled:opacity-60 ${
+                selectedOrdersList.length > 0 || packingTagCount > 0
+                  ? 'bg-blue-600 text-white hover:bg-blue-700'
+                  : 'border border-blue-300 bg-blue-50 text-blue-700 hover:bg-blue-100'
+              }`}
+            >
+              {dispatchLoading
+                ? 'Đang lấy đơn đóng hàng…'
+                : selectedOrdersList.length > 0
+                  ? `Gửi hàng EMS (${selectedOrdersList.length} đã chọn)`
+                  : packingTagCount > 0
+                    ? `Gửi hàng EMS (${packingTagCount} đang đóng)`
+                    : 'Gửi hàng EMS'}
+            </button>
+            {selectedOrdersList.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setSelectedOrderIds(new Set())}
+                className="text-xs text-gray-500 hover:text-gray-800 hover:underline"
+              >
+                Bỏ chọn
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => setExternalOpen(true)}
+              className="rounded-lg border border-[#ea580c] bg-orange-50 px-2.5 py-1 text-xs font-semibold text-[#ea580c] hover:bg-[#ea580c] hover:text-white"
+            >
+              + Thêm đơn Zalo
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                refreshCounts();
+                refreshTags();
+                void load();
+              }}
+              className="text-sm font-medium text-[#ea580c] hover:underline"
+            >
+              Làm mới
+            </button>
+          </div>
         </div>
 
+        {lastDispatch ? (
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+            <div>
+              <strong>Đã đồng bộ {lastDispatch.parcel_count} gói sang Vận chuyển EMS</strong>{' '}
+              (Đợt {lastDispatch.dispatch_seq} ngày {lastDispatch.dispatch_date.split('-').reverse().join('/')} · mã{' '}
+              <span className="font-mono font-semibold">{lastDispatch.reference_codes[0]}</span>
+              {lastDispatch.reference_codes.length > 1
+                ? ` – ${lastDispatch.reference_codes[lastDispatch.reference_codes.length - 1]}`
+                : ''}
+              {' · '}Tổng COD {formatVnd(lastDispatch.total_cod_amount)}).
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleExportEmsExcel({ batch_id: lastDispatch.batch_id })}
+                disabled={exportingEms}
+                className="rounded-md bg-emerald-600 px-2.5 py-1 font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                Tải file Excel gửi EMS
+              </button>
+              <Link
+                href="/admin/orders/shipping"
+                className="rounded-md border border-emerald-300 bg-white px-2.5 py-1 font-medium text-emerald-800 hover:bg-emerald-100"
+              >
+                Mở Vận chuyển EMS ↗
+              </Link>
+              <button
+                type="button"
+                onClick={() => setLastDispatch(null)}
+                className="px-1 text-emerald-700/70 hover:text-emerald-950"
+                aria-label="Đóng thông báo"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         {error ? (
-          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+          <div className="mb-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
             {error}{' '}
             <button type="button" onClick={() => void load()} className="font-medium underline">
               Thử lại
@@ -345,94 +1254,65 @@ export default function UnshippedReceivablePage() {
           </div>
         ) : null}
 
-        {loading ? (
+        {initialLoading ? (
           <p className="rounded-lg border border-gray-200 bg-white px-4 py-8 text-center text-sm text-gray-500">
             Đang tải danh sách…
           </p>
-        ) : null}
+        ) : displayedOrders.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-gray-300 bg-white px-4 py-8 text-center text-sm text-gray-500">
+            <p>
+              {trimmedSearch || appliedSearch
+                ? `Không có đơn khớp «${trimmedSearch || appliedSearch}» trong mục đang xem.`
+                : hasAnyFilter
+                  ? `Không có đơn nào khớp bộ lọc: ${activeFilterLabels.join(' + ')}.`
+                  : period === 'all'
+                    ? 'Không có đơn nào đang chờ gửi.'
+                    : 'Không có đơn nào trong kỳ này.'}
+            </p>
+            {(trimmedSearch || appliedSearch) && !selectedStages.includes('all_orders') ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedStages(['all_orders']);
+                  setSelectedTags([]);
+                  setShopFilter(null);
+                  setPage(1);
+                }}
+                className="mt-2.5 inline-flex items-center rounded-lg border border-[#ea580c] bg-orange-50 px-3 py-1.5 text-xs font-semibold text-[#ea580c] hover:bg-orange-100"
+              >
+                Tìm trong «Tất cả đơn» (gồm cả đơn đã gửi)
+              </button>
+            ) : null}
+          </div>
+        ) : (
+          <div>
+            <PurchaseSheetTable
+              orders={displayedOrders}
+              startIndex={displayFrom}
+              channelLabel={CHANNEL_LABEL}
+              quickCodes={quickCodes}
+              activeShopFilter={shopFilter}
+              searchQuery={trimmedSearch || appliedSearch}
+              onFilterShop={(shopName) => {
+                setShopFilter((cur) => (cur?.toLowerCase() === shopName.toLowerCase() ? null : shopName));
+                setPage(1);
+              }}
+              selectedOrderIds={selectedOrderIds}
+              onToggleOrderSelect={handleToggleOrderSelect}
+              onToggleSelectAll={handleToggleSelectAll}
+              onTagsChanged={refreshTags}
+              onOpenOrder={(order) => setDetailOrder(order)}
+              onChanged={(next) => {
+                setOrders((prev) => prev.map((row) => (row.id === next.id ? { ...row, ...next } : row)));
+                refreshCounts();
+              }}
+              onCopied={(msg) => notify('ok', msg)}
+              onError={(msg) => notify('err', msg)}
+            />
+          </div>
+        )}
 
-        {!loading && !error && orders.length === 0 ? (
-          <p className="rounded-lg border border-dashed border-gray-300 bg-white px-4 py-8 text-center text-sm text-gray-500">
-            {appliedSearch
-              ? 'Không có đơn khớp từ khóa.'
-              : stage !== 'all'
-                ? 'Không có đơn nào ở bước này.'
-                : period === 'all'
-                ? 'Không có đơn nào đang chờ gửi.'
-                : 'Không có đơn nào trong kỳ này.'}
-          </p>
-        ) : null}
-
-        {!loading && !error && orders.length > 0 ? (
-          <ul className="divide-y divide-gray-200 overflow-hidden rounded-xl border border-gray-200 bg-white">
-            {orders.map((order) => {
-              const days = daysSinceDeposit(order);
-              return (
-                <li key={order.id} className="px-3 py-3 sm:px-4">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-sm font-semibold text-gray-900">{order.order_code}</span>
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                            order.fulfillment_source === 'china'
-                              ? 'bg-red-50 text-red-700'
-                              : 'bg-emerald-50 text-emerald-700'
-                          }`}
-                        >
-                          {order.fulfillment_source === 'china' ? 'Trung Quốc' : 'Việt Nam'}
-                        </span>
-                        {order.order_channel && CHANNEL_LABEL[order.order_channel] ? (
-                          <span className="rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700">
-                            {CHANNEL_LABEL[order.order_channel]}
-                          </span>
-                        ) : null}
-                        {days != null ? (
-                          <span className="text-xs font-medium text-amber-700" title="Số ngày kể từ ngày đặt cọc (đơn không cần cọc: ngày đặt đơn)">
-                            {days} ngày
-                          </span>
-                        ) : null}
-                      </div>
-                      <p className="mt-1 truncate text-sm text-gray-800">
-                        {order.customer_name}
-                        <span className="text-gray-500"> · {order.customer_phone}</span>
-                      </p>
-                      <p className="mt-0.5 truncate text-xs text-gray-500">{productLine(order)}</p>
-                    </div>
-                    <div className="shrink-0 text-right">
-                      <p className="text-sm font-semibold tabular-nums text-gray-900">{formatVnd(amountDue(order))}</p>
-                      <p className="mt-0.5 text-[11px] text-gray-500">Cần thu</p>
-                      <p className="mt-1 text-[11px] tabular-nums text-gray-400">{formatVnd(order.total_amount)}</p>
-                    </div>
-                  </div>
-                  <div className="mt-2 flex justify-end">
-                    <button
-                      type="button"
-                      onClick={() => setDetailOrder(order)}
-                      className="inline-flex min-h-[36px] items-center rounded-lg border border-[#ea580c] px-3 py-1.5 text-xs font-semibold text-[#ea580c] hover:bg-orange-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#ea580c]"
-                    >
-                      Xem chi tiết
-                    </button>
-                  </div>
-                  {stage !== 'all' ? (
-                    <div className="mt-2">
-                      <PurchaseItemsPanel
-                        order={order}
-                        onChanged={(next) => {
-                          setOrders((prev) => prev.map((row) => (row.id === next.id ? { ...row, ...next } : row)));
-                          refreshCounts();
-                        }}
-                        onError={(msg) => notify('err', msg)}
-                      />
-                    </div>
-                  ) : null}
-                </li>
-              );
-            })}
-          </ul>
-        ) : null}
-
-        {!loading && filteredTotal > 0 ? (
+        {!initialLoading && filteredTotal > 0 ? (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm text-gray-600">
             <span>
               {displayFrom}–{displayTo} / {filteredTotal}
@@ -442,7 +1322,7 @@ export default function UnshippedReceivablePage() {
               <button
                 type="button"
                 onClick={() => setPage((p) => Math.max(1, p - 1))}
-                disabled={page <= 1 || loading}
+                disabled={page <= 1 || refreshing}
                 className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 hover:bg-gray-50 disabled:opacity-40"
               >
                 Trước
@@ -453,7 +1333,7 @@ export default function UnshippedReceivablePage() {
               <button
                 type="button"
                 onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                disabled={page >= totalPages || loading}
+                disabled={page >= totalPages || refreshing}
                 className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 hover:bg-gray-50 disabled:opacity-40"
               >
                 Sau

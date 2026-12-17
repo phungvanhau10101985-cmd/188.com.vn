@@ -376,6 +376,9 @@ export interface AdminOrderItem {
   product_code?: string | null;
   product_sku?: string | null;
   product_url?: string | null;
+  shop_name_chinese?: string | null;
+  short_ems_name?: string | null;
+  product_weight_grams?: number | null;
   product_name: string;
   product_image?: string | null;
   quantity: number;
@@ -397,7 +400,27 @@ export interface AdminOrderItem {
   received_at?: string | null;
 }
 
-export type PurchaseStage = 'need_purchase' | 'waiting_arrival' | 'ready_to_ship';
+export type PurchaseStage =
+  | 'all_orders'
+  | 'need_purchase'
+  | 'purchased'
+  | 'has_tq_order'
+  | 'no_tq_order'
+  | 'no_tracking'
+  | 'has_tracking'
+  | 'waiting_arrival'
+  | 'ready_to_ship'
+  | 'shipped'
+  | 'out_of_stock'
+  | 'returned';
+
+/** Tag có sẵn để gắn cho đơn + số đơn đang gắn. */
+export interface OrderTagUsage {
+  id: number;
+  tag: string;
+  count: number;
+  locked?: boolean;
+}
 
 export interface PurchaseOrderProgress {
   order_id: number;
@@ -474,6 +497,7 @@ export interface AdminOrder {
   remaining_amount?: number;
   tracking_number?: string | null;
   shipping_provider?: string | null;
+  shipped_at?: string | null;
   created_at: string;
   items: AdminOrderItem[];
   fulfillment_source: 'china' | 'vietnam';
@@ -487,6 +511,57 @@ export interface AdminOrder {
   sla_warnings?: string[];
   /** Kênh tạo đơn: web (rỗng/null) | zalo | facebook | other (đơn ngoài admin nhập tay) */
   order_channel?: string | null;
+  /** Tag admin gắn cho đơn (theo dõi nội bộ). */
+  admin_tags?: string[];
+  /** Trọng lượng đóng gói (gram) do người đóng nhập. */
+  shipping_weight_grams?: number | null;
+  /** Trọng lượng tự tính từ Product.weight trong DB (gram). */
+  auto_weight_grams?: number | null;
+  customer_note?: string | null;
+}
+
+export interface EmsDispatchParcelInput {
+  order_ids: number[];
+  product_name?: string;
+  weight_grams?: number;
+  quantity?: number;
+  goods_total?: number;
+  cod_amount?: number;
+  note?: string;
+  recipient_name?: string;
+  phone?: string;
+  address?: string;
+}
+
+export interface EmsDispatchResult {
+  ok: boolean;
+  batch_id: number;
+  dispatch_date: string;
+  dispatch_seq: number;
+  source_filename: string;
+  parcel_count: number;
+  order_count: number;
+  total_cod_amount: number;
+  reference_codes: string[];
+  skipped_already_sent: { order_code: string; reference_code: string }[];
+  tracking_refresh_job_id?: string | null;
+}
+
+export interface EmsDispatchBatchItem {
+  id: number;
+  dispatch_seq: number;
+  time_label: string;
+  parcel_count: number;
+  total_cod_amount: number;
+  source_filename: string;
+}
+
+export interface EmsDispatchDateGroup {
+  dispatch_date: string;
+  label: string;
+  parcel_count: number;
+  total_cod_amount: number;
+  batches: EmsDispatchBatchItem[];
 }
 
 export type ExternalOrderChannel = 'zalo' | 'facebook' | 'other';
@@ -548,6 +623,7 @@ export interface ExternalProductLookup {
   price: number;
   image?: string | null;
   source_url?: string | null;
+  shop_name_chinese?: string | null;
 }
 
 export interface AdminOrderListPagination {
@@ -3398,11 +3474,15 @@ export const adminOrderAPI = {
     deposit_preset?: 'today' | 'this_week' | 'last_week' | 'this_month' | 'last_month';
     q?: string;
     order_channel?: 'web' | 'external' | ExternalOrderChannel;
-    purchase_stage?: PurchaseStage;
+    purchase_stage?: PurchaseStage | string;
+    tag?: string;
+    shop_name_chinese?: string;
     limit?: number;
     skip?: number;
   }) => {
     const sp = new URLSearchParams();
+    if (params?.tag) sp.set('tag', params.tag);
+    if (params?.shop_name_chinese?.trim()) sp.set('shop_name_chinese', params.shop_name_chinese.trim());
     if (params?.status) sp.set('status', params.status);
     if (params?.order_channel) sp.set('order_channel', params.order_channel);
     if (params?.purchase_stage) sp.set('purchase_stage', params.purchase_stage);
@@ -3491,13 +3571,84 @@ export const adminOrderAPI = {
   getPurchaseCounts: () =>
     fetchAdmin<Record<PurchaseStage, number>>('/orders/admin/purchase/counts'),
 
+  exportPurchaseExcel: (params?: {
+    preset?: 'china_no_deposit' | 'deposited_no_ems' | 'awaiting_ship';
+    deposit_preset?: 'today' | 'this_week' | 'last_week' | 'this_month' | 'last_month';
+    purchase_stage?: PurchaseStage | string;
+    tag?: string;
+    shop_name_chinese?: string;
+    q?: string;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params?.preset) sp.set('preset', params.preset);
+    if (params?.deposit_preset) sp.set('deposit_preset', params.deposit_preset);
+    if (params?.purchase_stage) sp.set('purchase_stage', params.purchase_stage);
+    if (params?.tag) sp.set('tag', params.tag);
+    if (params?.shop_name_chinese?.trim()) sp.set('shop_name_chinese', params.shop_name_chinese.trim());
+    if (params?.q?.trim()) sp.set('q', params.q.trim());
+    const qs = sp.toString();
+    const fallback = `don_dat_gui_${new Date().toISOString().slice(0, 10)}.xlsx`;
+    return downloadAdminGetXlsx(`/orders/admin/purchase/export-excel${qs ? `?${qs}` : ''}`, fallback);
+  },
+
+  getOrderTags: () => fetchAdmin<OrderTagUsage[]>('/orders/admin/order-tags'),
+
+  addOrderTagOption: (name: string) =>
+    fetchAdmin<{ id: number; tag: string }>('/orders/admin/order-tags', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+
+  /** Xoá tag khỏi danh sách và gỡ khỏi mọi đơn đang gắn. */
+  deleteOrderTagOption: (id: number) =>
+    fetchAdmin<{ removed_from_orders: number }>(`/orders/admin/order-tags/${id}`, { method: 'DELETE' }),
+
+  /** Thay toàn bộ tag của đơn ([] = gỡ hết). */
+  setOrderTags: (orderId: number, tags: string[]) =>
+    fetchAdmin<AdminOrder>(`/orders/admin/${orderId}/tags`, {
+      method: 'PUT',
+      body: JSON.stringify({ tags }),
+    }),
+
+  /** Cập nhật trọng lượng (gram) và/hoặc số tiền COD lúc đóng hàng. */
+  updateOrderPacking: (
+    orderId: number,
+    data: { shipping_weight_grams?: number | null; clear_weight?: boolean; cod_amount?: number | null },
+  ) =>
+    fetchAdmin<AdminOrder>(`/orders/admin/${orderId}/packing`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+
+  /** Gửi hàng: đồng bộ sang Vận chuyển EMS (có đủ báo cáo) & sinh mã H<DDMMYY><STT>. */
+  dispatchOrdersToEms: (data: { dispatch_date?: string; parcels: EmsDispatchParcelInput[] }) =>
+    fetchAdmin<EmsDispatchResult>('/orders/admin/purchase/dispatch-ems', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  /** Danh sách ngày gửi & từng đợt gửi EMS để xuất Excel. */
+  listEmsDispatchBatches: (limit = 80) =>
+    fetchAdmin<{ dates: EmsDispatchDateGroup[] }>(`/orders/admin/purchase/ems-dispatch-batches?limit=${limit}`),
+
+  /** Xuất file Excel gửi EMS đúng 16 cột mẫu (A–P) theo đợt hoặc cả ngày. */
+  exportEmsDispatchExcel: (params: { batch_id?: number; dispatch_date?: string }) => {
+    const sp = new URLSearchParams();
+    if (params.batch_id != null) sp.set('batch_id', String(params.batch_id));
+    if (params.dispatch_date) sp.set('dispatch_date', params.dispatch_date);
+    const fallback = `HANG_GUI_EMS_${params.dispatch_date || new Date().toISOString().slice(0, 10)}.xlsx`;
+    return downloadAdminGetXlsx(`/orders/admin/purchase/ems-dispatch-export?${sp.toString()}`, fallback);
+  },
+
   /** null = giữ nguyên, '' = xoá */
   updateItemsPurchase: (data: {
     item_ids: number[];
+    product_sku?: string | null;
     tq_order_no?: string | null;
     tq_tracking_no?: string | null;
     purchase_status?: string | null;
     received?: boolean | null;
+    purchased?: boolean | null;
   }) =>
     fetchAdmin<AdminOrder[]>('/orders/admin/items/purchase', {
       method: 'PATCH',

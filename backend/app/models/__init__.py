@@ -338,3 +338,8 @@ try:
     from app.models.external_order_source import ExternalOrderSource  # noqa: F401
 except ImportError:
     print("[INFO] ExternalOrderSource model not available")
+
+try:
+    from app.models.order_tag_option import OrderTagOption  # noqa: F401
+except ImportError:
+    print("[INFO] OrderTagOption model not available")

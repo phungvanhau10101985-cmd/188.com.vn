@@ -34,6 +34,10 @@ CHANNEL_LABELS = {"zalo": "Zalo", "facebook": "Facebook", "other": "Khác", "nan
 
 # Mã gốc trước dấu «/»: C0156/XL/2 → C0156 ; T1045675551284/L/2 → T1045675551284
 _SKU_BASE_RE = re.compile(r"^\s*([A-Za-z0-9]+)")
+# Mã sàn trực tiếp theo ID sản phẩm:
+# - A690798493077 hoặc A690798493077/M/17 → 1688 (offer ID = 690798493077)
+# - T690798493077 hoặc T690798493077/M/17 → Taobao/Tmall (item ID = 690798493077)
+_DIRECT_PLATFORM_SKU_RE = re.compile(r"^\s*([AT])(\d{8,})(?:[/\s\-]|$)", re.IGNORECASE)
 
 
 class ExternalOrderError(ValueError):
@@ -43,6 +47,39 @@ class ExternalOrderError(ValueError):
 def sku_base(raw: str) -> str:
     m = _SKU_BASE_RE.match(raw or "")
     return m.group(1).upper() if m else ""
+
+
+def infer_source_url_from_sku(raw_code: str) -> Optional[str]:
+    """Suy ra link 1688 / Taobao-Tmall khi mã có dạng A<id>/... hoặc T<id>/..."""
+    m = _DIRECT_PLATFORM_SKU_RE.match(raw_code or "")
+    if not m:
+        return None
+    prefix = m.group(1).upper()
+    item_id = m.group(2)
+    if prefix == "A":
+        return f"https://detail.1688.com/offer/{item_id}.html"
+    if prefix == "T":
+        return f"https://item.taobao.com/item.htm?id={item_id}"
+    return None
+
+
+def infer_size_from_sku(raw_code: str) -> Optional[str]:
+    """Lấy phần size ở đoạn thứ 2 trong mã kiểu A690798493077/M/17 hoặc B9886/L/2."""
+    parts = [p.strip() for p in (raw_code or "").split("/")]
+    if len(parts) >= 2 and parts[1]:
+        return parts[1][:50]
+    return None
+
+
+def normalize_order_sku(raw_code: str, fallback_code: str = "") -> Optional[str]:
+    """Giữ nguyên hậu tố ký hiệu (vd B9886/L/2, A690798493077/M/17), viết hoa phần mã đầu."""
+    raw = (raw_code or "").strip()
+    if not raw:
+        return (fallback_code or "").strip()[:100] or None
+    parts = raw.split("/")
+    parts[0] = parts[0].strip().upper()
+    cleaned = "/".join(p.strip() for p in parts if p.strip())
+    return (cleaned or fallback_code).strip()[:100] or None
 
 
 def detect_source_platform(url: str) -> Optional[str]:
@@ -79,6 +116,7 @@ def product_lookup_payload(p: Product) -> Dict[str, Any]:
         "price": float(p.price or 0),
         "image": (p.main_image or "").strip() or None,
         "source_url": (p.link_default or "").strip() or None,
+        "shop_name_chinese": (p.shop_name_chinese or "").strip() or None,
     }
 
 
@@ -138,12 +176,15 @@ def create_external_order(
             unit = _money(product.price)
         if unit < 0:
             raise ExternalOrderError(f"Dòng {idx}: giá không hợp lệ")
-        url = (raw.get("source_url") or "").strip() or (
-            (product.link_default or "").strip() if product else ""
+        url = (
+            (raw.get("source_url") or "").strip()
+            or ((product.link_default or "").strip() if product else "")
+            or (infer_source_url_from_sku(code_raw) or "")
         )
         total = (unit * qty).quantize(Decimal("0.01"))
         subtotal += total
         color = (raw.get("color") or "").strip() or None
+        size = (raw.get("size") or "").strip() or infer_size_from_sku(code_raw) or None
         image = (raw.get("image") or "").strip()[:500] or None
         lines.append(
             {
@@ -153,15 +194,14 @@ def create_external_order(
                 "unit_price": unit,
                 "quantity": qty,
                 "total_price": total,
-                "selected_size": (raw.get("size") or "").strip() or None,
+                "selected_size": size,
                 "selected_color": color,
                 "selected_color_name": color,
                 "source_url": url or None,
                 "source_platform": detect_source_platform(url),
-                "product_sku_snapshot": (
-                    (product.code or "").strip() if product else sku_base(code_raw)
-                )[:100]
-                or None,
+                "product_sku_snapshot": normalize_order_sku(
+                    code_raw, fallback_code=(product.code or "") if product else ""
+                ),
             }
         )
 

@@ -1,10 +1,16 @@
 """
 Luồng mua hàng TQ → nhận hàng → gửi khách, quản lý theo từng dòng hàng (order_items).
 
-Giai đoạn của đơn hàng TQ chưa gửi EMS (tính từ các dòng còn hiệu lực — bỏ dòng hết hàng / huỷ):
-  need_purchase   : còn dòng chưa có mã đơn TQ
-  waiting_arrival : đã đặt hết, còn dòng chưa về kho VN
+Giai đoạn của đơn hàng TQ chưa gửi EMS (tính từ các dòng còn hiệu lực — bỏ dòng hết hàng / huỷ).
+Một dòng «đã mua» khi đã đánh dấu đã mua (purchased_at) hoặc đã có mã đơn TQ.
+  need_purchase   : còn dòng chưa mua
+  purchased       : mọi dòng đã mua
+  no_tracking     : có dòng đã mua, chưa về kho mà chưa có mã vận chuyển TQ
+  waiting_arrival : đã mua hết, còn dòng chưa về kho VN
   ready_to_ship   : mọi dòng đã về kho → ghép đơn và gửi khách
+  shipped         : đơn đã gửi khách (có mã vận chuyển / EMS / đã giao) — mọi nguồn hàng
+  out_of_stock    : đơn (chưa huỷ) có sản phẩm bị đánh dấu hết hàng — mọi nguồn hàng
+  returned        : đơn hoàn — đơn đã chuyển «Đã hoàn», hoặc vận đơn EMS đang báo hoàn (chưa giao / chưa trả COD)
 """
 from __future__ import annotations
 
@@ -17,7 +23,33 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.models.order import Order, OrderItem, OrderStatus
 
-PURCHASE_STAGES = ("need_purchase", "waiting_arrival", "ready_to_ship")
+PURCHASE_STAGES = (
+    "all_orders",
+    "need_purchase",
+    "purchased",
+    "has_tq_order",
+    "no_tq_order",
+    "no_tracking",
+    "has_tracking",
+    "waiting_arrival",
+    "ready_to_ship",
+    "shipped",
+    "out_of_stock",
+    "returned",
+)
+DEFAULT_TAG_OPTIONS = ("Sửa COD", "Đã xác nhận", "Đang đóng hàng")
+PROTECTED_TAG_KEYS = {t.lower() for t in DEFAULT_TAG_OPTIONS}
+# Giống shipping_operations._is_ems_return_pending_shop (bản SQL để lọc + phân trang)
+_EMS_RETURN_MARKERS = (
+    "phát hoàn",
+    "chuyển hoàn",
+    "hoàn cho người gửi",
+    "từ chối nhận hàng",
+    "return to sender",
+    "returned",
+)
+MAX_TAGS = 10
+MAX_TAG_LEN = 30
 INACTIVE_PURCHASE_STATUSES = ("out_of_stock", "cancelled")
 ITEM_PURCHASE_STATUSES = ("", "out_of_stock", "defect", "cancelled")
 _OPEN_STATUSES = [
@@ -49,6 +81,41 @@ def _item_active_clause():
     return func.coalesce(OrderItem.purchase_status, "").notin_(INACTIVE_PURCHASE_STATUSES)
 
 
+def _item_purchased_clause():
+    return or_(OrderItem.purchased_at.isnot(None), ~_blank(OrderItem.tq_order_no))
+
+
+def _ems_code_exists():
+    from app.models.order_shipment import EmsShippingRecord
+
+    return exists().where(
+        EmsShippingRecord.order_id == Order.id,
+        func.length(func.trim(func.coalesce(EmsShippingRecord.ems_tracking_code, ""))) > 0,
+    )
+
+
+def shipped_orders_clause():
+    """Đơn đã gửi khách (đã cọc hoặc không cần cọc): có mã EMS / mã vận chuyển, hoặc đang giao / đã giao."""
+    from app.crud.order import ready_to_fulfill_clause
+
+    return and_(
+        ready_to_fulfill_clause(),
+        Order.status.notin_([OrderStatus.CANCELLED.value, OrderStatus.PENDING.value]),
+        or_(
+            Order.shipped_at.isnot(None),
+            ~_blank(Order.tracking_number),
+            _ems_code_exists(),
+            Order.status.in_(
+                [
+                    OrderStatus.SHIPPING.value,
+                    OrderStatus.DELIVERED.value,
+                    OrderStatus.COMPLETED.value,
+                ]
+            ),
+        ),
+    )
+
+
 def china_open_orders_clause():
     """Đơn hàng TQ đang mở (đã cọc / xác nhận), chưa có mã vận chuyển EMS."""
     from app.models.order_shipment import EmsShippingRecord
@@ -69,15 +136,86 @@ def china_open_orders_clause():
     )
 
 
+def returned_orders_clause():
+    """Đơn hoàn: trạng thái «Đã hoàn», hoặc có vận đơn EMS báo hoàn mà chưa giao thành công / chưa trả COD."""
+    from app.models.order_shipment import EmsShippingRecord
+
+    status_text = func.lower(func.coalesce(EmsShippingRecord.ems_status, ""))
+    ems_return = exists().where(
+        EmsShippingRecord.order_id == Order.id,
+        or_(*[status_text.like(f"%{m}%") for m in _EMS_RETURN_MARKERS]),
+        func.lower(func.coalesce(EmsShippingRecord.cod_settlement_status, "")).notin_(
+            ["matched", "confirmed_full", "manual_confirmed"]
+        ),
+        func.lower(func.coalesce(EmsShippingRecord.ems_phase, "")).notin_(
+            ["delivered", "cod_collected", "cod_settled"]
+        ),
+    )
+    return and_(
+        Order.status != OrderStatus.CANCELLED.value,
+        or_(Order.status == OrderStatus.RETURNED.value, ems_return),
+    )
+
+
+def all_orders_clause():
+    """Tất cả đơn (cả đơn chưa gửi và đơn đã gửi): đã cọc hoặc không cần cọc, chưa huỷ."""
+    from app.crud.order import awaiting_ship_clause
+
+    return or_(awaiting_ship_clause(), shipped_orders_clause())
+
+
 def purchase_stage_clause(stage: str):
+    if stage == "all_orders":
+        return all_orders_clause()
+    if stage == "shipped":
+        return shipped_orders_clause()
+    if stage == "returned":
+        return returned_orders_clause()
+    if stage == "out_of_stock":
+        from app.crud.order import ready_to_fulfill_clause
+
+        return and_(
+            ready_to_fulfill_clause(),
+            Order.status.notin_([OrderStatus.CANCELLED.value, OrderStatus.PENDING.value]),
+            exists().where(OrderItem.order_id == Order.id, OrderItem.purchase_status == "out_of_stock"),
+        )
     item_of_order = OrderItem.order_id == Order.id
     active = _item_active_clause()
-    has_unpurchased = exists().where(item_of_order, active, _blank(OrderItem.tq_order_no))
+    purchased = _item_purchased_clause()
+    has_unpurchased = exists().where(item_of_order, active, ~purchased)
     has_unreceived = exists().where(item_of_order, active, OrderItem.received_at.is_(None))
     has_active = exists().where(item_of_order, active)
     base = china_open_orders_clause()
     if stage == "need_purchase":
         return and_(base, has_unpurchased)
+    if stage == "purchased":
+        return and_(base, has_active, ~has_unpurchased)
+    if stage == "has_tq_order":
+        return and_(
+            base,
+            exists().where(item_of_order, active, ~_blank(OrderItem.tq_order_no)),
+        )
+    if stage == "no_tq_order":
+        return and_(
+            base,
+            exists().where(item_of_order, active, _blank(OrderItem.tq_order_no)),
+        )
+    if stage == "no_tracking":
+        return and_(
+            base,
+            exists().where(
+                item_of_order,
+                active,
+                purchased,
+                OrderItem.received_at.is_(None),
+                _blank(OrderItem.tq_tracking_no),
+            ),
+        )
+    if stage == "has_tracking":
+        return and_(
+            base,
+            exists().where(item_of_order, active, ~_blank(OrderItem.tq_tracking_no)),
+        )
     if stage == "waiting_arrival":
         return and_(base, ~has_unpurchased, has_unreceived)
     if stage == "ready_to_ship":
@@ -124,10 +262,12 @@ def update_items(
     db: Session,
     item_ids: Sequence[int],
     *,
+    product_sku: Optional[str] = None,
     tq_order_no: Optional[str] = None,
     tq_tracking_no: Optional[str] = None,
     purchase_status: Optional[str] = None,
     received: Optional[bool] = None,
+    purchased: Optional[bool] = None,
 ) -> List[OrderItem]:
     """Cập nhật hàng loạt; tham số None = không đổi, chuỗi rỗng = xoá."""
     ids = sorted({int(i) for i in item_ids or []})
@@ -140,12 +280,22 @@ def update_items(
         raise PurchaseFlowError("Trạng thái dòng hàng không hợp lệ")
     now = _now()
     for it in items:
+        if product_sku is not None:
+            sku_val = str(product_sku).strip()[:100]
+            it.product_sku_snapshot = sku_val or None
         if tq_order_no is not None:
             code = normalize_code(tq_order_no)
             it.tq_order_no = code or None
             if code and it.purchased_at is None:
                 it.purchased_at = now
             if not code:
+                it.purchased_at = None
+        if purchased is not None:
+            if purchased:
+                it.purchased_at = it.purchased_at or now
+            elif it.tq_order_no:
+                raise PurchaseFlowError("Dòng đã có mã đơn TQ — xoá mã đơn TQ trước khi bỏ «đã mua»")
+            else:
                 it.purchased_at = None
         if tq_tracking_no is not None:
             it.tq_tracking_no = normalize_code(tq_tracking_no) or None
@@ -272,3 +422,306 @@ def _same_phone_ready(db: Session, orders: List[Order]) -> List[Dict[str, Any]]:
         for o in cands
         if o.id not in seen and _phone_key(o.customer_phone) in keys
     ]
+
+
+# ---------- Tag đơn (admin) ----------
+
+
+def normalize_tags(raw: Sequence[str]) -> List[str]:
+    """Bỏ trùng (không phân biệt hoa thường), cắt khoảng trắng; bỏ dấu phẩy vì dùng làm dấu phân cách."""
+    out: List[str] = []
+    seen = set()
+    for t in raw or []:
+        tag = re.sub(r"\s+", " ", str(t or "").replace(",", " ")).strip()
+        if not tag:
+            continue
+        if len(tag) > MAX_TAG_LEN:
+            raise PurchaseFlowError(f"Tag tối đa {MAX_TAG_LEN} ký tự")
+        key = tag.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(tag)
+    if len(out) > MAX_TAGS:
+        raise PurchaseFlowError(f"Tối đa {MAX_TAGS} tag mỗi đơn")
+    return out
+
+
+def tags_to_db(tags: Sequence[str]) -> Optional[str]:
+    return f",{','.join(tags)}," if tags else None
+
+
+def tags_from_db(raw: Optional[str]) -> List[str]:
+    return [t for t in str(raw or "").split(",") if t.strip()]
+
+
+def tag_filter_clause(tag: str):
+    t = normalize_tags([tag])
+    if not t:
+        return None
+    esc = t[0].lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return func.lower(func.coalesce(Order.admin_tags, "")).like(f"%,{esc},%", escape="\\")
+
+
+def set_order_tags(db: Session, order_id: int, tags: Sequence[str]) -> Order:
+    order = db.query(Order).filter(Order.id == order_id).first()
+    if order is None:
+        raise PurchaseFlowError("Không tìm thấy đơn")
+    order.admin_tags = tags_to_db(normalize_tags(tags))
+    db.flush()
+    return order
+
+
+def _tag_counts(db: Session) -> Dict[str, int]:
+    counts: Dict[str, int] = {}
+    for (raw,) in db.query(Order.admin_tags).filter(Order.admin_tags.isnot(None)).all():
+        for tag in tags_from_db(raw):
+            counts[tag.lower()] = counts.get(tag.lower(), 0) + 1
+    return counts
+
+
+def list_tag_options(db: Session) -> List[Dict[str, Any]]:
+    """Tag có sẵn (luôn đảm bảo có bộ mặc định Sửa COD / Đã xác nhận / Đang đóng hàng) + số đơn đang gắn."""
+    from app.models.order_tag_option import OrderTagOption
+
+    existing = db.query(OrderTagOption).all()
+    by_lower = {r.name.strip().lower(): r for r in existing}
+    changed = False
+    max_order = max([r.sort_order for r in existing] or [-1])
+    for i, name in enumerate(DEFAULT_TAG_OPTIONS):
+        key = name.lower()
+        row = by_lower.get(key)
+        if row is None:
+            max_order += 1
+            db.add(OrderTagOption(name=name, sort_order=i if not existing else max_order))
+            changed = True
+        elif row.is_deleted:
+            row.is_deleted = False
+            row.name = name
+            changed = True
+    if changed:
+        db.commit()
+    rows = (
+        db.query(OrderTagOption)
+        .filter(OrderTagOption.is_deleted.is_(False))
+        .order_by(OrderTagOption.sort_order.asc(), OrderTagOption.id.asc())
+        .all()
+    )
+    counts = _tag_counts(db)
+    return [
+        {
+            "id": r.id,
+            "tag": r.name,
+            "count": counts.get(r.name.lower(), 0),
+            "locked": r.name.strip().lower() in PROTECTED_TAG_KEYS,
+        }
+        for r in rows
+    ]
+
+
+def add_tag_option(db: Session, name: str) -> Dict[str, Any]:
+    from app.models.order_tag_option import OrderTagOption
+
+    tags = normalize_tags([name])
+    if not tags:
+        raise PurchaseFlowError("Nhập tên tag")
+    tag = tags[0]
+    rows = db.query(OrderTagOption).all()
+    for r in rows:
+        if r.name.lower() == tag.lower():
+            if not r.is_deleted:
+                raise PurchaseFlowError(f"Đã có tag «{r.name}»")
+            r.is_deleted = False
+            r.name = tag
+            db.flush()
+            return {"id": r.id, "tag": r.name}
+    row = OrderTagOption(name=tag, sort_order=max([r.sort_order for r in rows] or [0]) + 1)
+    db.add(row)
+    db.flush()
+    return {"id": row.id, "tag": row.name}
+
+
+def delete_tag_option(db: Session, option_id: int) -> int:
+    """Xoá tag khỏi danh sách và gỡ khỏi mọi đơn đang gắn. Trả về số đơn đã gỡ."""
+    from app.models.order_tag_option import OrderTagOption
+
+    row = db.query(OrderTagOption).filter(OrderTagOption.id == option_id).first()
+    if row is None or row.is_deleted:
+        raise PurchaseFlowError("Không tìm thấy tag")
+    if row.name.strip().lower() in PROTECTED_TAG_KEYS:
+        raise PurchaseFlowError(f"Tag mặc định «{row.name}» không được xoá")
+    row.is_deleted = True
+    clause = tag_filter_clause(row.name)
+    removed = 0
+    if clause is not None:
+        key = row.name.lower()
+        for order in db.query(Order).filter(clause).all():
+            order.admin_tags = tags_to_db([t for t in tags_from_db(order.admin_tags) if t.lower() != key])
+            removed += 1
+    db.flush()
+    return removed
+
+
+# ---------- Xuất Excel danh sách đơn đặt và gửi ----------
+
+_EXPORT_CHANNEL_LABELS = {
+    "zalo": "Zalo",
+    "facebook": "Facebook",
+    "other": "Đơn ngoài",
+    "nanoai": "NanoAI",
+    "web": "Web",
+}
+
+
+def _export_item_status_label(order: Order, item: Optional[OrderItem]) -> str:
+    st = getattr(order.status, "value", order.status) or ""
+    if st == OrderStatus.RETURNED.value:
+        return "Đơn hoàn"
+    if (
+        st in (OrderStatus.SHIPPING.value, OrderStatus.DELIVERED.value, OrderStatus.COMPLETED.value)
+        or order.shipped_at is not None
+        or (order.tracking_number or "").strip()
+    ):
+        return "Đã gửi"
+    if item is None:
+        return "Chưa gửi"
+    ps = (item.purchase_status or "").strip()
+    if ps == "out_of_stock":
+        return "Hết hàng"
+    if ps == "defect":
+        return "Hàng lỗi"
+    if ps == "cancelled":
+        return "Khách huỷ"
+    if item.received_at is not None:
+        return "Về kho"
+    if item.purchased_at is not None or (item.tq_order_no or "").strip():
+        return "Đã đặt"
+    return "Chưa đặt"
+
+
+def _fmt_dt(dt: Optional[datetime]) -> str:
+    if not dt:
+        return ""
+    try:
+        return dt.astimezone().strftime("%d/%m/%Y %H:%M")
+    except Exception:
+        return dt.strftime("%d/%m/%Y %H:%M")
+
+
+def export_purchase_orders_excel(orders: Sequence[Order]) -> bytes:
+    """Xuất danh sách đơn đặt & gửi ra file Excel (.xlsx), mỗi dòng 1 sản phẩm."""
+    from io import BytesIO
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Don dat va gui"
+
+    headers = [
+        "STT",
+        "Mã đơn",
+        "Nguồn đơn",
+        "Tuyến",
+        "Ngày cọc / tạo",
+        "Tên khách",
+        "SĐT",
+        "Địa chỉ",
+        "Mã SP",
+        "Tên sản phẩm",
+        "Màu",
+        "Size",
+        "SL",
+        "Link TQ",
+        "Shop TQ",
+        "Mã đơn TQ",
+        "Mã vận chuyển TQ",
+        "Trạng thái",
+        "Tag",
+        "Tổng đơn",
+        "Đã cọc",
+        "Cần thu (COD)",
+        "Ghi chú khách",
+        "Ghi chú nội bộ",
+    ]
+    ws.append(headers)
+
+    header_fill = PatternFill(start_color="EA580C", end_color="EA580C", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF", size=10)
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws.row_dimensions[1].height = 24
+    ws.freeze_panes = "A2"
+
+    row_num = 1
+    stt = 0
+    for order in orders:
+        items = list(order.items or [])
+        channel = _EXPORT_CHANNEL_LABELS.get((order.order_channel or "web").strip().lower(), "Web")
+        route = "TQ" if (order.fulfillment_source or "").lower() == "china" else "VN"
+        dt_str = _fmt_dt(order.deposit_paid_at or order.created_at)
+        tags_str = ", ".join(tags_from_db(order.admin_tags))
+        total_amt = float(order.total_amount or 0)
+        dep_amt = float(order.deposit_paid or 0)
+        cod_amt = max(0.0, total_amt - dep_amt)
+        phone_str = str(order.customer_phone or "")
+
+        row_items: List[Optional[OrderItem]] = items if items else [None]
+        for idx, it in enumerate(row_items):
+            stt += 1
+            row_num += 1
+            is_first = idx == 0
+            row_values = [
+                stt,
+                order.order_code or "",
+                channel,
+                route,
+                dt_str,
+                order.customer_name or "",
+                phone_str,
+                order.customer_address or "",
+                (it.product_sku or "") if it else "",
+                (it.product_name or "") if it else "",
+                ((it.selected_color_name or it.selected_color or "") if it else ""),
+                (it.selected_size or "") if it else "",
+                int(it.quantity or 0) if it else 0,
+                (it.product_url or "") if it else "",
+                (it.shop_name_chinese or "") if it else "",
+                (it.tq_order_no or "") if it else "",
+                (it.tq_tracking_no or "") if it else "",
+                _export_item_status_label(order, it),
+                tags_str if is_first else "",
+                total_amt if is_first else None,
+                dep_amt if is_first else None,
+                cod_amt if is_first else None,
+                (order.customer_note or "") if is_first else "",
+                (order.admin_notes or "") if is_first else "",
+            ]
+            ws.append(row_values)
+
+            # Giữ SĐT / mã đơn TQ / mã VC dạng text để Excel không làm mất số 0 đầu hoặc chuyển thành số mũ
+            for text_col in (7, 9, 16, 17):
+                ws.cell(row=row_num, column=text_col).number_format = "@"
+            for money_col in (20, 21, 22):
+                c = ws.cell(row=row_num, column=money_col)
+                if c.value is not None:
+                    c.number_format = "#,##0"
+            ws.cell(row=row_num, column=1).alignment = Alignment(horizontal="center")
+            ws.cell(row=row_num, column=4).alignment = Alignment(horizontal="center")
+            ws.cell(row=row_num, column=13).alignment = Alignment(horizontal="center")
+
+    col_widths = [
+        6, 14, 11, 7, 17, 22, 15, 34, 16, 32, 12, 8, 6, 36, 22, 20, 20, 14, 18, 14, 14, 15, 22, 26,
+    ]
+    for idx, width in enumerate(col_widths, start=1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = width
+
+    if row_num >= 1:
+        ws.auto_filter.ref = f"A1:{openpyxl.utils.get_column_letter(len(headers))}{row_num}"
+
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()

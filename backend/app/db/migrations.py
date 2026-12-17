@@ -1836,7 +1836,13 @@ class MigrationManager:
         results['ems_shipping_import_batches_create'] = self._create_table_if_not_exists(
             "ems_shipping_import_batches", EmsShippingImportBatch
         )
+        results['ems_shipping_import_batches_sync'] = self._sync_table_columns(
+            "ems_shipping_import_batches", EmsShippingImportBatch
+        )
         results['ems_shipping_import_batch_rows_create'] = self._create_table_if_not_exists(
+            "ems_shipping_import_batch_rows", EmsShippingImportBatchRow
+        )
+        results['ems_shipping_import_batch_rows_sync'] = self._sync_table_columns(
             "ems_shipping_import_batch_rows", EmsShippingImportBatchRow
         )
         results['ems_cod_settlement_batches_create'] = self._create_table_if_not_exists(

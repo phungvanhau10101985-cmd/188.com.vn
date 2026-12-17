@@ -503,37 +503,54 @@ def admin_get_orders(
     ),
     date_from: Optional[datetime] = None,
     date_to: Optional[datetime] = None,
-    q: Optional[str] = Query(None, description="Tra mã đơn, tên hoặc SĐT khách"),
+    q: Optional[str] = Query(None, description="Tra mã vận chuyển (TQ/EMS), mã đơn, mã đơn TQ, tên hoặc SĐT khách"),
     order_channel: Optional[str] = Query(
         None, pattern="^(web|external|zalo|facebook|other)$", description="Kênh tạo đơn"
     ),
     purchase_stage: Optional[str] = Query(
         None,
-        pattern="^(need_purchase|waiting_arrival|ready_to_ship)$",
-        description="Luồng mua hàng TQ: cần đặt / chờ hàng về / đủ hàng chờ gửi",
+        max_length=200,
+        description="Luồng mua hàng (có thể nhiều giai đoạn cách nhau dấu phẩy): all_orders,need_purchase,purchased,has_tq_order,no_tq_order,no_tracking,has_tracking,waiting_arrival,ready_to_ship,shipped,out_of_stock,returned",
+    ),
+    tag: Optional[str] = Query(
+        None,
+        max_length=400,
+        description="Lọc theo tag admin gắn cho đơn (có thể nhiều tag cách nhau dấu phẩy)",
+    ),
+    shop_name_chinese: Optional[str] = Query(
+        None,
+        max_length=200,
+        description="Lọc toàn bộ đơn có sản phẩm thuộc shop Trung Quốc này",
     ),
 ):
     """
     Admin: Get all orders with filters + pagination
     """
-    items, filtered_total = crud.order.get_orders_admin_paginated(
-        db=db,
-        skip=skip,
-        limit=limit,
-        status=status,
-        payment_status=payment_status,
-        requires_deposit=requires_deposit,
-        fulfillment_source=fulfillment_source,
-        deposit_hold_overdue=deposit_hold_overdue,
-        fulfillment_needs_review=fulfillment_needs_review,
-        preset=preset,
-        deposit_preset=deposit_preset,
-        date_from=date_from,
-        date_to=date_to,
-        q=q,
-        order_channel=order_channel,
-        purchase_stage=purchase_stage,
-    )
+    from app.services.purchase_flow import PurchaseFlowError
+
+    try:
+        items, filtered_total = crud.order.get_orders_admin_paginated(
+            db=db,
+            skip=skip,
+            limit=limit,
+            status=status,
+            payment_status=payment_status,
+            requires_deposit=requires_deposit,
+            fulfillment_source=fulfillment_source,
+            deposit_hold_overdue=deposit_hold_overdue,
+            fulfillment_needs_review=fulfillment_needs_review,
+            preset=preset,
+            deposit_preset=deposit_preset,
+            date_from=date_from,
+            date_to=date_to,
+            q=q,
+            order_channel=order_channel,
+            purchase_stage=purchase_stage,
+            tag=tag,
+            shop_name_chinese=shop_name_chinese,
+        )
+    except PurchaseFlowError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     from app.services.order_sla import enrich_admin_orders_sla
 
     enrich_admin_orders_sla(db, items)
@@ -545,7 +562,7 @@ def admin_get_orders(
             "filtered_total": filtered_total,
         },
     }
-    if preset in ("deposited_no_ems", "awaiting_ship"):
+    if preset in ("deposited_no_ems", "awaiting_ship") and not (q or "").strip():
         payload["receivable"] = crud.order.summarize_deposited_without_ems(db, preset)
     return payload
 
@@ -591,6 +608,221 @@ def admin_purchase_counts(
     return purchase_flow.purchase_stage_counts(db)
 
 
+@router.get("/admin/purchase/export-excel")
+def admin_purchase_export_excel(
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+    preset: Optional[str] = Query(None, pattern="^(china_no_deposit|deposited_no_ems|awaiting_ship)$"),
+    deposit_preset: Optional[str] = Query(
+        None, pattern="^(today|this_week|last_week|this_month|last_month)$"
+    ),
+    purchase_stage: Optional[str] = Query(None, max_length=200),
+    tag: Optional[str] = Query(None, max_length=400),
+    shop_name_chinese: Optional[str] = Query(None, max_length=200),
+    q: Optional[str] = Query(None, description="Tra mã vận chuyển (TQ/EMS), mã đơn, mã đơn TQ, tên hoặc SĐT khách"),
+):
+    """Xuất Excel (.xlsx) danh sách đơn đặt & gửi theo trạng thái / tag / bộ lọc đã chọn."""
+    from io import BytesIO
+    import re
+    from fastapi.responses import StreamingResponse
+    from app.services import purchase_flow
+
+    try:
+        items, _ = crud.order.get_orders_admin_paginated(
+            db=db,
+            skip=0,
+            limit=5000,
+            preset=preset,
+            deposit_preset=deposit_preset,
+            purchase_stage=purchase_stage,
+            tag=tag,
+            shop_name_chinese=shop_name_chinese,
+            q=q,
+        )
+    except purchase_flow.PurchaseFlowError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    xlsx_bytes = purchase_flow.export_purchase_orders_excel(items)
+    raw_slug = purchase_stage or preset or ("tag" if tag else "tat_ca")
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(raw_slug)).strip("_")[:40] or "don_hang"
+    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    filename = f"don_dat_gui_{slug}_{stamp}.xlsx"
+    return StreamingResponse(
+        BytesIO(xlsx_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/admin/order-tags")
+def admin_order_tags(
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Danh sách tag có sẵn để gắn cho đơn, kèm số đơn đang gắn."""
+    from app.services import purchase_flow
+
+    return purchase_flow.list_tag_options(db)
+
+
+@router.post("/admin/order-tags")
+def admin_add_order_tag(
+    body: schemas.order.OrderTagOptionIn,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Thêm một tag vào danh sách có sẵn."""
+    from app.services import purchase_flow
+
+    try:
+        out = purchase_flow.add_tag_option(db, body.name)
+        db.commit()
+    except purchase_flow.PurchaseFlowError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return out
+
+
+@router.delete("/admin/order-tags/{option_id}")
+def admin_delete_order_tag(
+    option_id: int,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Xoá tag khỏi danh sách và gỡ khỏi mọi đơn đang gắn."""
+    from app.services import purchase_flow
+
+    try:
+        removed = purchase_flow.delete_tag_option(db, option_id)
+        db.commit()
+    except purchase_flow.PurchaseFlowError as exc:
+        db.rollback()
+        status = 404 if "Không tìm thấy" in str(exc) else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    return {"removed_from_orders": removed}
+
+
+@router.put("/admin/{order_id}/tags", response_model=schemas.AdminOrderResponse)
+def admin_set_order_tags(
+    order_id: int,
+    body: schemas.order.OrderTagsIn,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Thay toàn bộ tag của một đơn (danh sách rỗng = gỡ hết)."""
+    from app.services import purchase_flow
+
+    try:
+        purchase_flow.set_order_tags(db, order_id, body.tags)
+        db.commit()
+    except purchase_flow.PurchaseFlowError as exc:
+        db.rollback()
+        status = 404 if "Không tìm thấy" in str(exc) else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    return crud.order.get_order(db, order_id=order_id)
+
+
+@router.patch("/admin/{order_id}/packing", response_model=schemas.AdminOrderResponse)
+def admin_update_order_packing(
+    order_id: int,
+    body: schemas.order.OrderPackingUpdate,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Cập nhật trọng lượng (gram) và/hoặc số tiền COD lúc đóng hàng."""
+    from app.services import purchase_ems_dispatch as dispatch_svc
+
+    try:
+        dispatch_svc.update_order_packing(
+            db,
+            order_id,
+            shipping_weight_grams=body.shipping_weight_grams,
+            clear_weight=body.clear_weight,
+            cod_amount=body.cod_amount,
+        )
+        db.commit()
+    except dispatch_svc.EmsDispatchError as exc:
+        db.rollback()
+        status = 404 if "Không tìm thấy" in str(exc) else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    return crud.order.get_order(db, order_id=order_id)
+
+
+@router.post("/admin/purchase/dispatch-ems")
+def admin_purchase_dispatch_ems(
+    body: schemas.order.EmsDispatchIn,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Gửi hàng: sinh mã H<DDMMYY><STT>, đẩy sang Vận chuyển EMS (có đủ báo cáo) và chuyển đơn sang Đã gửi."""
+    from datetime import date as date_cls
+    from app.services import purchase_ems_dispatch as dispatch_svc
+
+    send_date = None
+    if body.dispatch_date:
+        try:
+            send_date = date_cls.fromisoformat(body.dispatch_date)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Ngày gửi không hợp lệ (YYYY-MM-DD)") from exc
+    try:
+        return dispatch_svc.dispatch_orders_to_ems(
+            db,
+            parcels=[p.model_dump() for p in body.parcels],
+            dispatch_date=send_date,
+            admin_id=getattr(current_admin, "id", None),
+        )
+    except dispatch_svc.EmsDispatchError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/admin/purchase/ems-dispatch-batches")
+def admin_purchase_ems_dispatch_batches(
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+    limit: int = Query(80, ge=1, le=200),
+):
+    """Danh sách ngày gửi & từng đợt gửi EMS để chọn xuất file Excel gửi EMS."""
+    from app.services import purchase_ems_dispatch as dispatch_svc
+
+    return dispatch_svc.list_ems_dispatch_batches(db, limit=limit)
+
+
+@router.get("/admin/purchase/ems-dispatch-export")
+def admin_purchase_ems_dispatch_export(
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+    batch_id: Optional[int] = Query(None, ge=1),
+    dispatch_date: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+):
+    """Xuất file Excel gửi EMS đúng 16 cột mẫu (A–P) theo 1 đợt gửi hoặc cả ngày gửi."""
+    from datetime import date as date_cls
+    from io import BytesIO
+    from fastapi.responses import StreamingResponse
+    from app.services import purchase_ems_dispatch as dispatch_svc
+
+    parsed_date = None
+    if dispatch_date:
+        try:
+            parsed_date = date_cls.fromisoformat(dispatch_date)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Ngày gửi không hợp lệ (YYYY-MM-DD)") from exc
+    try:
+        xlsx_bytes, filename = dispatch_svc.export_ems_dispatch_excel(
+            db,
+            dispatch_date=parsed_date,
+            batch_id=batch_id,
+        )
+    except dispatch_svc.EmsDispatchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return StreamingResponse(
+        BytesIO(xlsx_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @router.patch("/admin/items/purchase", response_model=List[schemas.AdminOrderResponse])
 def admin_update_items_purchase(
     body: schemas.order.ItemPurchaseUpdate,
@@ -604,10 +836,12 @@ def admin_update_items_purchase(
         items = purchase_flow.update_items(
             db,
             body.item_ids,
+            product_sku=body.product_sku,
             tq_order_no=body.tq_order_no,
             tq_tracking_no=body.tq_tracking_no,
             purchase_status=body.purchase_status,
             received=body.received,
+            purchased=body.purchased,
         )
         db.commit()
     except purchase_flow.PurchaseFlowError as exc:

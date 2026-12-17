@@ -190,8 +190,11 @@ class OrderCreateResponse(BaseModel):
 
 # ========== ADMIN ORDER SCHEMAS ==========
 class AdminOrderItemResponse(OrderItemResponse):
-    """Chi tiết dòng đơn cho admin — gồm link nguồn TQ (không trả cho khách)."""
+    """Chi tiết dòng đơn cho admin — gồm link nguồn TQ & tên shop TQ (không trả cho khách)."""
     product_url: Optional[str] = None
+    shop_name_chinese: Optional[str] = None
+    short_ems_name: Optional[str] = None
+    product_weight_grams: Optional[int] = None
     tq_order_no: Optional[str] = None
     tq_tracking_no: Optional[str] = None
     purchase_status: Optional[str] = None
@@ -208,11 +211,23 @@ class AdminOrderResponse(OrderResponse):
     processed_by: Optional[int]
     admin_notes: Optional[str]
     order_channel: Optional[str] = "web"
+    admin_tags: List[str] = Field(default_factory=list)
+    shipping_weight_grams: Optional[int] = None
+    auto_weight_grams: Optional[int] = None
     cancelled_reason: Optional[str]
     updated_at: Optional[datetime]
     staff_consultation_contacted: bool = False
     sla_warnings: List[str] = Field(default_factory=list)
     items: List[AdminOrderItemResponse]
+
+    @field_validator("admin_tags", mode="before")
+    @classmethod
+    def split_admin_tags(cls, v):
+        if v is None:
+            return []
+        if isinstance(v, str):
+            return [t for t in v.split(",") if t.strip()]
+        return v
     
     class Config:
         from_attributes = True
@@ -358,10 +373,20 @@ class ExternalOrderCreate(BaseModel):
 class ItemPurchaseUpdate(BaseModel):
     """None = giữ nguyên; chuỗi rỗng = xoá."""
     item_ids: List[int] = Field(..., min_length=1, max_length=500)
+    product_sku: Optional[str] = Field(None, max_length=100)
     tq_order_no: Optional[str] = Field(None, max_length=64)
     tq_tracking_no: Optional[str] = Field(None, max_length=64)
     purchase_status: Optional[str] = Field(None, pattern="^(|out_of_stock|defect|cancelled)$")
     received: Optional[bool] = None
+    purchased: Optional[bool] = None
+
+
+class OrderTagsIn(BaseModel):
+    tags: List[str] = Field(default_factory=list, max_length=20)
+
+
+class OrderTagOptionIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
 
 
 class ItemIdsIn(BaseModel):
@@ -372,6 +397,32 @@ class TrackingBulkIn(BaseModel):
     text: str = Field(..., min_length=1, max_length=200_000)
 
 
+class OrderPackingUpdate(BaseModel):
+    """Sửa trọng lượng đóng gói (gram) và/hoặc số tiền COD lúc đóng hàng."""
+    shipping_weight_grams: Optional[int] = Field(None, ge=0, le=100_000)
+    clear_weight: bool = False
+    cod_amount: Optional[int] = Field(None, ge=0)
+
+
+class EmsDispatchParcelIn(BaseModel):
+    """Một gói hàng gửi EMS (1 đơn lẻ hoặc nhiều đơn ghép vào 1 gói)."""
+    order_ids: List[int] = Field(..., min_length=1, max_length=30)
+    product_name: Optional[str] = Field(None, max_length=300)
+    weight_grams: Optional[int] = Field(None, ge=1, le=100_000)
+    quantity: Optional[int] = Field(None, ge=1, le=999)
+    goods_total: Optional[int] = Field(None, ge=0)
+    cod_amount: Optional[int] = Field(None, ge=0)
+    note: Optional[str] = Field(None, max_length=500)
+    recipient_name: Optional[str] = Field(None, max_length=300)
+    phone: Optional[str] = Field(None, max_length=40)
+    address: Optional[str] = Field(None, max_length=1000)
+
+
+class EmsDispatchIn(BaseModel):
+    dispatch_date: Optional[str] = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    parcels: List[EmsDispatchParcelIn] = Field(..., min_length=1, max_length=500)
+
+
 class ExternalProductLookupOut(BaseModel):
     product_id: int
     code: str
@@ -379,6 +430,7 @@ class ExternalProductLookupOut(BaseModel):
     price: float
     image: Optional[str] = None
     source_url: Optional[str] = None
+    shop_name_chinese: Optional[str] = None
 
 
 class ManualDepositConfirm(BaseModel):

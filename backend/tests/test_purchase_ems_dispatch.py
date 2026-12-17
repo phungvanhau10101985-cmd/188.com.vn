@@ -1,0 +1,433 @@
+"""Đồng bộ gửi hàng sang Vận chuyển EMS + xuất file Excel 16 cột mẫu."""
+from datetime import date
+from decimal import Decimal
+from io import BytesIO
+
+import openpyxl
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.db.base import Base
+from app.models.category import Category
+from app.models.order import Order, OrderItem
+from app.models.order_shipment import (
+    EmsShippingImportBatch,
+    EmsShippingImportBatchRow,
+    EmsShippingRecord,
+    OrderShipmentEvent,
+)
+from app.models.product import Product
+from app.services import ems_shipment_import as ems_imp
+from app.services import purchase_ems_dispatch as svc
+
+
+@pytest.fixture()
+def db():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            Category.__table__,
+            Product.__table__,
+            Order.__table__,
+            OrderItem.__table__,
+            OrderShipmentEvent.__table__,
+            EmsShippingRecord.__table__,
+            EmsShippingImportBatch.__table__,
+            EmsShippingImportBatchRow.__table__,
+        ],
+    )
+    session = sessionmaker(bind=engine)()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+def _mk_order(
+    db,
+    code: str,
+    *,
+    name: str = "MINH NGUYỆT",
+    phone: str = "0905107570",
+    address: str = "40CL Cát Lái, TP HCM",
+    total: int = 1_000_000,
+    deposit: int = 300_000,
+    product: Product | None = None,
+    item_name: str = "Áo đặt Zalo",
+    qty: int = 1,
+    sku: str = "A9465",
+    weight_override: int | None = None,
+):
+    o = Order(
+        order_code=code,
+        customer_name=name,
+        customer_phone=phone,
+        customer_address=address,
+        total_amount=Decimal(str(total)),
+        deposit_paid=Decimal(str(deposit)),
+        remaining_amount=Decimal(str(max(0, total - deposit))),
+        fulfillment_source="china",
+        status="processing",
+        payment_status="deposit_paid" if deposit > 0 else "pending",
+        shipping_weight_grams=weight_override,
+    )
+    db.add(o)
+    db.flush()
+    db.add(
+        OrderItem(
+            order_id=o.id,
+            product_id=product.id if product else None,
+            product_name=product.name if product else item_name,
+            product_sku_snapshot=sku,
+            unit_price=Decimal(str(total // max(1, qty))),
+            quantity=qty,
+            total_price=Decimal(str(total)),
+            fulfillment_source="china",
+        )
+    )
+    db.flush()
+    db.refresh(o)
+    return o
+
+
+def test_weight_and_phone_helpers():
+    assert svc.parse_weight_to_grams("0.8kg") == 800
+    assert svc.parse_weight_to_grams("0,55 kg") == 550
+    assert svc.parse_weight_to_grams("500g") == 500
+    assert svc.parse_weight_to_grams("500-650g") == 650
+    assert svc.parse_weight_to_grams("1.2") == 1200
+    assert svc.parse_weight_to_grams("750") == 750
+    assert svc.parse_weight_to_grams("") is None
+
+    assert svc.format_ems_phone("0905107570") == "905107570"
+    assert svc.format_ems_phone("+84 989 136 896") == "989136896"
+    assert svc.format_ems_phone("0375-073-069") == "375073069"
+
+    assert svc.build_ems_recipient_name("MINH NGUYỆT", ["DH2106"]) == "MINH NGUYỆT shop188 DH2106"
+    assert (
+        svc.build_ems_recipient_name("MINH NGUYỆT", ["DH2106", "DH2107"])
+        == "MINH NGUYỆT shop188 DH2106 DH2107"
+    )
+    assert svc.build_ems_recipient_name("MINH NGUYỆT shop188 DH2106", ["DH2106"]) == "MINH NGUYỆT shop188 DH2106"
+
+
+def test_update_order_packing_weight_and_cod(db):
+    p = Product(product_id="P-W1", code="W01", name="Giày Nam Cao Cấp", price=1_000_000, weight="0.8kg")
+    db.add(p)
+    db.flush()
+    o = _mk_order(db, "DH100", product=p, total=1_000_000, deposit=300_000, qty=2)
+    db.commit()
+
+    assert o.auto_weight_grams == 1600
+    assert svc.order_effective_weight_grams(o) == 1600
+
+    # Người đóng đơn nhập trọng lượng và sửa COD
+    svc.update_order_packing(db, o.id, shipping_weight_grams=1450, cod_amount=650_000)
+    db.commit()
+    db.refresh(o)
+
+    assert o.shipping_weight_grams == 1450
+    assert svc.order_effective_weight_grams(o) == 1450  # ưu tiên người đóng nhập
+    assert o.remaining_amount == Decimal("650000.00")
+    assert o.total_amount == Decimal("950000.00")
+    assert "[Sửa COD đóng hàng]" in (o.admin_notes or "")
+
+    # Xoá trọng lượng tự nhập → quay lại dùng Product.weight trong DB
+    svc.update_order_packing(db, o.id, clear_weight=True)
+    db.commit()
+    db.refresh(o)
+    assert o.shipping_weight_grams is None
+    assert svc.order_effective_weight_grams(o) == 1600
+
+
+def test_dispatch_multiple_batches_merged_parcel_and_16_col_excel(db, monkeypatch):
+    # Tránh gọi job nền trong unit test
+    import app.services.ems_tracking_refresh as refresh_mod
+
+    monkeypatch.setattr(refresh_mod, "enqueue_tracking_refresh", lambda *a, **k: "job-test")
+
+    p_web = Product(
+        product_id="P-WEB1",
+        code="B9886",
+        name="Váy Nữ Dự Tiệc Dáng Dài Cao Cấp",
+        sub_subcategory="Váy Nữ",
+        price=1_820_000,
+        weight="500g",
+    )
+    p_shoe = Product(
+        product_id="P-SHOE1",
+        code="G01",
+        name="Giày Nam Da Bò",
+        sub_subcategory="Giày Nam",
+        price=800_000,
+        weight="0.9kg",
+    )
+    db.add_all([p_web, p_shoe])
+    db.flush()
+
+    # Đợt 1 ngày 17/12/2026:
+    # - Gói 1: đơn web có cọc (ưu tiên trọng lượng đóng gói 501g)
+    # - Gói 2: đơn ghép 2 đơn (1 đơn web + 1 đơn Zalo ngoài không có SP trong DB), không cọc
+    o1 = _mk_order(
+        db,
+        "DH2106",
+        name="MINH NGUYỆT",
+        phone="0905107570",
+        address="Đường số 40CL, Phường Cát Lái, TP HCM",
+        total=1_820_000,
+        deposit=546_000,
+        product=p_web,
+        qty=1,
+        sku="B9886/L/2",
+        weight_override=501,
+    )
+    o2 = _mk_order(
+        db,
+        "DH2107",
+        name="ANH HẢI",
+        phone="0983851991",
+        address="287 Quang Trung, Đồng Hới",
+        total=800_000,
+        deposit=0,
+        product=p_shoe,
+        qty=1,
+        sku="G01/41/1",
+    )
+    o3 = _mk_order(
+        db,
+        "DH2108",
+        name="ANH HẢI",
+        phone="0983851991",
+        address="287 Quang Trung, Đồng Hới",
+        total=400_000,
+        deposit=0,
+        product=None,
+        item_name="Áo Polo Zalo",
+        qty=2,
+        sku="A690798493077/M/17",
+    )
+    # Đợt 2 cùng ngày 17/12/2026: 1 đơn nữa → phải nối mã H17122603 không trùng!
+    o4 = _mk_order(
+        db,
+        "DH2109",
+        name="CHỊ OANH",
+        phone="0937998499",
+        address="Gia Hoà, Bình Hưng, TP HCM",
+        total=1_000_000,
+        deposit=300_000,
+        product=p_shoe,
+        qty=1,
+        sku="G01/38/1",
+    )
+    o1.admin_tags = ",Đã xác nhận,Đang đóng hàng,"
+    o2.admin_tags = ",Đang đóng hàng,"
+    db.commit()
+
+    d = date(2026, 12, 17)
+    res1 = svc.dispatch_orders_to_ems(
+        db,
+        dispatch_date=d,
+        parcels=[
+            {"order_ids": [o1.id]},
+            {"order_ids": [o2.id, o3.id], "cod_amount": 1_150_000},  # đơn ghép sửa COD lúc đóng hàng
+        ],
+    )
+    assert res1["dispatch_seq"] == 1
+    assert res1["reference_codes"] == ["H17122601", "H17122602"]
+    assert res1["parcel_count"] == 2
+    assert res1["order_count"] == 3
+
+    # Gửi tiếp đợt 2 trong cùng ngày (thử kèm o1 đã gửi → phải tự bỏ qua o1, chỉ cấp H17122603 cho o4)
+    res2 = svc.dispatch_orders_to_ems(
+        db,
+        dispatch_date=d,
+        parcels=[
+            {"order_ids": [o1.id]},
+            {"order_ids": [o4.id]},
+        ],
+    )
+    assert res2["dispatch_seq"] == 2
+    assert res2["reference_codes"] == ["H17122603"]
+    assert res2["skipped_already_sent"] == [{"order_code": "DH2106", "reference_code": "H17122601"}]
+
+    # Cả 4 đơn đều đã chuyển sang trạng thái Đã gửi + có tracking_number H... và tự gỡ tag «Đang đóng hàng»
+    for o, expected_ref in ((o1, "H17122601"), (o2, "H17122602"), (o3, "H17122602"), (o4, "H17122603")):
+        db.refresh(o)
+        assert o.tracking_number == expected_ref
+        assert o.shipped_at is not None
+        assert "đang đóng hàng" not in (o.admin_tags or "").lower()
+    assert o1.admin_tags == ",Đã xác nhận,"
+    assert o2.admin_tags is None
+
+    # Bên Vận chuyển EMS nhận đầy đủ báo cáo giống upload file Excel!
+    ems_batches = ems_imp.list_ems_import_batches(db)["batches"]
+    assert len(ems_batches) == 2
+    assert ems_batches[0]["order_count"] == 1  # Đợt 2 mới nhất
+    assert ems_batches[1]["order_count"] == 2  # Đợt 1
+    assert ems_batches[1]["total_cod_amount"] == 1_274_000 + 1_150_000
+
+    # Danh sách ngày & đợt để chọn xuất Excel gửi EMS
+    listed = svc.list_ems_dispatch_batches(db)
+    assert len(listed["dates"]) == 1
+    assert listed["dates"][0]["dispatch_date"] == "2026-12-17"
+    assert listed["dates"][0]["parcel_count"] == 3
+    assert [b["dispatch_seq"] for b in listed["dates"][0]["batches"]] == [1, 2]
+
+    # Xuất file Excel ĐỢT 1 → kiểm tra đúng 16 cột mẫu (A–P)
+    xlsx1, fname1 = svc.export_ems_dispatch_excel(db, batch_id=res1["batch_id"])
+    assert fname1 == "HANG_GUI_EMS_17-12-2026_DOT_1.xlsx"
+    wb = openpyxl.load_workbook(BytesIO(xlsx1))
+    ws = wb["Sheet1"]
+    assert [ws.cell(1, c).value for c in range(1, 17)] == svc.EMS_EXPORT_HEADERS
+    assert ws.max_row == 3
+
+    r1 = [ws.cell(2, c).value for c in range(1, 17)]
+    assert r1 == [
+        1,
+        "DVT-Dịch vụ thường",
+        None,
+        "H17122601",
+        "Váy Nữ (Đồng Kiểm)",
+        501,
+        1,
+        1_820_000,
+        "Cho khách xem hàng khách đã cọc 30% đơn hàng",
+        "MINH NGUYỆT shop188 DH2106",
+        905107570,
+        None,
+        None,
+        None,
+        "Đường số 40CL, Phường Cát Lái, TP HCM",
+        1_274_000,
+    ]
+
+    r2 = [ws.cell(3, c).value for c in range(1, 17)]
+    assert r2 == [
+        2,
+        "DVT-Dịch vụ thường",
+        None,
+        "H17122602",
+        "Giày Nam, Áo Polo Zalo (Đồng Kiểm)",
+        1900,  # 900g (o2 DB weight) + 2*500g (o3 default)
+        3,     # 1 + 2 (đơn ghép!)
+        1_200_000,
+        "Cho kiểm hàng. Khách chưa cọc thu phí vận chuyển 30k",
+        "ANH HẢI shop188 DH2107 DH2108",
+        983851991,
+        None,
+        None,
+        None,
+        "287 Quang Trung, Đồng Hới",
+        1_150_000,
+    ]
+
+    # Xuất file Excel CẢ NGÀY 17/12/2026 → gồm đủ cả 3 gói (H17122601, H17122602, H17122603)
+    xlsx_all, fname_all = svc.export_ems_dispatch_excel(db, dispatch_date=d)
+    assert fname_all == "HANG_GUI_EMS_17-12-2026_CA_NGAY.xlsx"
+    ws_all = openpyxl.load_workbook(BytesIO(xlsx_all))["Sheet1"]
+    assert ws_all.max_row == 4
+    assert [ws_all.cell(r, 4).value for r in range(2, 5)] == ["H17122601", "H17122602", "H17122603"]
+
+
+def test_search_orders_by_tracking_numbers(db):
+    """Gõ mã vận chuyển TQ / mã đơn TQ / mã EMS vào ô tìm kiếm tự động lọc đúng đơn."""
+    from app.crud import order as crud_order
+    from app.models.order_shipment import EmsShippingRecord
+
+    o1 = _mk_order(
+        db,
+        "DH3001",
+        name="Khách Một",
+        phone="0911111111",
+        address="Hà Nội",
+        total=500_000,
+        deposit=150_000,
+    )
+    o1.items[0].tq_order_no = "1688-44556677"
+    o1.items[0].tq_tracking_no = "YT75849201122"
+
+    o2 = _mk_order(
+        db,
+        "DH3002",
+        name="Khách Hai",
+        phone="0922222222",
+        address="Đà Nẵng",
+        total=600_000,
+        deposit=0,
+    )
+    o2.items[0].tq_tracking_no = "SF1020304050"
+    db.add(
+        EmsShippingRecord(
+            reference_code="H17122699",
+            order_id=o2.id,
+            order_code=o2.order_code,
+            ems_tracking_code="EH998877665VN",
+        )
+    )
+    db.commit()
+
+    # Tra mã VC TQ (một phần + chữ thường)
+    items, total = crud_order.get_orders_admin_paginated(db, q="yt758492")
+    assert total == 1
+    assert [o.order_code for o in items] == ["DH3001"]
+
+    # Tra mã đơn TQ
+    items, total = crud_order.get_orders_admin_paginated(db, q="44556677")
+    assert total == 1
+    assert [o.order_code for o in items] == ["DH3001"]
+
+    # Tra mã VC TQ của đơn 2
+    items, total = crud_order.get_orders_admin_paginated(db, q="SF102030")
+    assert total == 1
+    assert [o.order_code for o in items] == ["DH3002"]
+
+    # Tra mã vận đơn EMS & mã gửi H...
+    items, total = crud_order.get_orders_admin_paginated(db, q="EH998877665VN")
+    assert total == 1
+    assert [o.order_code for o in items] == ["DH3002"]
+
+    items, total = crud_order.get_orders_admin_paginated(db, q="H17122699")
+    assert total == 1
+    assert [o.order_code for o in items] == ["DH3002"]
+
+    # Gõ thêm từng số / cụm số → kết quả thu hẹp dần (3 → 2 → 1)
+    o3 = _mk_order(
+        db,
+        "DH3003",
+        name="Khách Ba",
+        phone="0933333333",
+        address="HCM",
+        total=400_000,
+        deposit=0,
+    )
+    o3.items[0].tq_tracking_no = "YT75849209988"
+    o4 = _mk_order(
+        db,
+        "DH3004",
+        name="Khách Bốn",
+        phone="0944444444",
+        address="Cần Thơ",
+        total=450_000,
+        deposit=0,
+    )
+    o4.items[0].tq_tracking_no = "ZT75810000001"
+    db.commit()
+
+    items, total = crud_order.get_orders_admin_paginated(db, q="758")
+    assert total == 3
+    assert set(o.order_code for o in items) == {"DH3001", "DH3003", "DH3004"}
+
+    items, total = crud_order.get_orders_admin_paginated(db, q="7584")
+    assert total == 2
+    assert set(o.order_code for o in items) == {"DH3001", "DH3003"}
+
+    items, total = crud_order.get_orders_admin_paginated(db, q="75849209")
+    assert total == 1
+    assert [o.order_code for o in items] == ["DH3003"]
+
+    # Gõ 2 cụm số cách nhau dấu cách cũng thu hẹp đúng 1 đơn
+    items, total = crud_order.get_orders_admin_paginated(db, q="758 9988")
+    assert total == 1
+    assert [o.order_code for o in items] == ["DH3003"]

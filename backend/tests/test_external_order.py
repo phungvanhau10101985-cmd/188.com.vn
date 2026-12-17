@@ -126,7 +126,8 @@ def test_external_order_links_web_product_by_sku(db):
     assert item.product_id == p.id
     assert item.product_name == "Áo nam"
     assert item.unit_price == Decimal("610000.00")
-    assert item.product_sku_snapshot == "C0156"
+    assert item.product_sku_snapshot == "C0156/XL/1"
+    assert item.selected_size == "XL"
     assert item.source_url == "https://detail.1688.com/offer/999.html"
     assert order.total_amount == Decimal("640000.00")
     assert getattr(order.status, "value", order.status) == "processing"
@@ -245,3 +246,52 @@ def test_external_order_http_endpoints(monkeypatch):
     assert r.status_code == 422
     r = client.post("/orders/admin/external", json={**body, "paid_amount": 99_000_000})
     assert r.status_code == 400 and "lớn hơn tổng" in r.json()["detail"]
+
+
+def test_infer_platform_url_and_shop_lookup(db):
+    assert svc.infer_source_url_from_sku("A690798493077/M/17") == "https://detail.1688.com/offer/690798493077.html"
+    assert svc.infer_source_url_from_sku("T690798493077/M/17") == "https://item.taobao.com/item.htm?id=690798493077"
+    assert svc.infer_source_url_from_sku("B9886/L/2") is None
+    assert svc.infer_source_url_from_sku("A9465/40/1") is None
+
+    p = Product(
+        product_id="188-B9886",
+        code="B9886",
+        name="Áo khoác B9886",
+        price=520000,
+        link_default="https://detail.1688.com/offer/888888888.html",
+        shop_name_chinese="深圳市龙岗区服饰厂",
+    )
+    db.add(p)
+    db.commit()
+
+    payload = svc.product_lookup_payload(svc.lookup_product_for_sku(db, "B9886/L/2"))
+    assert payload["source_url"] == "https://detail.1688.com/offer/888888888.html"
+    assert payload["shop_name_chinese"] == "深圳市龙岗区服饰厂"
+
+    order = svc.create_external_order(
+        db,
+        **_base_kwargs(
+            items=[
+                {"sku": "A690798493077/M/17", "product_name": "Áo 1688", "quantity": 1, "unit_price": 300000},
+                {"sku": "T690798493077/L/5", "product_name": "Váy Taobao", "quantity": 1, "unit_price": 400000},
+                {"sku": "B9886/L/2", "quantity": 1, "unit_price": 0},
+            ]
+        ),
+    )
+    db.commit()
+    i1, i2, i3 = order.items
+    assert i1.product_url == "https://detail.1688.com/offer/690798493077.html"
+    assert i1.source_platform == "1688"
+    assert i1.selected_size == "M"
+    assert i1.product_sku_snapshot == "A690798493077/M/17"
+
+    assert i2.product_url == "https://item.taobao.com/item.htm?id=690798493077"
+    assert i2.source_platform == "taobao"
+    assert i2.selected_size == "L"
+    assert i2.product_sku_snapshot == "T690798493077/L/5"
+
+    assert i3.product_id == p.id
+    assert i3.shop_name_chinese == "深圳市龙岗区服饰厂"
+    assert i3.selected_size == "L"
+    assert i3.product_sku_snapshot == "B9886/L/2"

@@ -296,14 +296,41 @@ def _admin_orders_filtered_query(
     q: Optional[str] = None,
     order_channel: Optional[str] = None,
     purchase_stage: Optional[str] = None,
+    tag: Optional[str] = None,
+    shop_name_chinese: Optional[str] = None,
 ):
     """Query đơn admin sau bộ lọc (chưa order/limit)."""
     query = db.query(Order)
 
+    shop_cn = (shop_name_chinese or "").strip()
+    if shop_cn:
+        query = query.filter(
+            exists().where(
+                OrderItem.order_id == Order.id,
+                OrderItem.product_id == Product.id,
+                func.lower(func.trim(func.coalesce(Product.shop_name_chinese, ""))) == shop_cn.lower(),
+            )
+        )
+
+    if tag:
+        from app.services.purchase_flow import tag_filter_clause
+
+        for raw_tag in str(tag).split(","):
+            t = raw_tag.strip()
+            if not t:
+                continue
+            tag_clause = tag_filter_clause(t)
+            if tag_clause is not None:
+                query = query.filter(tag_clause)
+
     if purchase_stage:
         from app.services.purchase_flow import purchase_stage_clause
 
-        query = query.filter(purchase_stage_clause(purchase_stage))
+        for raw_stage in str(purchase_stage).split(","):
+            st = raw_stage.strip()
+            if not st:
+                continue
+            query = query.filter(purchase_stage_clause(st))
 
     if order_channel == "external":
         query = query.filter(Order.order_channel.in_(["zalo", "facebook", "other", "nanoai"]))
@@ -354,14 +381,49 @@ def _admin_orders_filtered_query(
 
     term = (q or "").strip()
     if term:
-        like = f"%{term}%"
-        query = query.filter(
-            or_(
-                Order.order_code.ilike(like),
-                Order.customer_name.ilike(like),
-                Order.customer_phone.ilike(like),
+        from app.models.order_shipment import EmsShippingRecord
+
+        # Hỗ trợ gõ liền hoặc nhiều cụm số/chữ cách nhau bằng dấu cách: mỗi cụm đều phải khớp để thu hẹp dần kết quả.
+        for tok in [t for t in term.split() if t]:
+            like = f"%{tok}%"
+            compact = tok.replace("-", "").replace(" ", "")
+            compact_like = f"%{compact}%"
+            has_item_match = exists().where(
+                OrderItem.order_id == Order.id,
+                or_(
+                    OrderItem.tq_tracking_no.ilike(like),
+                    func.replace(func.coalesce(OrderItem.tq_tracking_no, ""), " ", "").ilike(compact_like),
+                    OrderItem.tq_order_no.ilike(like),
+                    func.replace(func.coalesce(OrderItem.tq_order_no, ""), " ", "").ilike(compact_like),
+                    OrderItem.product_sku_snapshot.ilike(like),
+                ),
             )
-        )
+            has_product_code_match = exists().where(
+                OrderItem.order_id == Order.id,
+                OrderItem.product_id == Product.id,
+                Product.code.ilike(like),
+            )
+            has_ems_match = exists().where(
+                EmsShippingRecord.order_id == Order.id,
+                or_(
+                    EmsShippingRecord.ems_tracking_code.ilike(like),
+                    EmsShippingRecord.reference_code.ilike(like),
+                    EmsShippingRecord.tracking_number_saved.ilike(like),
+                ),
+            )
+            query = query.filter(
+                or_(
+                    Order.order_code.ilike(like),
+                    Order.customer_name.ilike(like),
+                    Order.customer_phone.ilike(like),
+                    func.replace(func.coalesce(Order.customer_phone, ""), " ", "").ilike(compact_like),
+                    Order.tracking_number.ilike(like),
+                    func.replace(func.coalesce(Order.tracking_number, ""), " ", "").ilike(compact_like),
+                    has_item_match,
+                    has_product_code_match,
+                    has_ems_match,
+                )
+            )
 
     return query
 
@@ -425,8 +487,8 @@ def awaiting_ship_clause():
 def _admin_orders_ordered(query, preset: Optional[str]):
     if preset == "awaiting_ship":
         return query.order_by(
-            func.coalesce(Order.deposit_paid_at, Order.created_at).asc(),
-            Order.id.asc(),
+            func.coalesce(Order.deposit_paid_at, Order.created_at).desc(),
+            Order.id.desc(),
         )
     if preset == "deposited_no_ems":
         return query.order_by(
@@ -551,6 +613,8 @@ def get_orders_admin_paginated(
     q: Optional[str] = None,
     order_channel: Optional[str] = None,
     purchase_stage: Optional[str] = None,
+    tag: Optional[str] = None,
+    shop_name_chinese: Optional[str] = None,
 ) -> tuple[List[Order], int]:
     """Admin: danh sách đơn + tổng sau lọc (phân trang)."""
     query = _admin_orders_filtered_query(
@@ -568,12 +632,30 @@ def get_orders_admin_paginated(
         q=q,
         order_channel=order_channel,
         purchase_stage=purchase_stage,
+        tag=tag,
+        shop_name_chinese=shop_name_chinese,
     )
     filtered_total = query.count()
-    if purchase_stage:
-        # Luồng mua hàng: đơn chờ lâu nhất lên trên
+    stage_list = [s.strip() for s in str(purchase_stage or "").split(",") if s.strip()]
+    if "shipped" in stage_list:
+        # Đơn đã gửi: gửi gần nhất lên trên
         ordered = query.order_by(
-            nullslast(Order.deposit_paid_at.asc()), Order.created_at.asc(), Order.id.asc()
+            nullslast(Order.shipped_at.desc()), Order.updated_at.desc(), Order.id.desc()
+        )
+    elif "returned" in stage_list:
+        # Đơn hoàn: mới hoàn / mới cập nhật lên trên
+        ordered = query.order_by(
+            nullslast(Order.returned_at.desc()), Order.updated_at.desc(), Order.id.desc()
+        )
+    elif "all_orders" in stage_list:
+        # Tất cả đơn (chưa gửi + đã gửi): mới nhất lên trên
+        ordered = query.order_by(
+            nullslast(Order.deposit_paid_at.desc()), Order.created_at.desc(), Order.id.desc()
+        )
+    elif stage_list:
+        # Luồng mua hàng: đơn mới nhất lên trên (đơn vừa tạo hiện ngay hàng đầu)
+        ordered = query.order_by(
+            nullslast(Order.deposit_paid_at.desc()), Order.created_at.desc(), Order.id.desc()
         )
     else:
         ordered = _admin_orders_ordered(query, preset)

@@ -9,6 +9,7 @@ from app.db.base import Base
 from app.models.category import Category
 from app.models.order import Order, OrderItem
 from app.models.order_shipment import EmsShippingRecord, OrderShipmentEvent
+from app.models.order_tag_option import OrderTagOption
 from app.models.product import Product
 from app.services import purchase_flow as pf
 
@@ -25,6 +26,7 @@ def db():
             OrderItem.__table__,
             OrderShipmentEvent.__table__,
             EmsShippingRecord.__table__,
+            OrderTagOption.__table__,
         ],
     )
     s = sessionmaker(bind=engine)()
@@ -88,15 +90,25 @@ def test_stage_transitions(db):
     assert _codes(db, "waiting_arrival") == []
     assert _codes(db, "ready_to_ship") == ["DH1"]
     assert pf.purchase_stage_counts(db) == {
+        "all_orders": 2,
         "need_purchase": 0,
+        "purchased": 1,
+        "has_tq_order": 1,
+        "no_tq_order": 0,
+        "no_tracking": 0,
+        "has_tracking": 0,
         "waiting_arrival": 0,
         "ready_to_ship": 1,
+        "shipped": 0,
+        "out_of_stock": 1,
+        "returned": 0,
     }
 
     # Có mã EMS → đã gửi, rời luồng
     db.add(EmsShippingRecord(reference_code="R1", order_id=a.id, ems_tracking_code="EB123VN"))
     db.flush()
     assert _codes(db, "ready_to_ship") == []
+    assert _codes(db, "shipped") == ["DH1"]
 
 
 def test_all_items_out_of_stock_is_not_ready(db):
@@ -152,3 +164,283 @@ def test_update_items_validation(db):
     pf.update_items(db, [a.items[0].id], tq_order_no="X1")
     pf.update_items(db, [a.items[0].id], tq_order_no="")
     assert a.items[0].tq_order_no is None and a.items[0].purchased_at is None
+
+
+def test_mark_purchased_without_code_and_tracking_stages(db):
+    a = _order(db, "DH10")
+    db.commit()
+    i1, i2 = a.items
+    assert _codes(db, "need_purchase") == ["DH10"] and _codes(db, "purchased") == []
+
+    # Đánh dấu đã mua (chưa có mã đơn TQ) vẫn tính là đã mua
+    pf.update_items(db, [i1.id, i2.id], purchased=True)
+    assert i1.purchased_at is not None
+    assert _codes(db, "need_purchase") == []
+    assert _codes(db, "purchased") == ["DH10"]
+    assert _codes(db, "no_tracking") == ["DH10"]
+    assert _codes(db, "waiting_arrival") == ["DH10"]
+
+    pf.update_items(db, [i1.id], tq_tracking_no="YT1")
+    assert _codes(db, "no_tracking") == ["DH10"]  # i2 vẫn chưa có mã VC
+    pf.update_items(db, [i2.id], received=True)  # đã về kho → không cần mã VC nữa
+    assert _codes(db, "no_tracking") == []
+
+    # Bỏ «đã mua» bị chặn khi dòng đã có mã đơn TQ
+    pf.update_items(db, [i1.id], tq_order_no="ABC")
+    with pytest.raises(pf.PurchaseFlowError):
+        pf.update_items(db, [i1.id], purchased=False)
+    pf.update_items(db, [i2.id], purchased=False)
+    assert i2.purchased_at is None
+    assert _codes(db, "need_purchase") == ["DH10"]
+
+
+def test_shipped_stage(db):
+    a = _order(db, "DH20")
+    b = _order(db, "DH21", source="vietnam")
+    c = _order(db, "DH22", status="cancelled")
+    a.tracking_number = "EB123VN"
+    b.status = "delivered"
+    c.tracking_number = "EB999VN"
+    db.commit()
+    assert _codes(db, "shipped") == ["DH20", "DH21"]
+    assert "DH20" not in _codes(db, "need_purchase")
+
+
+def test_order_tags(db):
+    a = _order(db, "DH30")
+    b = _order(db, "DH31")
+    db.commit()
+    pf.set_order_tags(db, a.id, [" Gấp ", "gấp", "Khách VIP", "a,b"])
+    assert a.admin_tags == ",Gấp,Khách VIP,a b,"
+    assert pf.tags_from_db(a.admin_tags) == ["Gấp", "Khách VIP", "a b"]
+    pf.set_order_tags(db, b.id, ["gấp_1"])
+    db.commit()
+
+    def tagged(tag):
+        return sorted(o.order_code for o in db.query(Order).filter(pf.tag_filter_clause(tag)))
+
+    assert tagged("khách vip") == ["DH30"]
+    assert tagged("Gấp") == ["DH30"]  # không khớp nhầm «gấp_1»
+    assert tagged("gấp_1") == ["DH31"]
+    assert tagged("%") == []
+
+    # Bộ tag mặc định được tạo tự động và khoá không cho xoá; đếm số đơn đang gắn
+    opts = pf.list_tag_options(db)
+    assert [o["tag"] for o in opts] == ["Sửa COD", "Đã xác nhận", "Đang đóng hàng"]
+    assert all(o["locked"] is True for o in opts)
+    gap = pf.add_tag_option(db, "Gấp")
+    with pytest.raises(pf.PurchaseFlowError):
+        pf.add_tag_option(db, "gấp")
+    db.commit()
+    assert {o["tag"]: o["count"] for o in pf.list_tag_options(db)}["Gấp"] == 1
+
+    # Xoá tag tự thêm → gỡ khỏi đơn; tag mặc định bị chặn xoá
+    assert pf.delete_tag_option(db, gap["id"]) == 1
+    assert a.admin_tags == ",Khách VIP,a b,"
+    for o in opts:
+        with pytest.raises(pf.PurchaseFlowError, match="không được xoá"):
+            pf.delete_tag_option(db, o["id"])
+    db.commit()
+    assert [o["tag"] for o in pf.list_tag_options(db)] == ["Sửa COD", "Đã xác nhận", "Đang đóng hàng"]
+    assert pf.add_tag_option(db, "gấp")["tag"] == "gấp"  # thêm lại tag tự thêm đã xoá
+
+    pf.set_order_tags(db, a.id, [])
+    assert a.admin_tags is None
+    with pytest.raises(pf.PurchaseFlowError):
+        pf.set_order_tags(db, a.id, ["x" * 31])
+    with pytest.raises(pf.PurchaseFlowError):
+        pf.set_order_tags(db, a.id, [f"t{i}" for i in range(11)])
+
+
+def test_out_of_stock_stage(db):
+    a = _order(db, "DH40")
+    b = _order(db, "DH41", source="vietnam")
+    c = _order(db, "DH42", status="cancelled")
+    db.commit()
+    pf.update_items(db, [a.items[0].id], purchase_status="out_of_stock")
+    pf.update_items(db, [b.items[1].id], purchase_status="out_of_stock")
+    pf.update_items(db, [c.items[0].id], purchase_status="out_of_stock")
+    assert _codes(db, "out_of_stock") == ["DH40", "DH41"]
+
+
+def test_returned_stage(db):
+    a = _order(db, "DH50", status="returned")
+    b = _order(db, "DH51", status="shipping")
+    c = _order(db, "DH52", status="shipping")
+    d = _order(db, "DH53", status="shipping")
+    db.add(EmsShippingRecord(reference_code="R51", order_id=b.id, ems_tracking_code="E51", ems_status="Phát hoàn cho người gửi"))
+    # Báo hoàn nhưng EMS đã trả COD → không tính
+    db.add(EmsShippingRecord(reference_code="R52", order_id=c.id, ems_tracking_code="E52", ems_status="Chuyển hoàn", cod_settlement_status="matched"))
+    db.add(EmsShippingRecord(reference_code="R53", order_id=d.id, ems_tracking_code="E53", ems_status="Phát thành công"))
+    db.commit()
+    assert _codes(db, "returned") == ["DH50", "DH51"]
+
+
+def test_order_item_shop_name_chinese(db):
+    from app.schemas.order import AdminOrderItemResponse
+
+    p = Product(
+        product_id="P-SHOP-1",
+        code="S001",
+        name="Áo khoác",
+        price=250000,
+        shop_name_chinese="  义乌市兴旺服饰有限公司  ",
+    )
+    db.add(p)
+    db.flush()
+    o = _order(db, "DH60", n_items=1)
+    it = o.items[0]
+    it.product_id = p.id
+    db.commit()
+    db.refresh(it)
+
+    assert it.shop_name_chinese == "义乌市兴旺服饰有限公司"
+    dto = AdminOrderItemResponse.model_validate(it)
+    assert dto.shop_name_chinese == "义乌市兴旺服饰有限公司"
+
+
+def test_update_item_product_sku_does_not_touch_product_code(db):
+    p = Product(product_id="P-SKU-1", code="Q0140", name="Giày", price=300000)
+    db.add(p)
+    db.flush()
+    o = _order(db, "DH61", n_items=1)
+    it = o.items[0]
+    it.product_id = p.id
+    db.commit()
+    db.refresh(it)
+
+    assert it.product_sku == "Q0140"
+    pf.update_items(db, [it.id], product_sku="  Q0140/37/1  ")
+    db.commit()
+    db.refresh(it)
+    db.refresh(p)
+
+    assert it.product_sku_snapshot == "Q0140/37/1"
+    assert it.product_sku == "Q0140/37/1"
+    assert p.code == "Q0140"  # mã gốc trên sản phẩm giữ nguyên
+
+    # Xoá mã sửa → quay lại dùng mã gốc của sản phẩm
+    pf.update_items(db, [it.id], product_sku="")
+    db.commit()
+    db.refresh(it)
+    assert it.product_sku_snapshot is None
+    assert it.product_sku == "Q0140"
+
+
+def test_multi_stage_and_multi_tag_filtering(db):
+    from app.crud.order import get_orders_admin_paginated
+
+    a = _order(db, "DH70", n_items=1)
+    b = _order(db, "DH71", n_items=1)
+    c = _order(db, "DH72", n_items=1)
+    pf.update_items(db, [a.items[0].id], purchased=True)  # đã đặt, chưa mã VC
+    pf.update_items(db, [b.items[0].id], purchased=True, tq_tracking_no="YT777")  # đã đặt, có mã VC
+    pf.update_items(db, [c.items[0].id], purchased=True)  # đã đặt, chưa mã VC
+    pf.set_order_tags(db, a.id, ["Sửa COD", "Gấp"])
+    pf.set_order_tags(db, b.id, ["Sửa COD", "Gấp"])
+    pf.set_order_tags(db, c.id, ["Sửa COD"])
+    db.commit()
+
+    # Kết hợp nhiều giai đoạn: đã đặt + chưa có mã VC
+    rows, total = get_orders_admin_paginated(db, purchase_stage="purchased,no_tracking")
+    assert total == 2
+    assert sorted(o.order_code for o in rows) == ["DH70", "DH72"]
+
+    # Kết hợp nhiều tag: Sửa COD + Gấp
+    rows, total = get_orders_admin_paginated(db, tag="Sửa COD,Gấp")
+    assert total == 2
+    assert sorted(o.order_code for o in rows) == ["DH70", "DH71"]
+
+    # Kết hợp nhiều giai đoạn + nhiều tag cùng lúc
+    rows, total = get_orders_admin_paginated(db, purchase_stage="purchased,no_tracking", tag="Sửa COD,Gấp")
+    assert total == 1
+    assert [o.order_code for o in rows] == ["DH70"]
+
+
+def test_filter_orders_by_shop_name_chinese(db):
+    from app.crud.order import get_orders_admin_paginated
+
+    p1 = Product(product_id="P-CN-1", code="CN1", name="SP 1", price=100000, shop_name_chinese="深圳市龙岗区服饰厂")
+    p2 = Product(product_id="P-CN-2", code="CN2", name="SP 2", price=100000, shop_name_chinese="石狮市布梵鞋服")
+    db.add_all([p1, p2])
+    db.flush()
+
+    o1 = _order(db, "DH80", n_items=1)
+    o2 = _order(db, "DH81", n_items=1)
+    o3 = _order(db, "DH82", n_items=1)
+    o1.items[0].product_id = p1.id
+    o2.items[0].product_id = p1.id
+    o3.items[0].product_id = p2.id
+    db.commit()
+
+    rows, total = get_orders_admin_paginated(db, shop_name_chinese="  深圳市龙岗区服饰厂  ")
+    assert total == 2
+    assert sorted(o.order_code for o in rows) == ["DH80", "DH81"]
+
+
+def test_tq_order_and_tracking_presence_stages(db):
+    a = _order(db, "DH90", n_items=1)  # đã đặt, chưa mã đơn TQ, chưa mã VC
+    b = _order(db, "DH91", n_items=1)  # đã có mã đơn TQ, chưa mã VC
+    c = _order(db, "DH92", n_items=1)  # đã có mã đơn TQ + đã có mã VC
+    pf.update_items(db, [a.items[0].id], purchased=True)
+    pf.update_items(db, [b.items[0].id], tq_order_no="TQ91")
+    pf.update_items(db, [c.items[0].id], tq_order_no="TQ92", tq_tracking_no="YT92")
+    db.commit()
+
+    assert _codes(db, "has_tq_order") == ["DH91", "DH92"]
+    assert _codes(db, "no_tq_order") == ["DH90"]
+    assert _codes(db, "has_tracking") == ["DH92"]
+    assert _codes(db, "no_tracking") == ["DH90", "DH91"]
+
+
+def test_all_orders_stage_includes_unshipped_and_shipped(db):
+    a = _order(db, "DH95", n_items=1)  # chưa gửi
+    b = _order(db, "DH96", n_items=1)  # đã gửi
+    c = _order(db, "DH97", status="cancelled", n_items=1)  # đã huỷ -> loại
+    b.tracking_number = "EB996VN"
+    db.commit()
+
+    assert _codes(db, "all_orders") == ["DH95", "DH96"]
+    assert c.order_code not in _codes(db, "all_orders")
+
+
+def test_export_purchase_orders_excel(db):
+    from io import BytesIO
+    import openpyxl
+
+    p = Product(
+        product_id="P-EXP-1",
+        code="EXP1",
+        name="Giày xuất Excel",
+        price=450000,
+        link_default="https://detail.1688.com/offer/123456789.html",
+        shop_name_chinese="深圳市龙岗区鞋业",
+    )
+    db.add(p)
+    db.flush()
+    o = _order(db, "DH99", phone="0913284582", n_items=1)
+    o.deposit_paid = Decimal("150000")
+    o.admin_tags = ",Sửa COD,Gấp,"
+    o.items[0].product_id = p.id
+    o.items[0].product_sku_snapshot = "EXP1/39/1"
+    o.items[0].tq_order_no = "16880001"
+    o.items[0].tq_tracking_no = "YT999999"
+    db.commit()
+    db.refresh(o)
+
+    raw = pf.export_purchase_orders_excel([o])
+    assert raw[:2] == b"PK"  # file .xlsx hợp lệ
+
+    wb = openpyxl.load_workbook(BytesIO(raw))
+    ws = wb.active
+    assert ws.max_row == 2
+    row2 = [ws.cell(row=2, column=c).value for c in range(1, 25)]
+    assert row2[1] == "DH99"
+    assert row2[6] == "0913284582"
+    assert row2[8] == "EXP1/39/1"
+    assert row2[14] == "深圳市龙岗区鞋业"
+    assert row2[15] == "16880001"
+    assert row2[16] == "YT999999"
+    assert row2[17] == "Đã đặt"
+    assert row2[18] == "Sửa COD, Gấp"
+    assert row2[21] == 850000  # 1,000,000 - 150,000

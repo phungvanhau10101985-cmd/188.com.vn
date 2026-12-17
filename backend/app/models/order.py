@@ -104,6 +104,10 @@ class Order(Base):
     
     # Thông tin quản trị
     admin_notes = Column(Text)
+    # Tag admin tự gắn cho đơn (theo dõi nội bộ), lưu dạng ",tag 1,tag 2," để lọc bằng LIKE.
+    admin_tags = Column(String(500), nullable=True)
+    # Trọng lượng đóng gói (gram) do người đóng đơn nhập — ưu tiên hơn Product.weight khi gửi EMS.
+    shipping_weight_grams = Column(Integer, nullable=True)
     cancelled_reason = Column(Text)
     processed_by = Column(Integer, ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True)
     # Nhân viên chốt đơn đã liên hệ tư vấn khách
@@ -128,6 +132,13 @@ class Order(Base):
     admin_manager = relationship("AdminUser", back_populates="orders_managed")
     # ===================================
     
+    @property
+    def auto_weight_grams(self):
+        """Tổng trọng lượng ước tính (gram) từ Product.weight của các dòng còn hiệu lực."""
+        from app.services.purchase_ems_dispatch import order_auto_weight_grams
+
+        return order_auto_weight_grams(self)
+
     def __repr__(self):
         return f"<Order {self.order_code}>"
 
@@ -199,6 +210,31 @@ class OrderItem(Base):
     def product_url(self):
         """Link nguồn TQ (Excel `product_url` → `link_default`)."""
         return self.source_url or (self.product.link_default if self.product else None)
+
+    @property
+    def shop_name_chinese(self):
+        """Tên shop Trung Quốc của sản phẩm (cột `shop_name_chinese`)."""
+        val = (self.product.shop_name_chinese or "").strip() if self.product else ""
+        return val or None
+
+    @property
+    def short_ems_name(self):
+        """Tên tóm tắt cho file gửi EMS: danh mục cấp 3 nếu có trên web, ngược lại tên SP lúc tạo đơn."""
+        if self.product:
+            for attr in ("sub_subcategory", "subcategory", "category"):
+                v = (getattr(self.product, attr, None) or "").strip()
+                if v:
+                    return v
+        return (self.product_name or "").strip() or None
+
+    @property
+    def product_weight_grams(self):
+        """Trọng lượng 1 sản phẩm đổi ra gram từ Product.weight (nếu có)."""
+        if not self.product:
+            return None
+        from app.services.purchase_ems_dispatch import parse_weight_to_grams
+
+        return parse_weight_to_grams(self.product.weight)
 
 class Payment(Base):
     __tablename__ = "payments"

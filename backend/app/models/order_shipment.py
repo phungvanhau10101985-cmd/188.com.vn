@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Date, DateTime, ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import Column, Date, DateTime, ForeignKey, Integer, JSON, Numeric, String, Text
 from sqlalchemy.sql import func
 
 from app.db.base import Base
@@ -85,6 +85,10 @@ class EmsShippingImportBatch(Base):
     skipped_no_reference_count = Column(Integer, nullable=False, default=0)
     orders_synced_count = Column(Integer, nullable=False, default=0)
     total_cod_amount = Column(Numeric(15, 0), nullable=False, default=0)
+    """Ngày gửi EMS (giờ VN) khi tạo từ nút Gửi hàng — dùng lọc xuất Excel theo ngày & đợt."""
+    dispatch_date = Column(Date, nullable=True, index=True)
+    dispatch_seq = Column(Integer, nullable=True)
+    batch_source = Column(String(30), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
@@ -115,6 +119,8 @@ class EmsShippingImportBatchRow(Base):
     import_action = Column(String(20), nullable=True)
     sync_status = Column(String(40), nullable=True)
     sync_message = Column(Text, nullable=True)
+    """Snapshot 16 cột file Excel gửi EMS (cho phép xuất lại chính xác theo ngày / đợt)."""
+    ems_export_payload = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 

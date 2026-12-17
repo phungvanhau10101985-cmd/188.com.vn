@@ -1,0 +1,1131 @@
+'use client';
+
+import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { adminOrderAPI, type AdminOrder, type AdminOrderItem, type PurchaseStage } from '@/lib/admin-api';
+
+export type QuickStatusCode =
+  | { code: number; kind: 'stage'; stage: PurchaseStage; label: string }
+  | { code: number; kind: 'tag'; tag: string; label: string };
+
+type Props = {
+  orders: AdminOrder[];
+  /** Số thứ tự dòng đầu (theo trang). */
+  startIndex: number;
+  onOpenOrder: (order: AdminOrder) => void;
+  onChanged: (order: AdminOrder) => void;
+  onError: (msg: string) => void;
+  onCopied?: (msg: string) => void;
+  channelLabel: Record<string, string>;
+  /** Danh sách mã số tương ứng với các mục giai đoạn & tag phía trên. */
+  quickCodes: QuickStatusCode[];
+  /** Tên shop TQ đang lọc (nếu có). */
+  activeShopFilter?: string | null;
+  /** Từ khóa đang tìm (dùng highlight ô Mã VC TQ / Mã đơn TQ khớp). */
+  searchQuery?: string;
+  /** Bấm kính lúp cạnh tên shop TQ để lọc toàn bộ đơn của shop đó. */
+  onFilterShop?: (shopName: string) => void;
+  /** Các đơn đang được tích chọn để gửi hàng EMS. */
+  selectedOrderIds?: Set<number>;
+  /** Bật/tắt tích chọn 1 đơn. */
+  onToggleOrderSelect?: (orderId: number) => void;
+  /** Bật/tắt chọn tất cả các đơn đang hiển thị trên trang. */
+  onToggleSelectAll?: (orderIds: number[]) => void;
+  /** Gọi sau khi đổi tag của một đơn (để trang cập nhật danh sách tag). */
+  onTagsChanged: () => void;
+};
+
+type Field = 'product_sku' | 'tq_order_no' | 'tq_tracking_no';
+type SheetCol = Field | 'status_code' | 'weight_grams' | 'cod_amount';
+
+const LATE_DAYS = 10;
+
+function matchesSearchCell(value: string | null | undefined, query?: string): boolean {
+  const q = (query || '').trim().toLowerCase();
+  if (!q) return false;
+  const hay = (value || '').toLowerCase();
+  if (!hay) return false;
+  const hayCompact = hay.replace(/\s+/g, '');
+  return q
+    .split(/\s+/)
+    .filter(Boolean)
+    .every((tok) => hay.includes(tok) || hayCompact.includes(tok.replace(/-/g, '')));
+}
+
+function getStatusBadge(
+  order: AdminOrder,
+  it: AdminOrderItem | null,
+  stageCodeMap: Map<PurchaseStage, number>,
+): { code: number | null; label: string; cls: string; numCls: string } {
+  if (order.status === 'returned') {
+    return {
+      code: stageCodeMap.get('returned') ?? null,
+      label: 'Đơn hoàn',
+      cls: 'border-rose-200 bg-rose-50 font-medium text-rose-700',
+      numCls: 'bg-rose-600 text-white',
+    };
+  }
+  if (
+    order.status === 'shipping' ||
+    order.status === 'delivered' ||
+    order.status === 'completed' ||
+    order.shipped_at ||
+    order.tracking_number
+  ) {
+    return {
+      code: stageCodeMap.get('shipped') ?? null,
+      label: 'Đã gửi',
+      cls: 'border-green-200 bg-green-50 font-medium text-green-800',
+      numCls: 'bg-green-600 text-white',
+    };
+  }
+  if (!it) {
+    return {
+      code: null,
+      label: 'Chưa gửi',
+      cls: 'border-amber-200 bg-amber-50 text-amber-800',
+      numCls: 'bg-amber-600 text-white',
+    };
+  }
+  if (it.purchase_status === 'out_of_stock') {
+    return {
+      code: stageCodeMap.get('out_of_stock') ?? null,
+      label: 'Hết hàng',
+      cls: 'border-red-200 bg-red-50 font-medium text-red-700',
+      numCls: 'bg-red-600 text-white',
+    };
+  }
+  if (it.purchase_status === 'defect') {
+    return {
+      code: null,
+      label: 'Hàng lỗi',
+      cls: 'border-amber-200 bg-amber-50 font-medium text-amber-800',
+      numCls: 'bg-amber-600 text-white',
+    };
+  }
+  if (it.purchase_status === 'cancelled') {
+    return {
+      code: null,
+      label: 'Khách huỷ',
+      cls: 'border-slate-200 bg-slate-100 text-slate-500',
+      numCls: 'bg-slate-500 text-white',
+    };
+  }
+  if (it.received_at) {
+    return {
+      code: stageCodeMap.get('ready_to_ship') ?? null,
+      label: 'Về kho',
+      cls: 'border-emerald-200 bg-emerald-50 font-medium text-emerald-800',
+      numCls: 'bg-emerald-600 text-white',
+    };
+  }
+  if (it.purchased_at || it.tq_order_no) {
+    return {
+      code: stageCodeMap.get('purchased') ?? null,
+      label: 'Đã đặt',
+      cls: 'border-blue-200 bg-blue-50 font-medium text-blue-800',
+      numCls: 'bg-blue-600 text-white',
+    };
+  }
+  return {
+    code: null,
+    label: 'Chưa đặt',
+    cls: 'border-amber-200 bg-amber-50 text-amber-800',
+    numCls: 'bg-amber-600 text-white',
+  };
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback cho ngữ cảnh không phải HTTPS
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function daysSince(iso?: string | null): number | null {
+  if (!iso) return null;
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return null;
+  return Math.max(0, Math.floor((Date.now() - t) / 86_400_000));
+}
+
+function formatVnd(n: number | string) {
+  const x = typeof n === 'string' ? parseFloat(n) : n;
+  return new Intl.NumberFormat('vi-VN').format(Number.isFinite(x) ? Math.round(x) : 0);
+}
+
+/** «450k» → 450000 ; «1.250.000» → 1250000 */
+function parseMoneyInput(raw: string): number | null {
+  const s = (raw || '').trim().toLowerCase().replace(/\s/g, '');
+  if (!s) return null;
+  const k = s.endsWith('k');
+  const digits = s.replace(/[^0-9]/g, '');
+  if (!digits) return null;
+  const n = parseInt(digits, 10);
+  if (!Number.isFinite(n)) return null;
+  return k ? n * 1000 : n;
+}
+
+function isInactive(it: AdminOrderItem) {
+  return ['out_of_stock', 'cancelled'].includes(it.purchase_status || '');
+}
+
+const th = 'sticky top-0 z-10 border border-gray-300 bg-gray-100 px-1.5 py-1.5 text-left font-semibold text-gray-700';
+const td = 'border border-gray-200 px-1.5 py-1 align-top';
+const cellInput =
+  'w-full min-w-[6rem] border-0 bg-transparent px-1 py-0.5 font-mono text-[11px] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#ea580c] disabled:opacity-60';
+
+/**
+ * Bảng dạng Google Sheet: mỗi dòng một sản phẩm; ô mã SP / mã đơn TQ / mã vận chuyển / số trạng thái gõ là lưu
+ * (rời ô hoặc Enter — Enter nhảy xuống dòng dưới cùng cột, như sheet).
+ */
+export default function PurchaseSheetTable({
+  orders,
+  startIndex,
+  onOpenOrder,
+  onChanged,
+  onError,
+  onCopied,
+  channelLabel,
+  quickCodes,
+  activeShopFilter,
+  searchQuery,
+  onFilterShop,
+  selectedOrderIds,
+  onToggleOrderSelect,
+  onToggleSelectAll,
+  onTagsChanged,
+}: Props) {
+  const [draft, setDraft] = useState<Record<number, Record<Field, string>>>({});
+  const [codeDraft, setCodeDraft] = useState<Record<number, string>>({});
+  const [weightDraft, setWeightDraft] = useState<Record<number, string>>({});
+  const [codDraft, setCodDraft] = useState<Record<number, string>>({});
+  const [busyIds, setBusyIds] = useState<Set<number>>(new Set());
+  const [busyOrderIds, setBusyOrderIds] = useState<Set<number>>(new Set());
+  const [copiedShopItemId, setCopiedShopItemId] = useState<number | null>(null);
+  const [copiedCustomerField, setCopiedCustomerField] = useState<string | null>(null);
+  const [hoveredCustomer, setHoveredCustomer] = useState<{
+    order: AdminOrder;
+    top: number;
+    left: number;
+  } | null>(null);
+  const hideCustomerTimerRef = useRef<number | null>(null);
+
+  const codeMap = new Map<number, QuickStatusCode>();
+  const stageCodeMap = new Map<PurchaseStage, number>();
+  const tagCodeMap = new Map<string, number>();
+  for (const qc of quickCodes) {
+    codeMap.set(qc.code, qc);
+    if (qc.kind === 'stage') stageCodeMap.set(qc.stage, qc.code);
+    else tagCodeMap.set(qc.tag.trim().toLowerCase(), qc.code);
+  }
+  const maxCode = quickCodes.length;
+  const codeLegend =
+    quickCodes.length > 0
+      ? `Nhập số rồi Enter (gõ 0 để về Chưa đặt; nhiều số cách nhau dấu cách, VD: 1 6):\n${quickCodes.map((c) => `${c.code} = ${c.label}`).join(' · ')}`
+      : 'Nhập mã trạng thái / tag';
+
+  useEffect(() => {
+    return () => {
+      if (hideCustomerTimerRef.current !== null) {
+        window.clearTimeout(hideCustomerTimerRef.current);
+      }
+    };
+  }, []);
+
+  const cancelHideCustomer = () => {
+    if (hideCustomerTimerRef.current !== null) {
+      window.clearTimeout(hideCustomerTimerRef.current);
+      hideCustomerTimerRef.current = null;
+    }
+  };
+
+  const scheduleHideCustomer = () => {
+    cancelHideCustomer();
+    hideCustomerTimerRef.current = window.setTimeout(() => {
+      setHoveredCustomer(null);
+      hideCustomerTimerRef.current = null;
+    }, 300);
+  };
+
+  useEffect(() => {
+    const next: Record<number, Record<Field, string>> = {};
+    const nextWeight: Record<number, string> = {};
+    const nextCod: Record<number, string> = {};
+    for (const o of orders) {
+      nextWeight[o.id] = o.shipping_weight_grams ? String(o.shipping_weight_grams) : '';
+      const due = Math.max(0, Math.round(Number(o.total_amount || 0) - Number(o.deposit_paid || 0)));
+      nextCod[o.id] = formatVnd(due);
+      for (const it of o.items) {
+        next[it.id] = {
+          product_sku: it.product_sku || '',
+          tq_order_no: it.tq_order_no || '',
+          tq_tracking_no: it.tq_tracking_no || '',
+        };
+      }
+    }
+    setDraft(next);
+    setWeightDraft(nextWeight);
+    setCodDraft(nextCod);
+  }, [orders]);
+
+  const setOrderBusy = (orderId: number, on: boolean) => {
+    setBusyOrderIds((s) => {
+      const n = new Set(s);
+      if (on) n.add(orderId);
+      else n.delete(orderId);
+      return n;
+    });
+  };
+
+  const saveWeight = async (order: AdminOrder) => {
+    const raw = (weightDraft[order.id] ?? '').trim();
+    const current = order.shipping_weight_grams ? String(order.shipping_weight_grams) : '';
+    if (raw === current) return;
+    if (!raw) {
+      setOrderBusy(order.id, true);
+      try {
+        onChanged(await adminOrderAPI.updateOrderPacking(order.id, { clear_weight: true }));
+      } catch (err) {
+        onError(err instanceof Error ? err.message : 'Không lưu được trọng lượng');
+      } finally {
+        setOrderBusy(order.id, false);
+      }
+      return;
+    }
+    const digits = raw.replace(/[^0-9]/g, '');
+    const grams = digits ? parseInt(digits, 10) : NaN;
+    if (!Number.isFinite(grams) || grams <= 0 || grams > 100_000) {
+      onError('Trọng lượng phải là số gram từ 1 đến 100.000');
+      setWeightDraft((d) => ({ ...d, [order.id]: current }));
+      return;
+    }
+    setOrderBusy(order.id, true);
+    try {
+      onChanged(await adminOrderAPI.updateOrderPacking(order.id, { shipping_weight_grams: grams }));
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Không lưu được trọng lượng');
+      setWeightDraft((d) => ({ ...d, [order.id]: current }));
+    } finally {
+      setOrderBusy(order.id, false);
+    }
+  };
+
+  const saveCod = async (order: AdminOrder) => {
+    const due = Math.max(0, Math.round(Number(order.total_amount || 0) - Number(order.deposit_paid || 0)));
+    const raw = (codDraft[order.id] ?? '').trim();
+    const parsed = parseMoneyInput(raw);
+    if (parsed === null || parsed === due) {
+      setCodDraft((d) => ({ ...d, [order.id]: formatVnd(due) }));
+      return;
+    }
+    setOrderBusy(order.id, true);
+    try {
+      const updated = await adminOrderAPI.updateOrderPacking(order.id, { cod_amount: parsed });
+      onChanged(updated);
+      onCopied?.(`Đã cập nhật COD đơn ${order.order_code}: ${formatVnd(parsed)} đ`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Không lưu được số tiền COD');
+      setCodDraft((d) => ({ ...d, [order.id]: formatVnd(due) }));
+    } finally {
+      setOrderBusy(order.id, false);
+    }
+  };
+
+  const setBusy = (ids: number[], on: boolean) => {
+    setBusyIds((s) => {
+      const n = new Set(s);
+      ids.forEach((id) => (on ? n.add(id) : n.delete(id)));
+      return n;
+    });
+  };
+
+  const save = async (
+    order: AdminOrder,
+    itemIds: number[],
+    patch: {
+      product_sku?: string;
+      tq_order_no?: string;
+      tq_tracking_no?: string;
+      purchase_status?: string;
+      received?: boolean;
+      purchased?: boolean;
+    },
+  ) => {
+    setBusy(itemIds, true);
+    try {
+      const updated = await adminOrderAPI.updateItemsPurchase({ item_ids: itemIds, ...patch });
+      const mine = updated.find((o) => o.id === order.id);
+      if (mine) onChanged(mine);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Không lưu được');
+    } finally {
+      setBusy(itemIds, false);
+    }
+  };
+
+  const saveField = (order: AdminOrder, it: AdminOrderItem, field: Field) => {
+    const val = (draft[it.id]?.[field] || '').trim();
+    if (val === (it[field] || '')) return;
+    void save(order, [it.id], { [field]: val });
+  };
+
+  const onCellKey = (e: KeyboardEvent<HTMLInputElement>, col: SheetCol, row: number) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const nextEl = document.querySelector<HTMLInputElement>(
+      `input[data-sheet-col="${col}"][data-sheet-row="${row + (e.shiftKey ? -1 : 1)}"]`,
+    );
+    if (nextEl) nextEl.focus();
+    else (e.target as HTMLInputElement).blur();
+  };
+
+  const removeTag = async (order: AdminOrder, tagToRemove: string, busyKey: number) => {
+    setBusy([busyKey], true);
+    try {
+      const nextTags = (order.admin_tags ?? []).filter((t) => t !== tagToRemove);
+      const updated = await adminOrderAPI.setOrderTags(order.id, nextTags);
+      onChanged(updated);
+      onTagsChanged();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Không gỡ được tag');
+    } finally {
+      setBusy([busyKey], false);
+    }
+  };
+
+  const applyQuickCodes = async (order: AdminOrder, it: AdminOrderItem | null) => {
+    const key = it ? it.id : -order.id;
+    const raw = (codeDraft[key] || '').trim();
+    if (!raw) return;
+    setCodeDraft((d) => ({ ...d, [key]: '' }));
+
+    const tokens = raw.split(/[\s,;/]+/).filter(Boolean);
+    const matched: QuickStatusCode[] = [];
+    let resetToUnpurchased = false;
+    for (const tok of tokens) {
+      if (tok === '0') {
+        resetToUnpurchased = true;
+        continue;
+      }
+      const num = /^\d+$/.test(tok) ? Number(tok) : NaN;
+      const entry = Number.isFinite(num) ? codeMap.get(num) : undefined;
+      if (!entry) {
+        onError(maxCode > 0 ? `Không có mã «${tok}» (nhập 0 hoặc 1–${maxCode})` : `Không có mã «${tok}»`);
+        return;
+      }
+      matched.push(entry);
+    }
+
+    let itemPatch: {
+      purchase_status?: string;
+      purchased?: boolean;
+      received?: boolean;
+      tq_tracking_no?: string;
+    } | null = null;
+    let orderStatusTarget: string | null = null;
+    let nextTags = [...(order.admin_tags ?? [])];
+    let tagsChanged = false;
+
+    if (resetToUnpurchased) {
+      if (it?.tq_order_no) {
+        onError('Dòng đã có mã đơn TQ — xoá mã đơn TQ trước khi chuyển về «Chưa đặt»');
+        return;
+      }
+      itemPatch = { purchase_status: '', purchased: false, received: false };
+      if (order.status === 'returned') orderStatusTarget = 'processing';
+    }
+
+    for (const entry of matched) {
+      if (entry.kind === 'stage') {
+        switch (entry.stage) {
+          case 'need_purchase':
+            if (it?.tq_order_no) {
+              onError('Dòng đã có mã đơn TQ — xoá mã đơn TQ trước khi chuyển về «Chưa đặt»');
+              return;
+            }
+            itemPatch = { purchase_status: '', purchased: false, received: false };
+            if (order.status === 'returned') orderStatusTarget = 'processing';
+            break;
+          case 'purchased':
+            itemPatch = { purchase_status: '', purchased: true, received: false };
+            if (order.status === 'returned') orderStatusTarget = 'processing';
+            break;
+          case 'no_tracking':
+            itemPatch = { purchase_status: '', purchased: true, received: false, tq_tracking_no: '' };
+            if (order.status === 'returned') orderStatusTarget = 'processing';
+            break;
+          case 'waiting_arrival':
+            itemPatch = { purchase_status: '', purchased: true, received: false };
+            if (order.status === 'returned') orderStatusTarget = 'processing';
+            break;
+          case 'ready_to_ship':
+            itemPatch = { purchase_status: '', purchased: true, received: true };
+            if (order.status === 'returned') orderStatusTarget = 'processing';
+            break;
+          case 'shipped':
+            orderStatusTarget = 'shipping';
+            break;
+          case 'out_of_stock':
+            itemPatch = { purchase_status: 'out_of_stock', received: false };
+            if (order.status === 'returned') orderStatusTarget = 'processing';
+            break;
+          case 'returned':
+            orderStatusTarget = 'returned';
+            break;
+        }
+      } else {
+        const lower = entry.tag.trim().toLowerCase();
+        const existsIdx = nextTags.findIndex((t) => t.trim().toLowerCase() === lower);
+        if (existsIdx >= 0) nextTags.splice(existsIdx, 1);
+        else nextTags.push(entry.tag);
+        tagsChanged = true;
+      }
+    }
+
+    setBusy([key], true);
+    try {
+      let latest: AdminOrder | null = null;
+      if (itemPatch && it) {
+        const updated = await adminOrderAPI.updateItemsPurchase({ item_ids: [it.id], ...itemPatch });
+        latest = updated.find((o) => o.id === order.id) ?? latest;
+      }
+      if (orderStatusTarget && orderStatusTarget !== order.status) {
+        latest = await adminOrderAPI.updateOrder(order.id, {
+          status: orderStatusTarget,
+          override_reason: 'Cập nhật nhanh bằng mã số trên bảng đặt hàng',
+        });
+      }
+      if (tagsChanged) {
+        latest = await adminOrderAPI.setOrderTags(order.id, nextTags);
+        onTagsChanged();
+      }
+      if (latest) onChanged(latest);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Không cập nhật được trạng thái');
+    } finally {
+      setBusy([key], false);
+    }
+  };
+
+  const handleCopyShop = async (itemId: number, shopName: string) => {
+    const ok = await copyText(shopName);
+    if (!ok) {
+      onError('Không copy được tên shop TQ');
+      return;
+    }
+    setCopiedShopItemId(itemId);
+    window.setTimeout(() => {
+      setCopiedShopItemId((cur) => (cur === itemId ? null : cur));
+    }, 1500);
+    onCopied?.(`Đã copy shop TQ: ${shopName}`);
+  };
+
+  const handleCopyCustomer = async (fieldKey: string, value: string, label: string) => {
+    const ok = await copyText(value);
+    if (!ok) {
+      onError(`Không copy được ${label}`);
+      return;
+    }
+    setCopiedCustomerField(fieldKey);
+    window.setTimeout(() => {
+      setCopiedCustomerField((cur) => (cur === fieldKey ? null : cur));
+    }, 1500);
+    onCopied?.(`Đã copy ${label}`);
+  };
+
+  const showCustomerPopover = (order: AdminOrder, el: HTMLElement) => {
+    cancelHideCustomer();
+    const rect = el.getBoundingClientRect();
+    const top = Math.max(8, Math.min(rect.top - 4, window.innerHeight - 180));
+    const left = Math.max(8, Math.min(rect.right + 8, window.innerWidth - 320));
+    setHoveredCustomer({ order, top, left });
+  };
+
+  if (orders.length === 0) return null;
+
+  const visibleOrderIds = orders.map((o) => o.id);
+  const allSelected =
+    !!selectedOrderIds && visibleOrderIds.length > 0 && visibleOrderIds.every((id) => selectedOrderIds.has(id));
+
+  let row = 0;
+  return (
+    <div
+      className="max-h-[75vh] overflow-auto rounded-lg border border-gray-300 bg-white"
+      onScroll={() => {
+        if (hoveredCustomer) {
+          cancelHideCustomer();
+          setHoveredCustomer(null);
+        }
+      }}
+    >
+      <table className="w-full border-collapse text-xs">
+        <thead>
+          <tr>
+            <th className={`${th} w-7 px-1 text-center`}>
+              {onToggleSelectAll ? (
+                <input
+                  type="checkbox"
+                  checked={allSelected}
+                  onChange={() => onToggleSelectAll(visibleOrderIds)}
+                  className="h-3.5 w-3.5 cursor-pointer accent-[#ea580c]"
+                  title="Chọn / bỏ chọn tất cả đơn trên trang này"
+                  aria-label="Chọn tất cả đơn đang hiển thị"
+                />
+              ) : (
+                '#'
+              )}
+            </th>
+            <th className={`${th} whitespace-nowrap`}>Mã đơn</th>
+            <th className={th}>Sản phẩm</th>
+            <th className={th}>Màu</th>
+            <th className={`${th} text-center`}>Size</th>
+            <th className={`${th} px-1 text-center`}>SL</th>
+            <th className={`${th} whitespace-nowrap`}>Mã SP</th>
+            <th className={`${th} whitespace-nowrap`}>Link</th>
+            <th className={`${th} whitespace-nowrap`}>Shop TQ</th>
+            <th className={`${th} whitespace-nowrap`}>Mã đơn TQ</th>
+            <th className={`${th} whitespace-nowrap`}>Mã VC TQ</th>
+            <th className={`${th} whitespace-nowrap`}>Trạng thái</th>
+            <th className={`${th} whitespace-nowrap text-center`} title="Trọng lượng đóng gói (gram) — ưu tiên số nhập tay, để trống tự lấy theo DB sản phẩm">
+              KL (g)
+            </th>
+            <th className={`${th} whitespace-nowrap text-right`} title="Cần thu COD (bấm để sửa khi đóng hàng)">
+              Cần thu
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {orders.map((order, oi) => {
+            const items = order.items.length ? order.items : [];
+            const span = Math.max(1, items.length);
+            const days = daysSince(order.deposit_paid_at || order.created_at);
+            const due = Math.max(0, Number(order.total_amount || 0) - Number(order.deposit_paid || 0));
+            const channel = order.order_channel ? channelLabel[order.order_channel] : '';
+            const zebra = oi % 2 === 1 ? 'bg-gray-50/70' : 'bg-white';
+            const orderCells = (
+              <td className={`${td} whitespace-nowrap`} rowSpan={span}>
+                <button
+                  type="button"
+                  onClick={() => onOpenOrder(order)}
+                  onMouseEnter={(e) => showCustomerPopover(order, e.currentTarget)}
+                  onMouseLeave={scheduleHideCustomer}
+                  onFocus={(e) => showCustomerPopover(order, e.currentTarget)}
+                  onBlur={scheduleHideCustomer}
+                  className="font-mono font-semibold text-[#ea580c] hover:underline"
+                  aria-label={`Đơn ${order.order_code} — ${order.customer_name} (${order.customer_phone})`}
+                >
+                  {order.order_code}
+                </button>
+                <div className="mt-0.5 flex flex-wrap gap-1">
+                  <span
+                    className={`rounded px-1 text-[10px] ${
+                      order.fulfillment_source === 'china' ? 'bg-red-50 text-red-700' : 'bg-emerald-50 text-emerald-700'
+                    }`}
+                  >
+                    {order.fulfillment_source === 'china' ? 'TQ' : 'VN'}
+                  </span>
+                  {channel ? <span className="rounded bg-blue-50 px-1 text-[10px] text-blue-700">{channel}</span> : null}
+                </div>
+                {days != null ? (
+                  <p className={`mt-0.5 ${days >= LATE_DAYS ? 'font-semibold text-red-600' : 'text-amber-700'}`}>
+                    {days} ngày
+                  </p>
+                ) : null}
+              </td>
+            );
+            const orderBusy = busyOrderIds.has(order.id);
+            const isChecked = !!selectedOrderIds?.has(order.id);
+            const autoWeight = order.auto_weight_grams;
+            const checkAndIndexCell = (
+              <td className={`${td} px-1 text-center`} rowSpan={span}>
+                <div className="flex flex-col items-center gap-0.5">
+                  {onToggleOrderSelect ? (
+                    <input
+                      type="checkbox"
+                      checked={isChecked}
+                      onChange={() => onToggleOrderSelect(order.id)}
+                      className="h-3.5 w-3.5 cursor-pointer accent-[#ea580c]"
+                      aria-label={`Chọn đơn ${order.order_code} để gửi hàng EMS`}
+                    />
+                  ) : null}
+                  <span className="text-[10px] text-gray-400">{startIndex + oi}</span>
+                </div>
+              </td>
+            );
+            const weightCell = (
+              <td className={`${td} w-[3.8rem] p-0.5 text-center`} rowSpan={span}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={weightDraft[order.id] ?? ''}
+                  onChange={(e) => setWeightDraft((d) => ({ ...d, [order.id]: e.target.value }))}
+                  onBlur={() => void saveWeight(order)}
+                  onKeyDown={(e) => onCellKey(e, 'weight_grams', oi)}
+                  data-sheet-col="weight_grams"
+                  data-sheet-row={oi}
+                  disabled={orderBusy}
+                  placeholder={autoWeight ? String(autoWeight) : '500'}
+                  title={
+                    order.shipping_weight_grams
+                      ? `Người đóng nhập: ${order.shipping_weight_grams}g (xoá trắng để dùng DB${autoWeight ? `: ${autoWeight}g` : ''})`
+                      : autoWeight
+                        ? `Tự lấy từ DB sản phẩm: ${autoWeight}g — nhập số để ghi đè`
+                        : 'Nhập trọng lượng gói (gram) — mặc định 500g/SP'
+                  }
+                  aria-label={`Trọng lượng (gram) — ${order.order_code}`}
+                  className="w-12 rounded border border-transparent bg-transparent px-1 py-0.5 text-center font-mono text-[11px] text-gray-800 hover:border-gray-300 focus:border-[#ea580c] focus:bg-white focus:outline-none disabled:opacity-50"
+                />
+              </td>
+            );
+            const dueCell = (
+              <td className={`${td} w-[5.6rem] whitespace-nowrap p-0.5 text-right`} rowSpan={span}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={codDraft[order.id] ?? formatVnd(due)}
+                  onChange={(e) => setCodDraft((d) => ({ ...d, [order.id]: e.target.value }))}
+                  onFocus={(e) => {
+                    setCodDraft((d) => ({ ...d, [order.id]: String(Math.round(due)) }));
+                    window.setTimeout(() => e.target.select(), 0);
+                  }}
+                  onBlur={() => void saveCod(order)}
+                  onKeyDown={(e) => onCellKey(e, 'cod_amount', oi)}
+                  data-sheet-col="cod_amount"
+                  data-sheet-row={oi}
+                  disabled={orderBusy}
+                  title="Bấm để sửa số tiền COD thu khi giao (VD: 450k hoặc 450000)"
+                  aria-label={`Số tiền COD cần thu — ${order.order_code}`}
+                  className="w-[5.2rem] rounded border border-transparent bg-transparent px-1 py-0.5 text-right font-semibold tabular-nums text-gray-900 hover:border-gray-300 focus:border-[#ea580c] focus:bg-white focus:outline-none disabled:opacity-50"
+                />
+                <p className="px-1 text-[10px] tabular-nums text-gray-400">{formatVnd(order.total_amount)}</p>
+              </td>
+            );
+
+            const renderTagChips = (busyKey: number) => {
+              const tags = order.admin_tags ?? [];
+              if (tags.length === 0) return null;
+              return (
+                <div className="mt-1 flex flex-wrap items-center gap-1">
+                  {tags.map((t) => {
+                    const tc = tagCodeMap.get(t.trim().toLowerCase());
+                    return (
+                      <span
+                        key={t}
+                        className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${tagColorClass(t)}`}
+                      >
+                        {tc != null ? (
+                          <span className={`inline-flex h-3.5 min-w-[0.9rem] items-center justify-center rounded px-0.5 font-mono text-[9px] font-bold ${tagNumColorClass(t)}`}>
+                            {tc}
+                          </span>
+                        ) : null}
+                        <span>{t}</span>
+                        <button
+                          type="button"
+                          disabled={busyIds.has(busyKey)}
+                          onClick={() => void removeTag(order, t, busyKey)}
+                          className="ml-0.5 opacity-60 hover:text-red-600 hover:opacity-100"
+                          aria-label={`Gỡ tag ${t} khỏi ${order.order_code}`}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              );
+            };
+
+            if (items.length === 0) {
+              const r = row++;
+              const busyKey = -order.id;
+              const badge = getStatusBadge(order, null, stageCodeMap);
+              return (
+                <tr key={order.id} className={`${zebra} ${isChecked ? 'bg-orange-50/60' : ''}`}>
+                  {checkAndIndexCell}
+                  {orderCells}
+                  <td className={`${td} text-gray-400`} colSpan={9}>
+                    Đơn không có sản phẩm
+                  </td>
+                  <td className={`${td} min-w-[7.5rem]`}>
+                    <div className="flex items-center gap-1">
+                      <span className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] leading-tight ${badge.cls}`}>
+                        {badge.code != null ? (
+                          <span className={`inline-flex h-4 min-w-[1rem] items-center justify-center rounded px-1 font-mono text-[10px] font-bold ${badge.numCls}`}>
+                            {badge.code}
+                          </span>
+                        ) : null}
+                        <span>{badge.label}</span>
+                      </span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={codeDraft[busyKey] ?? ''}
+                        onChange={(e) => setCodeDraft((d) => ({ ...d, [busyKey]: e.target.value }))}
+                        onBlur={() => void applyQuickCodes(order, null)}
+                        onKeyDown={(e) => onCellKey(e, 'status_code', r)}
+                        data-sheet-col="status_code"
+                        data-sheet-row={r}
+                        placeholder="Số"
+                        disabled={busyIds.has(busyKey)}
+                        title={codeLegend}
+                        aria-label={`Nhập mã trạng thái/tag — ${order.order_code}`}
+                        className="w-10 rounded border border-gray-300 bg-white px-1 py-0.5 text-center font-mono text-[11px] focus:border-[#ea580c] focus:outline-none focus:ring-1 focus:ring-[#ea580c] disabled:opacity-50"
+                      />
+                    </div>
+                    {renderTagChips(busyKey)}
+                  </td>
+                  {weightCell}
+                  {dueCell}
+                </tr>
+              );
+            }
+
+            const unpurchased = items.filter((it) => !it.tq_order_no && !isInactive(it));
+            return (
+              <Fragment key={order.id}>
+                {items.map((it, ii) => {
+                  const r = row++;
+                  const busy = busyIds.has(it.id);
+                  const inactive = isInactive(it);
+                  const inactiveCls = inactive ? 'text-gray-400 line-through decoration-gray-300' : '';
+                  const color = it.selected_color_name || it.selected_color || '';
+                  const waitDays = it.tq_order_no && !it.received_at ? daysSince(it.purchased_at) : null;
+                  const typedOrderNo = (draft[it.id]?.tq_order_no || '').trim();
+                  const siblingsToFill = typedOrderNo
+                    ? unpurchased.filter((x) => x.id !== it.id && !(draft[x.id]?.tq_order_no || '').trim())
+                    : [];
+                  const badge = getStatusBadge(order, it, stageCodeMap);
+                  const shopCn = (it.shop_name_chinese || '').trim();
+                  const isShopCopied = copiedShopItemId === it.id;
+
+                  return (
+                    <tr key={it.id} className={`${zebra} ${isChecked ? 'bg-orange-50/60' : ''}`}>
+                      {ii === 0 ? (
+                        <>
+                          {checkAndIndexCell}
+                          {orderCells}
+                        </>
+                      ) : null}
+                      <td className={`${td} w-[8.5rem] min-w-[7.5rem] max-w-[8.5rem] ${inactiveCls}`}>
+                        <div className="flex gap-1.5">
+                          {it.product_image ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img src={it.product_image} alt="" className="h-7 w-7 shrink-0 rounded object-cover" />
+                          ) : null}
+                          <span className="line-clamp-2 text-[11px] leading-tight" title={it.product_name}>
+                            {it.product_name}
+                          </span>
+                        </div>
+                      </td>
+                      <td className={`${td} max-w-[4.5rem] text-[11px] ${inactiveCls}`}>{color || '—'}</td>
+                      <td className={`${td} whitespace-nowrap text-center text-[11px] ${inactiveCls}`}>{it.selected_size || '—'}</td>
+                      <td className={`${td} px-1 text-center tabular-nums ${inactiveCls}`}>{it.quantity}</td>
+                      <td className={`${td} w-[5.8rem] max-w-[6.5rem] p-0`}>
+                        <input
+                          className={`w-full min-w-[5rem] border-0 bg-transparent px-1 py-1 font-mono text-[11px] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#ea580c] disabled:opacity-60 ${inactiveCls}`}
+                          value={draft[it.id]?.product_sku ?? ''}
+                          onChange={(e) =>
+                            setDraft((d) => ({ ...d, [it.id]: { ...d[it.id], product_sku: e.target.value } }))
+                          }
+                          onBlur={() => saveField(order, it, 'product_sku')}
+                          onKeyDown={(e) => onCellKey(e, 'product_sku', r)}
+                          data-sheet-col="product_sku"
+                          data-sheet-row={r}
+                          maxLength={100}
+                          placeholder="Q0140/37/1"
+                          disabled={busy}
+                          title="Sửa mã SP riêng cho đơn này (thêm ký hiệu màu, vị trí...) — không đổi mã gốc sản phẩm"
+                          aria-label={`Mã SP — ${order.order_code} — ${it.product_name}`}
+                        />
+                      </td>
+                      <td className={`${td} whitespace-nowrap text-[11px]`}>
+                        {it.product_url ? (
+                          <a
+                            href={it.product_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            referrerPolicy="no-referrer"
+                            className="font-medium text-[#1a73e8] hover:underline"
+                            title={it.product_url}
+                          >
+                            Mở ↗
+                          </a>
+                        ) : (
+                          <span className="text-amber-700">—</span>
+                        )}
+                      </td>
+                      <td className={`${td} w-[5.4rem] max-w-[5.4rem]`}>
+                        {shopCn ? (
+                          <div className="flex items-center gap-0.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyShop(it.id, shopCn)}
+                              className={`min-w-0 flex-1 cursor-pointer truncate text-left text-[11px] transition-colors ${
+                                isShopCopied
+                                  ? 'font-medium text-emerald-600'
+                                  : 'text-gray-800 hover:text-[#ea580c]'
+                              }`}
+                              title={`Bấm để copy: ${shopCn}`}
+                              aria-label={`Copy tên shop TQ ${shopCn}`}
+                            >
+                              {isShopCopied ? '✓ Copy' : shopCn}
+                            </button>
+                            {onFilterShop ? (
+                              <button
+                                type="button"
+                                onClick={() => onFilterShop(shopCn)}
+                                className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors ${
+                                  activeShopFilter?.toLowerCase() === shopCn.toLowerCase()
+                                    ? 'bg-[#ea580c] text-white'
+                                    : 'text-gray-400 hover:bg-orange-50 hover:text-[#ea580c]'
+                                }`}
+                                title={
+                                  activeShopFilter?.toLowerCase() === shopCn.toLowerCase()
+                                    ? `Đang lọc shop «${shopCn}» — bấm để bỏ lọc`
+                                    : `Xem toàn bộ đơn của shop «${shopCn}»`
+                                }
+                                aria-label={`Lọc đơn của shop TQ ${shopCn}`}
+                              >
+                                <svg
+                                  viewBox="0 0 20 20"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="2"
+                                  className="h-3.5 w-3.5"
+                                  aria-hidden="true"
+                                >
+                                  <circle cx="9" cy="9" r="5.5" />
+                                  <path d="M13.5 13.5L17 17" strokeLinecap="round" />
+                                </svg>
+                              </button>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <span className="text-gray-400">—</span>
+                        )}
+                      </td>
+                      <td className={`${td} w-[6.8rem] p-0`}>
+                        <input
+                          className={`${cellInput}${
+                            matchesSearchCell(draft[it.id]?.tq_order_no, searchQuery)
+                              ? ' bg-amber-50 font-semibold text-amber-950 ring-1 ring-inset ring-amber-400'
+                              : ''
+                          }`}
+                          value={draft[it.id]?.tq_order_no ?? ''}
+                          onChange={(e) =>
+                            setDraft((d) => ({ ...d, [it.id]: { ...d[it.id], tq_order_no: e.target.value } }))
+                          }
+                          onBlur={() => saveField(order, it, 'tq_order_no')}
+                          onKeyDown={(e) => onCellKey(e, 'tq_order_no', r)}
+                          data-sheet-col="tq_order_no"
+                          data-sheet-row={r}
+                          placeholder="Mã đơn 1688"
+                          disabled={busy}
+                          aria-label={`Mã đơn TQ — ${order.order_code} — ${it.product_name}`}
+                        />
+                        {siblingsToFill.length > 0 ? (
+                          <button
+                            type="button"
+                            className="mx-1 mb-1 text-[10px] font-medium text-[#ea580c] hover:underline"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() =>
+                              void save(order, [it.id, ...siblingsToFill.map((x) => x.id)], {
+                                tq_order_no: typedOrderNo,
+                              })
+                            }
+                          >
+                            ↓ Dùng cho {siblingsToFill.length} SP còn lại
+                          </button>
+                        ) : null}
+                        {waitDays != null ? (
+                          <p className={`px-1 pb-0.5 text-[10px] ${waitDays >= LATE_DAYS ? 'font-semibold text-red-600' : 'text-gray-500'}`}>
+                            Đặt {waitDays} ngày{waitDays >= LATE_DAYS ? ' — chậm' : ''}
+                          </p>
+                        ) : null}
+                      </td>
+                      <td className={`${td} w-[6.5rem] p-0`}>
+                        <input
+                          className={`${cellInput}${
+                            matchesSearchCell(draft[it.id]?.tq_tracking_no, searchQuery)
+                              ? ' bg-amber-50 font-semibold text-amber-950 ring-1 ring-inset ring-amber-400'
+                              : ''
+                          }`}
+                          value={draft[it.id]?.tq_tracking_no ?? ''}
+                          onChange={(e) =>
+                            setDraft((d) => ({ ...d, [it.id]: { ...d[it.id], tq_tracking_no: e.target.value } }))
+                          }
+                          onBlur={() => saveField(order, it, 'tq_tracking_no')}
+                          onKeyDown={(e) => onCellKey(e, 'tq_tracking_no', r)}
+                          data-sheet-col="tq_tracking_no"
+                          data-sheet-row={r}
+                          placeholder="YT…, SF…"
+                          disabled={busy}
+                          aria-label={`Mã vận chuyển TQ — ${order.order_code} — ${it.product_name}`}
+                        />
+                      </td>
+                      <td className={`${td} min-w-[7.8rem] max-w-[10.5rem]`}>
+                        <div className="flex items-center gap-1">
+                          <span
+                            className={`inline-flex shrink-0 items-center gap-1 rounded border px-1 py-0.5 text-[11px] leading-tight ${badge.cls}`}
+                          >
+                            {badge.code != null ? (
+                              <span className={`inline-flex h-4 min-w-[1rem] items-center justify-center rounded px-1 font-mono text-[10px] font-bold ${badge.numCls}`}>
+                                {badge.code}
+                              </span>
+                            ) : null}
+                            <span>{badge.label}</span>
+                          </span>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            value={codeDraft[it.id] ?? ''}
+                            onChange={(e) => setCodeDraft((d) => ({ ...d, [it.id]: e.target.value }))}
+                            onBlur={() => void applyQuickCodes(order, it)}
+                            onKeyDown={(e) => onCellKey(e, 'status_code', r)}
+                            data-sheet-col="status_code"
+                            data-sheet-row={r}
+                            placeholder="Số"
+                            disabled={busy}
+                            title={codeLegend}
+                            aria-label={`Nhập mã trạng thái/tag — ${order.order_code} — ${it.product_name}`}
+                            className="w-10 rounded border border-gray-300 bg-white px-1 py-0.5 text-center font-mono text-[11px] focus:border-[#ea580c] focus:outline-none focus:ring-1 focus:ring-[#ea580c] disabled:opacity-50"
+                          />
+                        </div>
+                        {ii === 0 ? renderTagChips(it.id) : null}
+                      </td>
+                      {ii === 0 ? (
+                        <>
+                          {weightCell}
+                          {dueCell}
+                        </>
+                      ) : null}
+                    </tr>
+                  );
+                })}
+              </Fragment>
+            );
+          })}
+        </tbody>
+      </table>
+      {hoveredCustomer ? (
+        <div
+          role="dialog"
+          aria-label={`Thông tin khách đơn ${hoveredCustomer.order.order_code}`}
+          style={{ top: hoveredCustomer.top, left: hoveredCustomer.left }}
+          onMouseEnter={cancelHideCustomer}
+          onMouseLeave={scheduleHideCustomer}
+          className="fixed z-50 w-72 select-text rounded-lg border border-gray-700 bg-gray-900 px-3 py-2.5 text-xs text-white shadow-xl"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <p className="font-semibold text-white">{hoveredCustomer.order.customer_name}</p>
+            <button
+              type="button"
+              onClick={() =>
+                void handleCopyCustomer(
+                  `name-${hoveredCustomer.order.id}`,
+                  hoveredCustomer.order.customer_name,
+                  'tên khách',
+                )
+              }
+              className="shrink-0 rounded px-1.5 py-0.5 text-[10px] text-gray-300 hover:bg-gray-800 hover:text-white"
+            >
+              {copiedCustomerField === `name-${hoveredCustomer.order.id}` ? '✓ Đã copy' : 'Copy'}
+            </button>
+          </div>
+          <div className="mt-1 flex items-center justify-between gap-2">
+            <p className="font-mono text-amber-300">{hoveredCustomer.order.customer_phone}</p>
+            <button
+              type="button"
+              onClick={() =>
+                void handleCopyCustomer(
+                  `phone-${hoveredCustomer.order.id}`,
+                  hoveredCustomer.order.customer_phone,
+                  'SĐT khách',
+                )
+              }
+              className="shrink-0 rounded px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-gray-800 hover:text-amber-100"
+            >
+              {copiedCustomerField === `phone-${hoveredCustomer.order.id}` ? '✓ Đã copy' : 'Copy SĐT'}
+            </button>
+          </div>
+          {hoveredCustomer.order.customer_address ? (
+            <div className="mt-1.5 flex items-start justify-between gap-2">
+              <p className="text-[11px] leading-snug text-gray-300">
+                {hoveredCustomer.order.customer_address}
+              </p>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleCopyCustomer(
+                    `addr-${hoveredCustomer.order.id}`,
+                    hoveredCustomer.order.customer_address || '',
+                    'địa chỉ',
+                  )
+                }
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] text-gray-300 hover:bg-gray-800 hover:text-white"
+              >
+                {copiedCustomerField === `addr-${hoveredCustomer.order.id}` ? '✓ Đã copy' : 'Copy'}
+              </button>
+            </div>
+          ) : null}
+          <div className="mt-2 flex items-center justify-between gap-2 border-t border-gray-700 pt-1.5 text-[10px]">
+            <span className="text-gray-400">Bấm mã đơn mở chi tiết</span>
+            <button
+              type="button"
+              onClick={() => {
+                const full = [
+                  hoveredCustomer.order.customer_name,
+                  hoveredCustomer.order.customer_phone,
+                  hoveredCustomer.order.customer_address,
+                ]
+                  .filter(Boolean)
+                  .join('\n');
+                void handleCopyCustomer(`all-${hoveredCustomer.order.id}`, full, 'toàn bộ thông tin khách');
+              }}
+              className="rounded bg-gray-800 px-2 py-0.5 font-medium text-white hover:bg-[#ea580c]"
+            >
+              {copiedCustomerField === `all-${hoveredCustomer.order.id}` ? '✓ Đã copy hết' : 'Copy tất cả'}
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** Màu tag: tag mặc định có màu riêng, tag tự thêm màu tím. */
+export function tagColorClass(tag: string): string {
+  const k = tag.trim().toLowerCase();
+  if (k === 'đã mua') return 'bg-blue-100 text-blue-800';
+  if (k === 'đã gửi') return 'bg-green-100 text-green-800';
+  if (k === 'hết hàng') return 'bg-red-100 text-red-700';
+  if (k === 'sửa cod') return 'bg-amber-100 text-amber-800';
+  return 'bg-violet-100 text-violet-800';
+}
+
+function tagNumColorClass(tag: string): string {
+  const k = tag.trim().toLowerCase();
+  if (k === 'đã mua') return 'bg-blue-600 text-white';
+  if (k === 'đã gửi') return 'bg-green-600 text-white';
+  if (k === 'hết hàng') return 'bg-red-600 text-white';
+  if (k === 'sửa cod') return 'bg-amber-600 text-white';
+  return 'bg-violet-600 text-white';
+}
