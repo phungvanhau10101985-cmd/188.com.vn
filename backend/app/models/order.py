@@ -65,6 +65,11 @@ class Order(Base):
     # Tuyến xử lý được snapshot khi checkout; các đơn cùng checkout_group_id
     # là các phần TQ/VN được tách từ cùng một giỏ hàng.
     fulfillment_source = Column(String(20), nullable=False, default="vietnam", index=True)
+    # Kênh tạo đơn: web (khách tự đặt) | zalo | facebook | other (admin nhập đơn ngoài). Rỗng/NULL = web.
+    order_channel = Column(String(20), nullable=True, default="web", index=True)
+    # Đơn kéo về từ cổng xuất bên ngoài (vd shop NanoAI): nguồn + id đơn bên đó — upsert không trùng.
+    external_source_id = Column(Integer, nullable=True, index=True)
+    external_ref = Column(String(64), nullable=True, index=True)
     fulfillment_needs_review = Column(Boolean, nullable=False, default=False, index=True)
     checkout_group_id = Column(String(36), nullable=True, index=True)
     split_index = Column(Integer, nullable=False, default=1)
@@ -131,7 +136,8 @@ class OrderItem(Base):
     
     id = Column(Integer, primary_key=True, index=True)
     order_id = Column(Integer, ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True)
-    product_id = Column(Integer, ForeignKey("products.id", ondelete="SET NULL"), nullable=False, index=True)
+    # NULL: dòng hàng đơn ngoài (Zalo/FB) chưa có sản phẩm trên web — chỉ có link TQ.
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="SET NULL"), nullable=True, index=True)
     product_name = Column(String(500), nullable=False)
     product_image = Column(String(500))
     
@@ -155,6 +161,14 @@ class OrderItem(Base):
     source_platform = Column(String(20), nullable=True)
     source_url = Column(Text, nullable=True)
     product_sku_snapshot = Column(String(100), nullable=True)
+
+    # Mua hàng TQ (1688/Taobao) cho dòng này — admin nhập; dùng để ghép hàng về đúng khách.
+    tq_order_no = Column(String(64), nullable=True, index=True)  # Mã đơn 1688/Taobao
+    tq_tracking_no = Column(String(64), nullable=True, index=True)  # Mã vận chuyển TQ
+    # '' = bình thường | out_of_stock = hết hàng | defect = hàng lỗi | cancelled = khách huỷ dòng
+    purchase_status = Column(String(20), nullable=True)
+    purchased_at = Column(DateTime(timezone=True), nullable=True)
+    received_at = Column(DateTime(timezone=True), nullable=True, index=True)  # Đã về kho VN
     is_warehouse_item = Column(Boolean, nullable=False, default=False)
 
     # Tồn kho thanh lý: giữ khi đã cọc, trừ khi giao thành công

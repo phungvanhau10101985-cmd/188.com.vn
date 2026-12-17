@@ -497,13 +497,21 @@ def admin_get_orders(
     fulfillment_source: Optional[str] = Query(None, pattern="^(china|vietnam)$"),
     deposit_hold_overdue: Optional[bool] = None,
     fulfillment_needs_review: Optional[bool] = None,
-    preset: Optional[str] = Query(None, pattern="^(china_no_deposit|deposited_no_ems)$"),
+    preset: Optional[str] = Query(None, pattern="^(china_no_deposit|deposited_no_ems|awaiting_ship)$"),
     deposit_preset: Optional[str] = Query(
         None, pattern="^(today|this_week|last_week|this_month|last_month)$"
     ),
     date_from: Optional[datetime] = None,
     date_to: Optional[datetime] = None,
     q: Optional[str] = Query(None, description="Tra mã đơn, tên hoặc SĐT khách"),
+    order_channel: Optional[str] = Query(
+        None, pattern="^(web|external|zalo|facebook|other)$", description="Kênh tạo đơn"
+    ),
+    purchase_stage: Optional[str] = Query(
+        None,
+        pattern="^(need_purchase|waiting_arrival|ready_to_ship)$",
+        description="Luồng mua hàng TQ: cần đặt / chờ hàng về / đủ hàng chờ gửi",
+    ),
 ):
     """
     Admin: Get all orders with filters + pagination
@@ -523,6 +531,8 @@ def admin_get_orders(
         date_from=date_from,
         date_to=date_to,
         q=q,
+        order_channel=order_channel,
+        purchase_stage=purchase_stage,
     )
     from app.services.order_sla import enrich_admin_orders_sla
 
@@ -535,8 +545,8 @@ def admin_get_orders(
             "filtered_total": filtered_total,
         },
     }
-    if preset == "deposited_no_ems":
-        payload["receivable"] = crud.order.summarize_deposited_without_ems(db)
+    if preset in ("deposited_no_ems", "awaiting_ship"):
+        payload["receivable"] = crud.order.summarize_deposited_without_ems(db, preset)
     return payload
 
 @router.get("/admin/stats", response_model=schemas.AdminOrderStats)
@@ -568,6 +578,280 @@ def admin_order_stats(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/admin/purchase/counts")
+def admin_purchase_counts(
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Số đơn TQ theo giai đoạn: cần đặt / chờ hàng về / đủ hàng chờ gửi."""
+    from app.services import purchase_flow
+
+    return purchase_flow.purchase_stage_counts(db)
+
+
+@router.patch("/admin/items/purchase", response_model=List[schemas.AdminOrderResponse])
+def admin_update_items_purchase(
+    body: schemas.order.ItemPurchaseUpdate,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Ghi mã đơn TQ / mã VC / trạng thái / đã về kho cho một hoặc nhiều dòng hàng."""
+    from app.services import purchase_flow
+
+    try:
+        items = purchase_flow.update_items(
+            db,
+            body.item_ids,
+            tq_order_no=body.tq_order_no,
+            tq_tracking_no=body.tq_tracking_no,
+            purchase_status=body.purchase_status,
+            received=body.received,
+        )
+        db.commit()
+    except purchase_flow.PurchaseFlowError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    order_ids = sorted({it.order_id for it in items})
+    return [crud.order.get_order(db, order_id=oid) for oid in order_ids]
+
+
+@router.post("/admin/purchase/tracking-bulk")
+def admin_purchase_tracking_bulk(
+    body: schemas.order.TrackingBulkIn,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Dán nhiều dòng «mã đơn TQ  mã VC» → gán mã VC cho các dòng hàng thuộc mã đơn đó."""
+    from app.services import purchase_flow
+
+    pairs = purchase_flow.parse_tracking_pairs(body.text)
+    if not pairs:
+        raise HTTPException(status_code=400, detail="Không đọc được cặp «mã đơn TQ  mã VC» nào")
+    out = purchase_flow.set_tracking_for_tq_orders(db, pairs)
+    db.commit()
+    return {"pairs": len(pairs), **out}
+
+
+@router.get("/admin/purchase/scan")
+def admin_purchase_scan(
+    code: str = Query(..., min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Hàng về: tra mã vận chuyển TQ (hoặc mã đơn TQ) → kiện này gồm hàng của khách nào."""
+    from app.services import purchase_flow
+
+    try:
+        return purchase_flow.scan_tracking(db, code)
+    except purchase_flow.PurchaseFlowError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/admin/purchase/receive")
+def admin_purchase_receive(
+    body: schemas.order.ItemIdsIn,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Đánh dấu các dòng hàng đã về kho VN; trả tiến độ từng đơn (đủ hàng / còn thiếu)."""
+    from app.services import purchase_flow
+
+    try:
+        out = purchase_flow.receive_items(db, body.item_ids)
+        db.commit()
+    except purchase_flow.PurchaseFlowError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return out
+
+
+@router.get(
+    "/admin/external/product-lookup",
+    response_model=Optional[schemas.order.ExternalProductLookupOut],
+)
+def admin_external_product_lookup(
+    sku: str = Query(..., min_length=1, max_length=100),
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Tra SP web theo mã đặt (C0156 hoặc C0156/XL/2) để điền sẵn tên, giá, link TQ. Không có → null."""
+    from app.services import external_order as external_order_svc
+
+    product = external_order_svc.lookup_product_for_sku(db, sku)
+    if product is None:
+        return None
+    return external_order_svc.product_lookup_payload(product)
+
+
+# ---------- Nguồn đơn ngoài (cổng xuất đơn đã cọc, vd shop NanoAI) ----------
+
+
+def _order_source_or_404(db: Session, source_id: int):
+    from app.models.external_order_source import ExternalOrderSource
+
+    src = db.get(ExternalOrderSource, source_id)
+    if src is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy nguồn đơn")
+    return src
+
+
+@router.get("/admin/order-sources")
+def admin_list_order_sources(
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    from app.models.external_order_source import ExternalOrderSource
+    from app.services import external_order_sync as sync_svc
+
+    rows = db.query(ExternalOrderSource).order_by(ExternalOrderSource.id.asc()).all()
+    return {
+        "items": [sync_svc.source_payload(s) for s in rows],
+        "interval_seconds": sync_svc.sync_interval_seconds(),
+    }
+
+
+@router.post("/admin/order-sources/test")
+def admin_test_order_source(
+    body: schemas.order.OrderSourceTestIn,
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    from app.services import external_order_sync as sync_svc
+
+    try:
+        return sync_svc.test_source_url(body.url)
+    except sync_svc.OrderSourceError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/admin/order-sources")
+def admin_create_order_source(
+    body: schemas.order.OrderSourceCreate,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Lưu link cổng xuất; kiểm tra link chạy được rồi đồng bộ lần đầu ngay."""
+    from app.models.external_order_source import ExternalOrderSource
+    from app.services import external_order_sync as sync_svc
+
+    try:
+        url = sync_svc.validate_source_url(body.url)
+        probe = sync_svc.test_source_url(url)
+    except sync_svc.OrderSourceError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if db.query(ExternalOrderSource).filter(ExternalOrderSource.url == url).first():
+        raise HTTPException(status_code=400, detail="Link này đã được thêm")
+    src = ExternalOrderSource(
+        name=(body.name or "").strip()[:120] or (probe.get("shop_name") or "Shop NanoAI"),
+        kind="nanoai",
+        url=url,
+        enabled=True,
+        shop_name=probe.get("shop_name"),
+    )
+    db.add(src)
+    db.commit()
+    db.refresh(src)
+    try:
+        stats = sync_svc.sync_source(db, src)
+    except sync_svc.OrderSourceError as exc:
+        db.refresh(src)
+        return {"source": sync_svc.source_payload(src), "stats": None, "error": str(exc)}
+    db.refresh(src)
+    return {"source": sync_svc.source_payload(src), "stats": stats, "error": None}
+
+
+@router.patch("/admin/order-sources/{source_id}")
+def admin_update_order_source(
+    source_id: int,
+    body: schemas.order.OrderSourceUpdate,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    from app.services import external_order_sync as sync_svc
+
+    src = _order_source_or_404(db, source_id)
+    if body.name is not None:
+        src.name = body.name.strip()[:120] or src.name
+    if body.enabled is not None:
+        src.enabled = bool(body.enabled)
+    if body.url is not None and body.url.strip():
+        try:
+            url = sync_svc.validate_source_url(body.url)
+            sync_svc.test_source_url(url)
+        except sync_svc.OrderSourceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        src.url = url
+    db.commit()
+    db.refresh(src)
+    return sync_svc.source_payload(src)
+
+
+@router.delete("/admin/order-sources/{source_id}")
+def admin_delete_order_source(
+    source_id: int,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Gỡ kết nối. Đơn đã kéo về vẫn giữ nguyên trên 188."""
+    src = _order_source_or_404(db, source_id)
+    db.delete(src)
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/admin/order-sources/{source_id}/sync")
+def admin_sync_order_source(
+    source_id: int,
+    full: bool = Query(False, description="Kéo lại toàn bộ, bỏ qua mốc lần trước"),
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    from app.services import external_order_sync as sync_svc
+
+    src = _order_source_or_404(db, source_id)
+    try:
+        stats = sync_svc.sync_source(db, src, full=full)
+    except sync_svc.OrderSourceError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.refresh(src)
+    return {"source": sync_svc.source_payload(src), "stats": stats}
+
+
+@router.post("/admin/external", response_model=schemas.AdminOrderResponse)
+def admin_create_external_order(
+    body: schemas.order.ExternalOrderCreate,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Admin tạo đơn ngoài (khách đặt qua Zalo / Facebook)."""
+    from app.services import external_order as external_order_svc
+
+    try:
+        order = external_order_svc.create_external_order(
+            db,
+            channel=body.channel,
+            customer_name=body.customer_name,
+            customer_phone=body.customer_phone,
+            customer_address=body.customer_address,
+            customer_note=body.customer_note,
+            fulfillment_source=body.fulfillment_source,
+            shipping_fee=body.shipping_fee,
+            paid_amount=body.paid_amount,
+            items=[it.model_dump() for it in body.items],
+            admin_note=body.admin_note,
+            admin_id=current_admin.id,
+            admin_name=(current_admin.full_name or current_admin.username or "").strip() or None,
+        )
+        db.commit()
+    except external_order_svc.ExternalOrderError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        db.rollback()
+        raise
+    db.refresh(order)
+    return order
 
 
 @router.get("/admin/lookup-by-code/{order_code}", response_model=schemas.AdminOrderResponse)

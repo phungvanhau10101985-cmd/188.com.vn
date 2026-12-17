@@ -28,7 +28,7 @@ export const ADMIN_NAV_GROUPS: AdminNavGroup[] = [
       },
       {
         href: '/admin/orders/unshipped',
-        label: 'Cần thu chưa gửi',
+        label: 'Quản lý đơn đặt và gửi',
         moduleKey: 'orders',
         skipModuleCatalog: true,
       },

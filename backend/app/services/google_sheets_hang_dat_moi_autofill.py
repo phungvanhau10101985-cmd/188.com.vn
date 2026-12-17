@@ -2,7 +2,8 @@
 Autofill sheet «Hàng Đặt Mới»: khi cột Q (Mã đặt) khớp dạng SKU nội bộ
 (C0156/, C0156/XL, C0156/XL/2) → ghi:
   S = tên sản phẩm,
-  T = mã đơn hàng gần nhất (orders.order_code),
+  T = mã đơn hàng gần nhất (orders.order_code) — CHỈ khi đơn đó có SĐT khách
+      khớp cột M (so 9 số cuối); không khớp → không tự điền T,
   U = giá, W = link TQ, AB = tên shop TQ.
 
 Mã khác dạng → không đụng S/T/U/W/AB.
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 # C0156/ | C0156/XL | C0156/XL/2 | H9287/39/1 … (bắt buộc có dấu / sau mã gốc)
 _ORDER_SKU_RE = re.compile(r"^([A-Za-z][0-9]{4})/.*$")
 
+_COL_M = "M"  # SĐT khách
 _COL_Q = "Q"  # Mã đặt
 _COL_S = "S"  # Tên sản phẩm
 _COL_T = "T"  # Mã đơn hàng (đơn gần nhất)
@@ -40,7 +42,10 @@ _daemon_started = False
 _daemon_lock = threading.Lock()
 _run_lock = threading.Lock()
 
-# Giá trị cột Q theo số hàng lần poll trước — chỉ overwrite khi Q đổi.
+# Mã đơn tự ghi (DH001, ORD12) — chỉ những mã dạng này mới bị xoá khi SĐT không còn khớp.
+_AUTO_ORDER_CODE_RE = re.compile(r"^(DH|ORD)\d+$", re.IGNORECASE)
+
+# Giá trị cột M|Q theo số hàng lần poll trước — chỉ overwrite khi M hoặc Q đổi.
 _last_q_by_row: Dict[int, str] = {}
 _cached_title: Optional[str] = None
 _cached_service: Any = None
@@ -61,6 +66,19 @@ def parse_order_sku_base(raw: str) -> Optional[str]:
     if not m:
         return None
     return m.group(1).upper()
+
+
+def phone_match_key(raw: str) -> str:
+    """Khóa khớp SĐT: chỉ lấy chữ số, 9 số cuối (0913… = 913… = +84913…). Thiếu số → ""."""
+    digits = re.sub(r"[^0-9]", "", str(raw or ""))
+    if len(digits) < 9:
+        return ""
+    return digits[-9:]
+
+
+def _sql_phone_key(column):
+    raw = func.regexp_replace(func.coalesce(column, ""), r"[^0-9]", "", "g")
+    return func.right(raw, 9)
 
 
 def _price_cell(price: Any) -> str:
@@ -99,12 +117,16 @@ def _cells_equal(a: str, b: str) -> bool:
     return (a or "").strip() == (b or "").strip()
 
 
-def lookup_latest_order_code_for_sku(db: Session, base_sku: str) -> str:
-    """Mã đơn web gần nhất (order_code) có mua SP với products.code = base_sku (bỏ đơn hủy)."""
+def lookup_latest_order_code_for_sku(db: Session, base_sku: str, phone: str) -> str:
+    """
+    Mã đơn web gần nhất (order_code) có mua SP products.code = base_sku (bỏ đơn hủy)
+    VÀ SĐT khách khớp `phone` (9 số cuối). Thiếu SĐT → "".
+    """
     from app.models.order import OrderStatus
 
     code = (base_sku or "").strip().upper()
-    if not code:
+    pkey = phone_match_key(phone)
+    if not code or not pkey:
         return ""
     row = (
         db.query(Order.order_code)
@@ -112,6 +134,7 @@ def lookup_latest_order_code_for_sku(db: Session, base_sku: str) -> str:
         .join(Product, Product.id == OrderItem.product_id)
         .filter(
             func.upper(Product.code) == code,
+            _sql_phone_key(Order.customer_phone) == pkey,
             Order.status != OrderStatus.CANCELLED.value,
         )
         .order_by(Order.created_at.desc(), Order.id.desc())
@@ -122,36 +145,58 @@ def lookup_latest_order_code_for_sku(db: Session, base_sku: str) -> str:
     return str(row[0] or "").strip()
 
 
-def prefetch_latest_order_codes(db: Session, base_skus: List[str]) -> Dict[str, str]:
-    """Tra một lần nhiều mã gốc → order_code gần nhất (PostgreSQL DISTINCT ON)."""
+def prefetch_latest_order_codes(
+    db: Session, pairs: List[Tuple[str, str]]
+) -> Dict[Tuple[str, str], str]:
+    """
+    Tra một lần nhiều cặp (mã gốc, khóa SĐT) → order_code gần nhất có cả SKU
+    và SĐT khách khớp (PostgreSQL DISTINCT ON). Cặp không có đơn → "".
+    """
     from app.models.order import OrderStatus
 
-    codes = sorted({(c or "").strip().upper() for c in base_skus if (c or "").strip()})
-    out: Dict[str, str] = {c: "" for c in codes}
-    if not codes:
+    keys = sorted(
+        {
+            ((c or "").strip().upper(), phone_match_key(ph))
+            for c, ph in pairs
+            if (c or "").strip() and phone_match_key(ph)
+        }
+    )
+    out: Dict[Tuple[str, str], str] = {k: "" for k in keys}
+    if not keys:
         return out
+    codes = sorted({k[0] for k in keys})
+    phones = sorted({k[1] for k in keys})
     try:
         from sqlalchemy import text
 
         rows = db.execute(
             text(
                 """
-                SELECT DISTINCT ON (upper(p.code))
-                       upper(p.code) AS sku,
-                       o.order_code
-                FROM products p
-                JOIN order_items oi ON oi.product_id = p.id
-                JOIN orders o ON o.id = oi.order_id
-                WHERE upper(p.code) = ANY(:codes)
-                  AND o.status <> :cancelled
-                ORDER BY upper(p.code), o.created_at DESC NULLS LAST, o.id DESC
+                SELECT DISTINCT ON (sku, pkey) sku, pkey, order_code
+                FROM (
+                    SELECT upper(p.code) AS sku,
+                           right(regexp_replace(coalesce(o.customer_phone, ''),
+                                                '[^0-9]', '', 'g'), 9) AS pkey,
+                           o.order_code, o.created_at, o.id
+                    FROM products p
+                    JOIN order_items oi ON oi.product_id = p.id
+                    JOIN orders o ON o.id = oi.order_id
+                    WHERE upper(p.code) = ANY(:codes)
+                      AND o.status <> :cancelled
+                ) t
+                WHERE pkey = ANY(:phones)
+                ORDER BY sku, pkey, created_at DESC NULLS LAST, id DESC
                 """
             ),
-            {"codes": codes, "cancelled": OrderStatus.CANCELLED.value},
+            {
+                "codes": codes,
+                "phones": phones,
+                "cancelled": OrderStatus.CANCELLED.value,
+            },
         ).fetchall()
-        for sku, order_code in rows:
-            k = str(sku or "").strip().upper()
-            if k:
+        for sku, pkey, order_code in rows:
+            k = (str(sku or "").strip().upper(), str(pkey or "").strip())
+            if k in out:
                 out[k] = str(order_code or "").strip()
         return out
     except Exception:
@@ -159,8 +204,8 @@ def prefetch_latest_order_codes(db: Session, base_skus: List[str]) -> Dict[str, 
             "[HANG_DAT_MOI_AUTOFILL] prefetch latest orders failed — fallback từng mã",
             exc_info=True,
         )
-        for c in codes:
-            out[c] = lookup_latest_order_code_for_sku(db, c)
+        for c, pk in keys:
+            out[(c, pk)] = lookup_latest_order_code_for_sku(db, c, pk)
         return out
 
 
@@ -248,10 +293,11 @@ def _resolve_title(service: Any, spread: str, gid: int) -> str:
     return _cached_title
 
 
-def _read_q_column(
+def _read_m_q_columns(
     service: Any, spread: str, t_esc: str, start_row: int
-) -> Dict[int, str]:
-    rng = f"{t_esc}!{_COL_Q}{start_row}:{_COL_Q}"
+) -> Tuple[Dict[int, str], Dict[int, str]]:
+    """Đọc M:Q một lần → (Q theo hàng, M theo hàng)."""
+    rng = f"{t_esc}!{_COL_M}{start_row}:{_COL_Q}"
     result = (
         service.spreadsheets()
         .values()
@@ -259,11 +305,13 @@ def _read_q_column(
         .execute()
     )
     values = result.get("values") or []
-    out: Dict[int, str] = {}
+    q_out: Dict[int, str] = {}
+    m_out: Dict[int, str] = {}
     for i, row in enumerate(values):
         rnum = start_row + i
-        out[rnum] = str((row[0] if row else "") or "").strip()
-    return out
+        m_out[rnum] = str((row[0] if len(row) > 0 else "") or "").strip()
+        q_out[rnum] = str((row[4] if len(row) > 4 else "") or "").strip()
+    return q_out, m_out
 
 
 def _read_rows_q_ab(
@@ -310,6 +358,7 @@ def _apply_row_update(
     t_esc: str,
     rnum: int,
     q_raw: str,
+    phone_raw: str,
     cur_s: str,
     cur_t: str,
     cur_u: str,
@@ -317,7 +366,7 @@ def _apply_row_update(
     cur_ab: str,
     backfill_only: bool,
     product_cache: Dict[str, Optional[Product]],
-    order_cache: Dict[str, str],
+    order_cache: Dict[Tuple[str, str], str],
     db: Session,
     updates: List[Dict[str, Any]],
     stats: Dict[str, int],
@@ -351,17 +400,29 @@ def _apply_row_update(
         stats["cleared"] += 1
         return
 
-    if base not in order_cache:
-        order_cache[base] = lookup_latest_order_code_for_sku(db, base)
+    pkey = phone_match_key(phone_raw)
+    okey = (base, pkey)
+    if pkey and okey not in order_cache:
+        order_cache[okey] = lookup_latest_order_code_for_sku(db, base, pkey)
     new_s = _name_cell(prod)
-    new_t = order_cache.get(base) or ""
+    # Điều kiện 2: SĐT cột M phải khớp SĐT của đơn — không khớp thì không tự điền T.
+    new_t = (order_cache.get(okey) or "") if pkey else ""
+    if not new_t:
+        stats["phone_mismatch"] += 1
+        # Không ghi đè T do người nhập tay (ZALO…); chỉ xoá mã đơn tự điền cũ đã sai.
+        if backfill_only or not _AUTO_ORDER_CODE_RE.match(str(cur_t or "").strip()):
+            new_t = str(cur_t or "")
     new_u = _price_cell(prod.price)
     new_w = _link_cell(prod)
     new_ab = _shop_cell(prod)
 
     if backfill_only:
         will_s = _cell_is_blank_or_error(str(cur_s)) and bool(new_s)
-        will_t = _cell_is_blank_or_error(str(cur_t)) and bool(new_t)
+        will_t = (
+            _cell_is_blank_or_error(str(cur_t))
+            and bool(new_t)
+            and not _cells_equal(str(cur_t), new_t)
+        )
         will_u = _cell_is_blank_or_error(str(cur_u)) and bool(new_u)
         will_w = _cell_is_blank_or_error(str(cur_w)) and bool(new_w)
         will_ab = _cell_is_blank_or_error(str(cur_ab)) and bool(new_ab)
@@ -392,7 +453,8 @@ def _apply_row_update(
         stats["unchanged"] += 1
         return
     updates.append({"range": f"{t_esc}!{_COL_S}{rnum}", "values": [[new_s]]})
-    updates.append({"range": f"{t_esc}!{_COL_T}{rnum}", "values": [[new_t]]})
+    if not _cells_equal(str(cur_t), new_t):
+        updates.append({"range": f"{t_esc}!{_COL_T}{rnum}", "values": [[new_t]]})
     updates.append({"range": f"{t_esc}!{_COL_U}{rnum}", "values": [[new_u]]})
     updates.append({"range": f"{t_esc}!{_COL_W}{rnum}", "values": [[new_w]]})
     updates.append({"range": f"{t_esc}!{_COL_AB}{rnum}", "values": [[new_ab]]})
@@ -430,16 +492,21 @@ def process_hang_dat_moi_autofill(db: Session) -> Dict[str, Any]:
         start_row = header_rows + 1
         _ensure_headers(service, spread, t_esc, header_rows)
 
-        q_map = _read_q_column(service, spread, t_esc, start_row)
+        q_map, m_map = _read_m_q_columns(service, spread, t_esc, start_row)
+        # Khóa đổi = M|Q: nhập/sửa SĐT sau mã đặt cũng xử lý lại hàng.
+        mq_map = {
+            r: f"{m_map.get(r, '')}|{q_map.get(r, '')}"
+            for r in set(q_map) | set(m_map)
+        }
         first_pass = not _last_q_by_row
 
         changed_rows: List[int] = []
         if first_pass:
             changed_rows = list(q_map.keys())
         else:
-            all_rows = set(q_map.keys()) | set(_last_q_by_row.keys())
+            all_rows = set(mq_map.keys()) | set(_last_q_by_row.keys())
             for rnum in sorted(all_rows):
-                if q_map.get(rnum, "") != _last_q_by_row.get(rnum, ""):
+                if mq_map.get(rnum, "|") != _last_q_by_row.get(rnum, "|"):
                     changed_rows.append(rnum)
 
         if not first_pass and not changed_rows:
@@ -486,20 +553,21 @@ def process_hang_dat_moi_autofill(db: Session) -> Dict[str, Any]:
             "cleared": 0,
             "unchanged": 0,
             "not_found": 0,
+            "phone_mismatch": 0,
         }
         product_cache: Dict[str, Optional[Product]] = {}
         # Q=0, R=1, S=2, T=3, U=4, W=6, AB=11 trong range Q:AB
         idx_s, idx_t, idx_u, idx_w, idx_ab = 2, 3, 4, 6, 11
 
         target_rows = changed_rows if not first_pass else sorted(row_data.keys())
-        bases_needed: List[str] = []
+        pairs_needed: List[Tuple[str, str]] = []
         for rnum in target_rows:
             cells = row_data.get(rnum) or [""] * 12
             q_raw = q_map.get(rnum, "") or str(cells[0] or "").strip()
             b = parse_order_sku_base(q_raw)
             if b:
-                bases_needed.append(b)
-        order_cache = prefetch_latest_order_codes(db, bases_needed)
+                pairs_needed.append((b, m_map.get(rnum, "")))
+        order_cache = prefetch_latest_order_codes(db, pairs_needed)
 
         for rnum in target_rows:
             cells = row_data.get(rnum) or [""] * 12
@@ -516,6 +584,7 @@ def process_hang_dat_moi_autofill(db: Session) -> Dict[str, Any]:
                 t_esc=t_esc,
                 rnum=rnum,
                 q_raw=q_raw,
+                phone_raw=m_map.get(rnum, ""),
                 cur_s=cur_s,
                 cur_t=cur_t,
                 cur_u=cur_u,
@@ -532,7 +601,7 @@ def process_hang_dat_moi_autofill(db: Session) -> Dict[str, Any]:
         if updates:
             _values_batch_update(service, spread, updates)
 
-        _last_q_by_row = dict(q_map)
+        _last_q_by_row = dict(mq_map)
 
         out = {
             "ok": True,
@@ -546,6 +615,7 @@ def process_hang_dat_moi_autofill(db: Session) -> Dict[str, Any]:
             "cleared_rows": stats["cleared"],
             "unchanged_rows": stats["unchanged"],
             "not_found_rows": stats["not_found"],
+            "phone_mismatch_rows": stats["phone_mismatch"],
             "cells_updated": len(updates),
             "q_changed_rows": 0 if first_pass else len(changed_rows),
             "first_pass": first_pass,

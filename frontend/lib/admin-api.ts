@@ -388,6 +388,57 @@ export interface AdminOrderItem {
   fulfillment_source?: 'china' | 'vietnam';
   source_platform?: '1688' | 'taobao' | 'tmall' | null;
   is_warehouse_item?: boolean;
+  /** Mua hàng TQ cho dòng này */
+  tq_order_no?: string | null;
+  tq_tracking_no?: string | null;
+  /** '' | out_of_stock | defect | cancelled */
+  purchase_status?: string | null;
+  purchased_at?: string | null;
+  received_at?: string | null;
+}
+
+export type PurchaseStage = 'need_purchase' | 'waiting_arrival' | 'ready_to_ship';
+
+export interface PurchaseOrderProgress {
+  order_id: number;
+  order_code: string;
+  customer_name: string;
+  customer_phone: string;
+  active_items: number;
+  received_items: number;
+  complete: boolean;
+  missing: { item_id: number; product_name: string; tq_tracking_no?: string | null; tq_order_no?: string | null }[];
+}
+
+export interface PurchaseScanItem {
+  item_id: number;
+  order_id: number;
+  order_code: string;
+  customer_name: string;
+  customer_phone: string;
+  product_name: string;
+  product_image?: string | null;
+  product_sku?: string | null;
+  selected_color?: string | null;
+  selected_size?: string | null;
+  quantity: number;
+  tq_order_no?: string | null;
+  tq_tracking_no?: string | null;
+  purchase_status: string;
+  received_at?: string | null;
+}
+
+export interface PurchaseScanResult {
+  code: string;
+  items: PurchaseScanItem[];
+  orders: PurchaseOrderProgress[];
+  same_phone_ready: { order_id: number; order_code: string; customer_name: string }[];
+}
+
+export interface PurchaseReceiveResult {
+  received_items: number;
+  orders: PurchaseOrderProgress[];
+  same_phone_ready: { order_id: number; order_code: string; customer_name: string }[];
 }
 
 /** Kết quả gửi email «Đã nhận cọc» khi admin xác nhận cọc. */
@@ -434,6 +485,69 @@ export interface AdminOrder {
   deposit_exception_note?: string | null;
   fulfillment_needs_review?: boolean;
   sla_warnings?: string[];
+  /** Kênh tạo đơn: web (rỗng/null) | zalo | facebook | other (đơn ngoài admin nhập tay) */
+  order_channel?: string | null;
+}
+
+export type ExternalOrderChannel = 'zalo' | 'facebook' | 'other';
+
+/** Nguồn đơn ngoài: link cổng xuất đơn đã cọc (shop NanoAI). contracts/deposited-orders-export-v1.md */
+export interface OrderSyncStats {
+  pages: number;
+  received: number;
+  created: number;
+  updated: number;
+  unchanged: number;
+  cancelled: number;
+  skipped: number;
+  errors: string[];
+  seconds?: number;
+}
+
+export interface ExternalOrderSource {
+  id: number;
+  name: string;
+  kind: string;
+  url_masked: string;
+  enabled: boolean;
+  shop_name: string | null;
+  cursor: string | null;
+  last_synced_at: string | null;
+  last_ok: boolean | null;
+  last_error: string | null;
+  last_stats: OrderSyncStats | null;
+}
+
+export interface ExternalOrderItemInput {
+  sku?: string;
+  product_name?: string;
+  source_url?: string;
+  color?: string;
+  size?: string;
+  quantity: number;
+  unit_price: number;
+}
+
+export interface ExternalOrderCreateInput {
+  channel: ExternalOrderChannel;
+  customer_name: string;
+  customer_phone: string;
+  customer_address: string;
+  customer_note?: string;
+  fulfillment_source: 'china' | 'vietnam';
+  shipping_fee: number;
+  paid_amount: number;
+  admin_note?: string;
+  items: ExternalOrderItemInput[];
+}
+
+export interface ExternalProductLookup {
+  product_id: number;
+  code: string;
+  name: string;
+  price: number;
+  image?: string | null;
+  source_url?: string | null;
 }
 
 export interface AdminOrderListPagination {
@@ -3280,14 +3394,18 @@ export const adminOrderAPI = {
     fulfillment_source?: 'china' | 'vietnam';
     deposit_hold_overdue?: boolean;
     fulfillment_needs_review?: boolean;
-    preset?: 'china_no_deposit' | 'deposited_no_ems';
+    preset?: 'china_no_deposit' | 'deposited_no_ems' | 'awaiting_ship';
     deposit_preset?: 'today' | 'this_week' | 'last_week' | 'this_month' | 'last_month';
     q?: string;
+    order_channel?: 'web' | 'external' | ExternalOrderChannel;
+    purchase_stage?: PurchaseStage;
     limit?: number;
     skip?: number;
   }) => {
     const sp = new URLSearchParams();
     if (params?.status) sp.set('status', params.status);
+    if (params?.order_channel) sp.set('order_channel', params.order_channel);
+    if (params?.purchase_stage) sp.set('purchase_stage', params.purchase_stage);
     if (params?.payment_status) sp.set('payment_status', params.payment_status);
     if (params?.fulfillment_source) sp.set('fulfillment_source', params.fulfillment_source);
     if (params?.deposit_hold_overdue != null) sp.set('deposit_hold_overdue', String(params.deposit_hold_overdue));
@@ -3333,6 +3451,80 @@ export const adminOrderAPI = {
       method: 'PATCH',
       body: JSON.stringify(data),
     }),
+
+  createExternalOrder: (data: ExternalOrderCreateInput) =>
+    fetchAdmin<AdminOrder>('/orders/admin/external', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  listOrderSources: () =>
+    fetchAdmin<{ items: ExternalOrderSource[]; interval_seconds: number }>('/orders/admin/order-sources'),
+
+  testOrderSource: (url: string) =>
+    fetchAdmin<{ ok: boolean; shop_name: string | null; total_orders: number }>(
+      '/orders/admin/order-sources/test',
+      { method: 'POST', body: JSON.stringify({ url }) },
+    ),
+
+  createOrderSource: (data: { name?: string; url: string }) =>
+    fetchAdmin<{ source: ExternalOrderSource; stats: OrderSyncStats | null; error: string | null }>(
+      '/orders/admin/order-sources',
+      { method: 'POST', body: JSON.stringify(data) },
+    ),
+
+  updateOrderSource: (id: number, data: { name?: string; url?: string; enabled?: boolean }) =>
+    fetchAdmin<ExternalOrderSource>(`/orders/admin/order-sources/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+
+  deleteOrderSource: (id: number) =>
+    fetchAdmin<{ ok: boolean }>(`/orders/admin/order-sources/${id}`, { method: 'DELETE' }),
+
+  syncOrderSource: (id: number, full = false) =>
+    fetchAdmin<{ source: ExternalOrderSource; stats: OrderSyncStats }>(
+      `/orders/admin/order-sources/${id}/sync${full ? '?full=true' : ''}`,
+      { method: 'POST' },
+    ),
+
+  getPurchaseCounts: () =>
+    fetchAdmin<Record<PurchaseStage, number>>('/orders/admin/purchase/counts'),
+
+  /** null = giữ nguyên, '' = xoá */
+  updateItemsPurchase: (data: {
+    item_ids: number[];
+    tq_order_no?: string | null;
+    tq_tracking_no?: string | null;
+    purchase_status?: string | null;
+    received?: boolean | null;
+  }) =>
+    fetchAdmin<AdminOrder[]>('/orders/admin/items/purchase', {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+
+  bulkTrackingByTqOrder: (text: string) =>
+    fetchAdmin<{ pairs: number; updated_items: number; not_found: string[] }>(
+      '/orders/admin/purchase/tracking-bulk',
+      { method: 'POST', body: JSON.stringify({ text }) },
+    ),
+
+  scanPurchaseCode: (code: string) =>
+    fetchAdmin<PurchaseScanResult>(
+      `/orders/admin/purchase/scan?code=${encodeURIComponent(code.trim())}`,
+    ),
+
+  receivePurchaseItems: (itemIds: number[]) =>
+    fetchAdmin<PurchaseReceiveResult>('/orders/admin/purchase/receive', {
+      method: 'POST',
+      body: JSON.stringify({ item_ids: itemIds }),
+    }),
+
+  lookupExternalProduct: (sku: string) =>
+    fetchAdmin<ExternalProductLookup | null>(
+      `/orders/admin/external/product-lookup?sku=${encodeURIComponent(sku.trim())}`,
+    ),
 
   getOrderShipmentTimeline: (orderId: number) =>
     fetchAdmin<{

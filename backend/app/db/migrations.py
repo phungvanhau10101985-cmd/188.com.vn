@@ -493,6 +493,43 @@ class MigrationManager:
             logger.error("❌ migrate_auth_action_challenge_public_ids failed: %s", exc)
             return False
 
+    def migrate_order_items_product_id_nullable(self) -> bool:
+        """Đơn ngoài (Zalo/FB) có dòng hàng chưa có SP trên web → product_id được NULL."""
+        if not IS_POSTGRESQL:
+            return True
+        try:
+            with engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE order_items ALTER COLUMN product_id DROP NOT NULL")
+                )
+                for col in ("tq_order_no", "tq_tracking_no", "received_at"):
+                    conn.execute(
+                        text(
+                            f"CREATE INDEX IF NOT EXISTS ix_order_items_{col} "
+                            f"ON order_items ({col})"
+                        )
+                    )
+            return True
+        except Exception as e:
+            logger.warning("  migrate_order_items_product_id_nullable: %s", e)
+            return False
+
+    def migrate_orders_external_ref_unique(self) -> bool:
+        """Đơn kéo từ cổng xuất ngoài: 1 đơn nguồn ↔ 1 đơn 188 (chống trùng khi 2 lần đồng bộ chạy song song)."""
+        try:
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_orders_external_source_ref "
+                        "ON orders (external_source_id, external_ref) "
+                        "WHERE external_source_id IS NOT NULL AND external_ref IS NOT NULL"
+                    )
+                )
+            return True
+        except Exception as e:
+            logger.warning("  migrate_orders_external_ref_unique: %s", e)
+            return False
+
     def migrate_order_items_sync_columns(self) -> bool:
         """Thêm mọi cột thiếu của bảng order_items theo model OrderItem."""
         return self._sync_table_columns("order_items", OrderItem)
@@ -1586,6 +1623,7 @@ class MigrationManager:
         results['orders_add_order_code'] = self.migrate_orders_add_order_code()
         # 3. Bảng order_items (unit_price, ...)
         results['order_items_sync_columns'] = self.migrate_order_items_sync_columns()
+        results['order_items_product_id_nullable'] = self.migrate_order_items_product_id_nullable()
         results['variant_label_column_widths'] = self.migrate_variant_label_column_widths()
         results['order_fulfillment_backfill'] = self.migrate_order_fulfillment_backfill()
         results['order_fulfillment_indexes'] = self.migrate_order_fulfillment_indexes()
@@ -1783,6 +1821,7 @@ class MigrationManager:
             "affiliate_settings", AffiliateSettings
         )
         results['orders_affiliate_sync'] = self._sync_table_columns("orders", Order)
+        results['orders_external_ref_unique'] = self.migrate_orders_external_ref_unique()
         results['affiliate_commission_repair'] = self._repair_premature_commission_confirmations()
         results['order_shipment_events_create'] = self._create_table_if_not_exists(
             "order_shipment_events", OrderShipmentEvent

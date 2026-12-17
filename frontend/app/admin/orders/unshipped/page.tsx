@@ -2,7 +2,16 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import AdminOrderDetailModal from '@/components/admin/AdminOrderDetailModal';
-import { adminOrderAPI, type AdminOrder, type DepositedNoEmsReceivable } from '@/lib/admin-api';
+import ExternalOrderModal from '@/components/admin/ExternalOrderModal';
+import PurchaseItemsPanel from '@/components/admin/PurchaseItemsPanel';
+import PurchaseScanBar from '@/components/admin/PurchaseScanBar';
+import OrderSourcesModal from '@/components/admin/OrderSourcesModal';
+import {
+  adminOrderAPI,
+  type AdminOrder,
+  type DepositedNoEmsReceivable,
+  type PurchaseStage,
+} from '@/lib/admin-api';
 
 const PAGE_SIZE = 25;
 
@@ -16,6 +25,26 @@ const PERIOD_OPTIONS: { key: DepositPeriod; label: string }[] = [
   { key: 'this_month', label: 'Tháng này' },
   { key: 'last_month', label: 'Tháng trước' },
 ];
+
+type StageTab = 'all' | PurchaseStage;
+
+const STAGE_TABS: { key: StageTab; label: string; hint: string }[] = [
+  {
+    key: 'all',
+    label: 'Tất cả chưa gửi',
+    hint: 'Đơn khách đã cọc hoặc sản phẩm không cần cọc, đã xác nhận, chưa có mã vận chuyển EMS.',
+  },
+  { key: 'need_purchase', label: 'Cần đặt TQ', hint: 'Còn sản phẩm chưa có mã đơn 1688/Taobao. Mở link TQ, đặt hàng rồi dán mã đơn.' },
+  { key: 'waiting_arrival', label: 'Chờ hàng về', hint: 'Đã đặt đủ, chờ hàng về kho. Nhập mã vận chuyển TQ; đặt quá 10 ngày chưa về hiện chữ đỏ.' },
+  { key: 'ready_to_ship', label: 'Đủ hàng – chờ gửi', hint: 'Mọi sản phẩm đã về kho — ghép đơn và gửi khách.' },
+];
+
+const CHANNEL_LABEL: Record<string, string> = {
+  zalo: 'Zalo',
+  facebook: 'Facebook',
+  other: 'Đơn ngoài',
+  nanoai: 'NanoAI',
+};
 
 function formatVnd(n: number | string) {
   const x = typeof n === 'string' ? parseFloat(n) : n;
@@ -59,6 +88,10 @@ export default function UnshippedReceivablePage() {
   const [period, setPeriod] = useState<DepositPeriod>('all');
   const [detailOrder, setDetailOrder] = useState<AdminOrder | null>(null);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
+  const [stage, setStage] = useState<StageTab>('all');
+  const [stageCounts, setStageCounts] = useState<Record<PurchaseStage, number> | null>(null);
+  const [externalOpen, setExternalOpen] = useState(false);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
 
   const notify = (type: 'ok' | 'err', msg: string) => {
     setToast({ type, msg });
@@ -69,9 +102,14 @@ export default function UnshippedReceivablePage() {
     setLoading(true);
     setError(null);
     try {
+      adminOrderAPI
+        .getPurchaseCounts()
+        .then(setStageCounts)
+        .catch(() => undefined);
       const data = await adminOrderAPI.getAllOrders({
-        preset: 'deposited_no_ems',
-        deposit_preset: period === 'all' ? undefined : period,
+        ...(stage === 'all'
+          ? { preset: 'awaiting_ship' as const, deposit_preset: period === 'all' ? undefined : period }
+          : { purchase_stage: stage }),
         q: appliedSearch || undefined,
         skip: (page - 1) * PAGE_SIZE,
         limit: PAGE_SIZE,
@@ -84,7 +122,7 @@ export default function UnshippedReceivablePage() {
       }
       setOrders(data.items);
       setFilteredTotal(total);
-      setReceivable(data.receivable ?? null);
+      if (stage === 'all' || data.receivable) setReceivable(data.receivable ?? null);
     } catch (err: unknown) {
       setOrders([]);
       setReceivable(null);
@@ -92,7 +130,22 @@ export default function UnshippedReceivablePage() {
     } finally {
       setLoading(false);
     }
-  }, [appliedSearch, page, period]);
+  }, [appliedSearch, page, period, stage]);
+
+  const openOrderByCode = async (code: string) => {
+    try {
+      setDetailOrder(await adminOrderAPI.lookupOrderByCode(code));
+    } catch (err: unknown) {
+      notify('err', err instanceof Error ? err.message : `Không mở được đơn ${code}`);
+    }
+  };
+
+  const refreshCounts = () => {
+    adminOrderAPI
+      .getPurchaseCounts()
+      .then(setStageCounts)
+      .catch(() => undefined);
+  };
 
   useEffect(() => {
     void load();
@@ -111,7 +164,7 @@ export default function UnshippedReceivablePage() {
   const displayTo = Math.min(page * PAGE_SIZE, filteredTotal);
 
   return (
-    <div className="mx-auto max-w-3xl p-4 sm:p-6">
+    <div className="mx-auto max-w-5xl p-4 sm:p-6">
       {toast ? (
         <div
           className={`fixed top-24 right-4 z-[100] max-w-[min(20rem,calc(100vw-2rem))] rounded-lg px-4 py-2 shadow-lg sm:right-6 ${
@@ -123,12 +176,51 @@ export default function UnshippedReceivablePage() {
           {toast.msg}
         </div>
       ) : null}
-      <div className="mb-4">
-        <h1 className="text-xl font-bold text-gray-900 sm:text-2xl">Cần thu chưa gửi</h1>
-        <p className="mt-1 text-sm text-gray-600">
-          Đơn khách đã cọc, chưa có mã vận chuyển EMS. Đơn chờ lâu nhất xếp trên.
-        </p>
+      <ExternalOrderModal
+        open={externalOpen}
+        onClose={() => setExternalOpen(false)}
+        onCreated={(order) => {
+          setExternalOpen(false);
+          notify('ok', `Đã tạo đơn ${order.order_code}`);
+          setPage(1);
+          if (order.fulfillment_source === 'china') setStage('need_purchase');
+          else void load();
+        }}
+      />
+
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-gray-900 sm:text-2xl">Quản lý đơn đặt và gửi</h1>
+          <p className="mt-1 text-sm text-gray-600">
+            Lên đơn → đặt hàng TQ → nhập mã vận chuyển → hàng về ghép đúng khách → gửi. Đơn chờ lâu nhất xếp trên.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => setSourcesOpen(true)}
+            className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+          >
+            Kết nối nguồn đơn
+          </button>
+          <button
+            type="button"
+            onClick={() => setExternalOpen(true)}
+            className="rounded-lg border border-[#ea580c] px-4 py-2 text-sm font-medium text-[#ea580c] hover:bg-orange-50"
+          >
+            + Tạo đơn ngoài (Zalo/FB)
+          </button>
+        </div>
       </div>
+
+      <OrderSourcesModal
+        open={sourcesOpen}
+        onClose={() => setSourcesOpen(false)}
+        onSynced={() => {
+          void load();
+          refreshCounts();
+        }}
+      />
 
       <section className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-4 sm:px-5" aria-label="Tổng tiền cần thu">
         <p className="text-sm font-medium text-amber-900">Tổng tiền cần thu chưa gửi</p>
@@ -141,11 +233,11 @@ export default function UnshippedReceivablePage() {
           {receivable ? ` · Tổng đơn ${formatVnd(receivable.order_total)}` : ''}
         </p>
         <p className="mt-1 text-xs text-amber-800/70">
-          Phần còn lại sau khi trừ tiền cọc, thu khi giao hàng. Kỳ thống kê tính theo ngày bắt đầu đặt cọc.
+          Phần còn lại sau khi trừ tiền cọc, thu khi giao hàng. Kỳ thống kê tính theo ngày đặt cọc (đơn không cần cọc: ngày đặt đơn).
         </p>
       </section>
 
-      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6" role="group" aria-label="Thống kê theo kỳ">
+      <div className={`mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6 ${stage === 'all' ? '' : 'hidden'}`} role="group" aria-label="Thống kê theo kỳ">
         {PERIOD_OPTIONS.map((option) => {
           const stat =
             option.key === 'all'
@@ -178,6 +270,42 @@ export default function UnshippedReceivablePage() {
       </div>
 
       <div className="mt-4">
+        <PurchaseScanBar
+          onChanged={() => {
+            void load();
+            refreshCounts();
+          }}
+          onOpenOrder={(code) => void openOrderByCode(code)}
+        />
+      </div>
+
+      <div className="flex flex-wrap gap-2" role="tablist" aria-label="Giai đoạn đơn">
+        {STAGE_TABS.map((t) => {
+          const count =
+            t.key === 'all' ? receivable?.order_count : stageCounts?.[t.key as PurchaseStage];
+          const selected = stage === t.key;
+          return (
+            <button
+              key={t.key}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              onClick={() => {
+                setStage(t.key);
+                setPage(1);
+              }}
+              className={`rounded-lg px-3 py-2 text-sm font-medium ${
+                selected ? 'bg-[#ea580c] text-white' : 'bg-white text-gray-700 ring-1 ring-gray-200 hover:bg-gray-50'
+              }`}
+            >
+              {t.label} ({count ?? '—'})
+            </button>
+          );
+        })}
+      </div>
+      <p className="mt-2 text-xs text-gray-500">{STAGE_TABS.find((t) => t.key === stage)?.hint}</p>
+
+      <div className="mt-3">
         <label htmlFor="unshipped-search" className="sr-only">
           Tìm đơn chưa gửi
         </label>
@@ -194,8 +322,8 @@ export default function UnshippedReceivablePage() {
       <section className="mt-4" aria-label="Danh sách đơn chưa gửi">
         <div className="mb-2 flex items-baseline justify-between gap-3">
           <h2 className="text-sm font-semibold text-gray-800">
-            Danh sách đơn
-            {period !== 'all'
+            {STAGE_TABS.find((t) => t.key === stage)?.label}
+            {stage === 'all' && period !== 'all'
               ? ` · ${PERIOD_OPTIONS.find((option) => option.key === period)?.label}`
               : ''}
           </h2>
@@ -227,9 +355,11 @@ export default function UnshippedReceivablePage() {
           <p className="rounded-lg border border-dashed border-gray-300 bg-white px-4 py-8 text-center text-sm text-gray-500">
             {appliedSearch
               ? 'Không có đơn khớp từ khóa.'
-              : period === 'all'
-                ? 'Không có đơn đã cọc nào đang chờ gửi.'
-                : 'Không có đơn đặt cọc trong kỳ này.'}
+              : stage !== 'all'
+                ? 'Không có đơn nào ở bước này.'
+                : period === 'all'
+                ? 'Không có đơn nào đang chờ gửi.'
+                : 'Không có đơn nào trong kỳ này.'}
           </p>
         ) : null}
 
@@ -252,8 +382,13 @@ export default function UnshippedReceivablePage() {
                         >
                           {order.fulfillment_source === 'china' ? 'Trung Quốc' : 'Việt Nam'}
                         </span>
+                        {order.order_channel && CHANNEL_LABEL[order.order_channel] ? (
+                          <span className="rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700">
+                            {CHANNEL_LABEL[order.order_channel]}
+                          </span>
+                        ) : null}
                         {days != null ? (
-                          <span className="text-xs font-medium text-amber-700" title="Số ngày kể từ ngày bắt đầu đặt cọc">
+                          <span className="text-xs font-medium text-amber-700" title="Số ngày kể từ ngày đặt cọc (đơn không cần cọc: ngày đặt đơn)">
                             {days} ngày
                           </span>
                         ) : null}
@@ -279,6 +414,18 @@ export default function UnshippedReceivablePage() {
                       Xem chi tiết
                     </button>
                   </div>
+                  {stage !== 'all' ? (
+                    <div className="mt-2">
+                      <PurchaseItemsPanel
+                        order={order}
+                        onChanged={(next) => {
+                          setOrders((prev) => prev.map((row) => (row.id === next.id ? { ...row, ...next } : row)));
+                          refreshCounts();
+                        }}
+                        onError={(msg) => notify('err', msg)}
+                      />
+                    </div>
+                  ) : null}
                 </li>
               );
             })}

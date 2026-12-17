@@ -333,3 +333,8 @@ __all__.append("AdminRole")
 
 print(f"[INFO] Total models loaded: {len(__all__)}")
 print(f"   Models: {', '.join(sorted(__all__))}")
+
+try:
+    from app.models.external_order_source import ExternalOrderSource  # noqa: F401
+except ImportError:
+    print("[INFO] ExternalOrderSource model not available")

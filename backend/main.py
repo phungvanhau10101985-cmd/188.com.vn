@@ -716,6 +716,13 @@ def _start_api_singleton_daemons() -> None:
         print(f"   ⚠️  ladipage on-view worker startup: {_e_lpov}")
 
     try:
+        from app.services.external_order_sync import start_external_order_sync_daemon_if_enabled
+
+        start_external_order_sync_daemon_if_enabled()
+    except Exception as _e_eos:
+        print(f"   ⚠️  external order sync daemon startup: {_e_eos}")
+
+    try:
         from app.services.source_stock_checker import start_source_stock_checker_daemon_if_enabled
 
         start_source_stock_checker_daemon_if_enabled()

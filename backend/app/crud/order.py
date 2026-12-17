@@ -294,9 +294,25 @@ def _admin_orders_filtered_query(
     date_from: Optional[datetime] = None,
     date_to: Optional[datetime] = None,
     q: Optional[str] = None,
+    order_channel: Optional[str] = None,
+    purchase_stage: Optional[str] = None,
 ):
     """Query đơn admin sau bộ lọc (chưa order/limit)."""
     query = db.query(Order)
+
+    if purchase_stage:
+        from app.services.purchase_flow import purchase_stage_clause
+
+        query = query.filter(purchase_stage_clause(purchase_stage))
+
+    if order_channel == "external":
+        query = query.filter(Order.order_channel.in_(["zalo", "facebook", "other", "nanoai"]))
+    elif order_channel == "web":
+        query = query.filter(
+            or_(Order.order_channel.is_(None), Order.order_channel.in_(["", "web"]))
+        )
+    elif order_channel:
+        query = query.filter(Order.order_channel == order_channel)
 
     if status:
         status_list = [s.strip() for s in status.split(",") if s.strip()]
@@ -325,6 +341,9 @@ def _admin_orders_filtered_query(
         )
     elif preset == "deposited_no_ems":
         query = query.filter(deposited_without_ems_clause())
+        query = _filter_by_deposit_preset(query, deposit_preset)
+    elif preset == "awaiting_ship":
+        query = query.filter(awaiting_ship_clause())
         query = _filter_by_deposit_preset(query, deposit_preset)
 
     if date_from:
@@ -372,7 +391,43 @@ def deposited_without_ems_clause():
     return and_(deposited, awaiting_ship, ~has_ems_code, ~has_tracking_number)
 
 
+def ready_to_fulfill_clause():
+    """Đơn đã được xử lý tiếp: khách đã cọc, hoặc đơn không cần cọc (SP không yêu cầu cọc)."""
+    deposited = or_(
+        Order.deposit_paid_at.isnot(None),
+        Order.deposit_paid > 0,
+        Order.payment_status == PaymentStatus.DEPOSIT_PAID.value,
+        Order.status == OrderStatus.DEPOSIT_PAID.value,
+    )
+    no_deposit_needed = or_(Order.requires_deposit.is_(False), Order.requires_deposit.is_(None))
+    return or_(deposited, no_deposit_needed)
+
+
+def awaiting_ship_clause():
+    """Trang Quản lý đơn đặt và gửi: đơn đã cọc hoặc không cần cọc, đã xác nhận, chưa có mã EMS."""
+    from app.models.order_shipment import EmsShippingRecord
+
+    has_ems_code = exists().where(
+        EmsShippingRecord.order_id == Order.id,
+        func.length(func.trim(func.coalesce(EmsShippingRecord.ems_tracking_code, ""))) > 0,
+    )
+    has_tracking_number = func.length(func.trim(func.coalesce(Order.tracking_number, ""))) > 0
+    open_status = Order.status.in_(
+        [
+            OrderStatus.DEPOSIT_PAID.value,
+            OrderStatus.CONFIRMED.value,
+            OrderStatus.PROCESSING.value,
+        ]
+    )
+    return and_(ready_to_fulfill_clause(), open_status, Order.shipped_at.is_(None), ~has_ems_code, ~has_tracking_number)
+
+
 def _admin_orders_ordered(query, preset: Optional[str]):
+    if preset == "awaiting_ship":
+        return query.order_by(
+            func.coalesce(Order.deposit_paid_at, Order.created_at).asc(),
+            Order.id.asc(),
+        )
     if preset == "deposited_no_ems":
         return query.order_by(
             nullslast(Order.deposit_paid_at.asc()),
@@ -406,7 +461,7 @@ def _filter_by_deposit_preset(query, deposit_preset: Optional[str]):
     return query
 
 
-def _receivable_totals(db: Session, deposit_preset: Optional[str] = None) -> Dict[str, Any]:
+def _receivable_totals(db: Session, deposit_preset: Optional[str] = None, clause=None) -> Dict[str, Any]:
     paid = func.coalesce(Order.deposit_paid, 0)
     total = func.coalesce(Order.total_amount, 0)
     due = case((total > paid, total - paid), else_=0)
@@ -417,7 +472,7 @@ def _receivable_totals(db: Session, deposit_preset: Optional[str] = None) -> Dic
             func.coalesce(func.sum(paid), 0),
             func.coalesce(func.sum(due), 0),
         )
-        .filter(deposited_without_ems_clause())
+        .filter(clause if clause is not None else deposited_without_ems_clause())
     )
     query = _filter_by_deposit_preset(query, deposit_preset)
     order_count, order_total, deposit_collected, amount_due = query.one()
@@ -429,9 +484,10 @@ def _receivable_totals(db: Session, deposit_preset: Optional[str] = None) -> Dic
     }
 
 
-def summarize_deposited_without_ems(db: Session) -> Dict[str, Any]:
-    """Tổng tiền còn phải thu của đơn đã cọc, chưa có mã EMS, kèm kỳ ngày/tuần/tháng."""
-    overall = _receivable_totals(db)
+def summarize_deposited_without_ems(db: Session, preset: str = "deposited_no_ems") -> Dict[str, Any]:
+    """Tổng tiền còn phải thu của đơn chưa có mã EMS (đã cọc; với awaiting_ship gồm cả đơn không cần cọc)."""
+    clause = awaiting_ship_clause() if preset == "awaiting_ship" else deposited_without_ems_clause()
+    overall = _receivable_totals(db, clause=clause)
     periods = []
     for key, label in (
         ("today", "Hôm nay"),
@@ -440,7 +496,7 @@ def summarize_deposited_without_ems(db: Session) -> Dict[str, Any]:
         ("this_month", "Tháng này"),
         ("last_month", "Tháng trước"),
     ):
-        periods.append({"key": key, "label": label, **_receivable_totals(db, key)})
+        periods.append({"key": key, "label": label, **_receivable_totals(db, key, clause=clause)})
     return {**overall, "periods": periods}
 
 
@@ -493,6 +549,8 @@ def get_orders_admin_paginated(
     date_from: Optional[datetime] = None,
     date_to: Optional[datetime] = None,
     q: Optional[str] = None,
+    order_channel: Optional[str] = None,
+    purchase_stage: Optional[str] = None,
 ) -> tuple[List[Order], int]:
     """Admin: danh sách đơn + tổng sau lọc (phân trang)."""
     query = _admin_orders_filtered_query(
@@ -508,9 +566,18 @@ def get_orders_admin_paginated(
         date_from=date_from,
         date_to=date_to,
         q=q,
+        order_channel=order_channel,
+        purchase_stage=purchase_stage,
     )
     filtered_total = query.count()
-    items = _admin_orders_ordered(query, preset).offset(skip).limit(limit).all()
+    if purchase_stage:
+        # Luồng mua hàng: đơn chờ lâu nhất lên trên
+        ordered = query.order_by(
+            nullslast(Order.deposit_paid_at.asc()), Order.created_at.asc(), Order.id.asc()
+        )
+    else:
+        ordered = _admin_orders_ordered(query, preset)
+    items = ordered.offset(skip).limit(limit).all()
     return items, filtered_total
 
 def admin_update_order(

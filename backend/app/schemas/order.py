@@ -52,7 +52,7 @@ class OrderItemCreate(BaseModel):
 
 class OrderItemResponse(BaseModel):
     id: int
-    product_id: int
+    product_id: Optional[int] = None
     product_slug: Optional[str] = None
     product_code: Optional[str] = None
     product_sku: Optional[str] = None
@@ -192,6 +192,11 @@ class OrderCreateResponse(BaseModel):
 class AdminOrderItemResponse(OrderItemResponse):
     """Chi tiết dòng đơn cho admin — gồm link nguồn TQ (không trả cho khách)."""
     product_url: Optional[str] = None
+    tq_order_no: Optional[str] = None
+    tq_tracking_no: Optional[str] = None
+    purchase_status: Optional[str] = None
+    purchased_at: Optional[datetime] = None
+    received_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
@@ -202,6 +207,7 @@ class AdminOrderResponse(OrderResponse):
     user_id: Optional[int]
     processed_by: Optional[int]
     admin_notes: Optional[str]
+    order_channel: Optional[str] = "web"
     cancelled_reason: Optional[str]
     updated_at: Optional[datetime]
     staff_consultation_contacted: bool = False
@@ -307,6 +313,72 @@ class PaymentConfirm(BaseModel):
         gt=0,
         description="Số tiền đã nhận cọc; bắt buộc khi xác nhận",
     )
+
+
+class ExternalOrderItemIn(BaseModel):
+    """Dòng hàng đơn ngoài: có mã SKU web (tuỳ chọn) hoặc chỉ link TQ."""
+    sku: Optional[str] = Field(None, max_length=100, description="Mã đặt, vd C0156/XL/2")
+    product_name: Optional[str] = Field(None, max_length=500)
+    source_url: Optional[str] = Field(None, max_length=2000)
+    color: Optional[str] = Field(None, max_length=200)
+    size: Optional[str] = Field(None, max_length=100)
+    quantity: int = Field(1, ge=1, le=999)
+    unit_price: Decimal = Field(Decimal("0"), ge=0)
+
+
+class OrderSourceTestIn(BaseModel):
+    url: str = Field(..., min_length=8, max_length=2000)
+
+
+class OrderSourceCreate(BaseModel):
+    name: Optional[str] = Field(None, max_length=120)
+    url: str = Field(..., min_length=8, max_length=2000)
+
+
+class OrderSourceUpdate(BaseModel):
+    name: Optional[str] = Field(None, max_length=120)
+    url: Optional[str] = Field(None, max_length=2000)
+    enabled: Optional[bool] = None
+
+
+class ExternalOrderCreate(BaseModel):
+    """Admin tạo đơn khách đặt qua Zalo / Facebook."""
+    channel: str = Field(..., pattern="^(zalo|facebook|other)$")
+    customer_name: str = Field(..., min_length=1, max_length=255)
+    customer_phone: str = Field(..., min_length=9, max_length=30)
+    customer_address: str = Field(..., min_length=1)
+    customer_note: Optional[str] = None
+    fulfillment_source: str = Field("china", pattern="^(china|vietnam)$")
+    shipping_fee: Decimal = Field(Decimal("0"), ge=0)
+    paid_amount: Decimal = Field(Decimal("0"), ge=0, description="Đã cọc / đã trả trước")
+    admin_note: Optional[str] = None
+    items: List[ExternalOrderItemIn] = Field(..., min_length=1, max_length=50)
+
+
+class ItemPurchaseUpdate(BaseModel):
+    """None = giữ nguyên; chuỗi rỗng = xoá."""
+    item_ids: List[int] = Field(..., min_length=1, max_length=500)
+    tq_order_no: Optional[str] = Field(None, max_length=64)
+    tq_tracking_no: Optional[str] = Field(None, max_length=64)
+    purchase_status: Optional[str] = Field(None, pattern="^(|out_of_stock|defect|cancelled)$")
+    received: Optional[bool] = None
+
+
+class ItemIdsIn(BaseModel):
+    item_ids: List[int] = Field(..., min_length=1, max_length=500)
+
+
+class TrackingBulkIn(BaseModel):
+    text: str = Field(..., min_length=1, max_length=200_000)
+
+
+class ExternalProductLookupOut(BaseModel):
+    product_id: int
+    code: str
+    name: str
+    price: float
+    image: Optional[str] = None
+    source_url: Optional[str] = None
 
 
 class ManualDepositConfirm(BaseModel):
