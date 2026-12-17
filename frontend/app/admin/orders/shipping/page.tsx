@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { resolveDisplayImageUrl } from '@/lib/cdn-url';
 import {
   adminCodSettlementAPI,
   adminFreightSettlementAPI,
@@ -3979,12 +3980,14 @@ export default function AdminShippingPage() {
                   ) : null}
                 </div>
                 <div className="flex flex-col sm:flex-row gap-4">
-                  {returnWhLookup.parent.main_image ? (
+                  {resolveDisplayImageUrl(returnWhLookup.parent.main_image) ? (
                     // eslint-disable-next-line @next/next/no-img-element
                     <img
-                      src={returnWhLookup.parent.main_image}
+                      src={resolveDisplayImageUrl(returnWhLookup.parent.main_image)!}
                       alt=""
                       className="h-28 w-28 rounded-lg border border-emerald-200 object-cover shrink-0"
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
                     />
                   ) : null}
                   <div className="min-w-0 space-y-1 text-sm">
@@ -4097,9 +4100,15 @@ export default function AdminShippingPage() {
                           : 'border-gray-200 bg-white text-gray-800 hover:border-amber-300'
                       }`}
                     >
-                      {c.image ? (
+                      {resolveDisplayImageUrl(c.image) ? (
                         // eslint-disable-next-line @next/next/no-img-element
-                        <img src={c.image} alt="" className="h-8 w-8 rounded object-cover" />
+                        <img
+                          src={resolveDisplayImageUrl(c.image)!}
+                          alt=""
+                          className="h-8 w-8 rounded object-cover"
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                        />
                       ) : null}
                       {c.name}
                     </button>

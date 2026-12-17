@@ -2,6 +2,7 @@
 
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { adminOrderAPI, type AdminOrder, type AdminOrderItem, type PurchaseStage } from '@/lib/admin-api';
+import { resolveDisplayImageUrl } from '@/lib/cdn-url';
 
 export type QuickStatusCode =
   | { code: number; kind: 'stage'; stage: PurchaseStage; label: string }
@@ -815,6 +816,7 @@ export default function PurchaseSheetTable({
                   const badge = getStatusBadge(order, it, stageCodeMap);
                   const shopCn = (it.shop_name_chinese || '').trim();
                   const isShopCopied = copiedShopItemId === it.id;
+                  const productImageUrl = resolveDisplayImageUrl(it.product_image);
 
                   return (
                     <tr key={it.id} className={`${zebra} ${isChecked ? 'bg-orange-50/60' : ''}`}>
@@ -826,9 +828,15 @@ export default function PurchaseSheetTable({
                       ) : null}
                       <td className={`${td} w-[8.5rem] min-w-[7.5rem] max-w-[8.5rem] ${inactiveCls}`}>
                         <div className="flex gap-1.5">
-                          {it.product_image ? (
+                          {productImageUrl ? (
                             // eslint-disable-next-line @next/next/no-img-element
-                            <img src={it.product_image} alt="" className="h-7 w-7 shrink-0 rounded object-cover" />
+                            <img
+                              src={productImageUrl}
+                              alt=""
+                              className="h-7 w-7 shrink-0 rounded object-cover"
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                            />
                           ) : null}
                           <span className="line-clamp-2 text-[11px] leading-tight" title={it.product_name}>
                             {it.product_name}

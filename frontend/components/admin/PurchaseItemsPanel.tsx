@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { adminOrderAPI, type AdminOrder, type AdminOrderItem } from '@/lib/admin-api';
+import { resolveDisplayImageUrl } from '@/lib/cdn-url';
 
 type Props = {
   order: AdminOrder;
@@ -115,13 +116,20 @@ export default function PurchaseItemsPanel({ order, onChanged, onError }: Props)
               const inactive = ['out_of_stock', 'cancelled'].includes(it.purchase_status || '');
               const waitDays = it.tq_order_no && !it.received_at ? daysSince(it.purchased_at) : null;
               const busy = savingId === it.id || savingId === -1;
+              const productImageUrl = resolveDisplayImageUrl(it.product_image);
               return (
                 <tr key={it.id} className={`border-t border-orange-100 align-top ${inactive ? 'opacity-50' : ''}`}>
                   <td className="py-1.5 pr-2">
                     <div className="flex gap-2">
-                      {it.product_image ? (
+                      {productImageUrl ? (
                         // eslint-disable-next-line @next/next/no-img-element
-                        <img src={it.product_image} alt="" className="h-10 w-10 shrink-0 rounded object-cover" />
+                        <img
+                          src={productImageUrl}
+                          alt=""
+                          className="h-10 w-10 shrink-0 rounded object-cover"
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                        />
                       ) : null}
                       <div className="min-w-0">
                         <p className="line-clamp-2 max-w-[18rem] font-medium text-gray-900">{it.product_name}</p>

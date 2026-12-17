@@ -74,3 +74,19 @@ export function cdnUrl(path: string): string {
 export function absolutePublicAssetUrl(path: string): string {
   return cdnUrl(path);
 }
+
+/**
+ * Chuẩn hoá URL ảnh sản phẩm / đơn hàng để hiển thị trong `<img>`:
+ * - `//cbu01.alicdn.com/...` hoặc `cbu01.alicdn.com/...` → `https://...`
+ * - `*.b-cdn.net` cũ → base CDN hiện tại
+ * - Đường dẫn tương đối (`/uploads/...`) → ghép base CDN
+ */
+export function resolveDisplayImageUrl(src: string | null | undefined): string | null {
+  const raw = (src || '').trim();
+  if (!raw) return null;
+  const s = rewriteLegacyBunnyCdnUrl(normalizeRemoteImageUrlForDisplay(raw));
+  if (/^https?:\/\//i.test(s) || s.startsWith('data:') || s.startsWith('blob:')) {
+    return s;
+  }
+  return cdnUrl(s.startsWith('/') ? s : `/${s}`);
+}

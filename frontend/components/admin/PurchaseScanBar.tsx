@@ -6,6 +6,7 @@ import {
   type PurchaseOrderProgress,
   type PurchaseScanResult,
 } from '@/lib/admin-api';
+import { resolveDisplayImageUrl } from '@/lib/cdn-url';
 
 type Props = {
   /** Sau khi nhận hàng / gán mã VC — trang cha tải lại danh sách + số đếm. */
@@ -204,9 +205,15 @@ export default function PurchaseScanBar({ onChanged, onOpenOrder }: Props) {
                       }
                       aria-label={`Đã nhận ${it.product_name}`}
                     />
-                    {it.product_image ? (
+                    {resolveDisplayImageUrl(it.product_image) ? (
                       // eslint-disable-next-line @next/next/no-img-element
-                      <img src={it.product_image} alt="" className="h-12 w-12 shrink-0 rounded object-cover" />
+                      <img
+                        src={resolveDisplayImageUrl(it.product_image)!}
+                        alt=""
+                        className="h-12 w-12 shrink-0 rounded object-cover"
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                      />
                     ) : null}
                     <div className="min-w-0 flex-1">
                       <p className="font-medium text-gray-900">
