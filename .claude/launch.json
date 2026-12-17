@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "188-web",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["frontend/scripts/next-dev.cjs"],
+      "port": 3001
+    }
+  ]
+}
