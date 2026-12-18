@@ -616,6 +616,8 @@ def admin_purchase_export_excel(
     deposit_preset: Optional[str] = Query(
         None, pattern="^(today|this_week|last_week|this_month|last_month)$"
     ),
+    date_from: Optional[datetime] = None,
+    date_to: Optional[datetime] = None,
     purchase_stage: Optional[str] = Query(None, max_length=200),
     tag: Optional[str] = Query(None, max_length=400),
     shop_name_chinese: Optional[str] = Query(None, max_length=200),
@@ -634,6 +636,8 @@ def admin_purchase_export_excel(
             limit=5000,
             preset=preset,
             deposit_preset=deposit_preset,
+            date_from=date_from,
+            date_to=date_to,
             purchase_stage=purchase_stage,
             tag=tag,
             shop_name_chinese=shop_name_chinese,

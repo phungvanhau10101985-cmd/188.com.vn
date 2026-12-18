@@ -3472,6 +3472,8 @@ export const adminOrderAPI = {
     fulfillment_needs_review?: boolean;
     preset?: 'china_no_deposit' | 'deposited_no_ems' | 'awaiting_ship';
     deposit_preset?: 'today' | 'this_week' | 'last_week' | 'this_month' | 'last_month';
+    date_from?: string;
+    date_to?: string;
     q?: string;
     order_channel?: 'web' | 'external' | ExternalOrderChannel;
     purchase_stage?: PurchaseStage | string;
@@ -3492,6 +3494,8 @@ export const adminOrderAPI = {
     if (params?.fulfillment_needs_review != null) sp.set('fulfillment_needs_review', String(params.fulfillment_needs_review));
     if (params?.preset) sp.set('preset', params.preset);
     if (params?.deposit_preset) sp.set('deposit_preset', params.deposit_preset);
+    if (params?.date_from) sp.set('date_from', params.date_from);
+    if (params?.date_to) sp.set('date_to', params.date_to);
     if (params?.q?.trim()) sp.set('q', params.q.trim());
     sp.set('limit', String(params?.limit ?? 100));
     sp.set('skip', String(params?.skip ?? 0));
@@ -3574,6 +3578,8 @@ export const adminOrderAPI = {
   exportPurchaseExcel: (params?: {
     preset?: 'china_no_deposit' | 'deposited_no_ems' | 'awaiting_ship';
     deposit_preset?: 'today' | 'this_week' | 'last_week' | 'this_month' | 'last_month';
+    date_from?: string;
+    date_to?: string;
     purchase_stage?: PurchaseStage | string;
     tag?: string;
     shop_name_chinese?: string;
@@ -3582,6 +3588,8 @@ export const adminOrderAPI = {
     const sp = new URLSearchParams();
     if (params?.preset) sp.set('preset', params.preset);
     if (params?.deposit_preset) sp.set('deposit_preset', params.deposit_preset);
+    if (params?.date_from) sp.set('date_from', params.date_from);
+    if (params?.date_to) sp.set('date_to', params.date_to);
     if (params?.purchase_stage) sp.set('purchase_stage', params.purchase_stage);
     if (params?.tag) sp.set('tag', params.tag);
     if (params?.shop_name_chinese?.trim()) sp.set('shop_name_chinese', params.shop_name_chinese.trim());

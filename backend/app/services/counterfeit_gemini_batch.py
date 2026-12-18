@@ -337,8 +337,15 @@ def _mark_batch_ok() -> None:
         pass
 
 
+def _auto_batch_enabled() -> bool:
+    raw = str(os.getenv("COUNTERFEIT_GEMINI_BATCH_AUTO_ENABLED", "true")).strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
 def sweep_unchecked_products() -> None:
     """Xếp sản phẩm đang bán nhưng chưa kiểm tra. Poller gọi khi không có batch đang chạy."""
+    if not _auto_batch_enabled():
+        return
     with _LOCK:
         state = _load_state()
         queued = [str(item) for item in (state.get("queued_product_ids") or []) if str(item).strip()]
@@ -1082,6 +1089,10 @@ def _stitch_jpeg(blobs: List[bytes]) -> bytes:
 
 
 def start_counterfeit_batch_poller() -> None:
+    if not _auto_batch_enabled():
+        logger.info("counterfeit gemini batch poller tắt (COUNTERFEIT_GEMINI_BATCH_AUTO_ENABLED=false)")
+        return
+
     def _loop() -> None:
         while True:
             try:

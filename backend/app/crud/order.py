@@ -374,10 +374,10 @@ def _admin_orders_filtered_query(
         query = _filter_by_deposit_preset(query, deposit_preset)
 
     if date_from:
-        query = query.filter(Order.created_at >= date_from)
+        query = query.filter(Order.created_at >= _aware_vn(date_from))
 
     if date_to:
-        query = query.filter(Order.created_at <= date_to)
+        query = query.filter(Order.created_at <= _aware_vn(date_to))
 
     term = (q or "").strip()
     if term:
