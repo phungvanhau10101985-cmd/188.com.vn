@@ -704,6 +704,7 @@ class MigrationManager:
         vào product_sku_snapshot → khôi phục đúng mã SP chuẩn của shop (products.code, vd W8059).
         Idempotent & nhanh (chỉ cập nhật các dòng bị sai).
         """
+        from sqlalchemy.orm import selectinload
         from app.db.session import SessionLocal
         from app.models.order import (
             OrderItem,
