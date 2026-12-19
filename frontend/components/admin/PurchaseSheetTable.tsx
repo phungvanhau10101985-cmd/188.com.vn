@@ -605,7 +605,23 @@ export default function PurchaseSheetTable({
         }
       }}
     >
-      <table className="w-full border-collapse text-xs">
+      <table className="w-full min-w-[73rem] table-fixed border-collapse text-xs">
+        <colgroup>
+          <col className="w-7" />
+          <col className="w-[5.8rem]" />
+          <col />
+          <col className="w-[5.5rem]" />
+          <col className="w-[2.7rem]" />
+          <col className="w-[2.2rem]" />
+          <col className="w-[5.8rem]" />
+          <col className="w-[3.2rem]" />
+          <col className="w-[5.4rem]" />
+          <col className="w-[6.8rem]" />
+          <col className="w-[6.5rem]" />
+          <col className="w-[8.2rem]" />
+          <col className="w-[3.8rem]" />
+          <col className="w-[5.6rem]" />
+        </colgroup>
         <thead>
           <tr>
             <th className={`${th} w-7 px-1 text-center`}>
@@ -622,21 +638,21 @@ export default function PurchaseSheetTable({
                 '#'
               )}
             </th>
-            <th className={`${th} whitespace-nowrap`}>Mã đơn</th>
-            <th className={th}>Sản phẩm</th>
-            <th className={th}>Màu</th>
+            <th className={`${th} w-[5.8rem] max-w-[6.2rem] whitespace-nowrap`}>Mã đơn</th>
+            <th className={`${th} min-w-[9rem]`}>Sản phẩm</th>
+            <th className={`${th} w-[5.5rem]`}>Màu</th>
             <th className={`${th} w-[2.7rem] min-w-[2.7rem] max-w-[2.7rem] px-1 text-center`}>Size</th>
-            <th className={`${th} px-1 text-center`}>SL</th>
-            <th className={`${th} whitespace-nowrap`}>Mã SP</th>
-            <th className={`${th} whitespace-nowrap`}>Link</th>
-            <th className={`${th} whitespace-nowrap`}>Shop TQ</th>
-            <th className={`${th} whitespace-nowrap`}>Mã đơn TQ</th>
-            <th className={`${th} whitespace-nowrap`}>Mã VC TQ</th>
-            <th className={`${th} whitespace-nowrap`}>Trạng thái</th>
-            <th className={`${th} whitespace-nowrap text-center`} title="Trọng lượng đóng gói (gram) — ưu tiên số nhập tay, để trống tự lấy theo DB sản phẩm">
+            <th className={`${th} w-[2.2rem] px-1 text-center`}>SL</th>
+            <th className={`${th} w-[5.8rem] whitespace-nowrap`}>Mã SP</th>
+            <th className={`${th} w-[3.2rem] whitespace-nowrap`}>Link</th>
+            <th className={`${th} w-[5.4rem] whitespace-nowrap`}>Shop TQ</th>
+            <th className={`${th} w-[6.8rem] whitespace-nowrap`}>Mã đơn TQ</th>
+            <th className={`${th} w-[6.5rem] whitespace-nowrap`}>Mã VC TQ</th>
+            <th className={`${th} w-[8.2rem] whitespace-nowrap`}>Trạng thái</th>
+            <th className={`${th} w-[3.8rem] whitespace-nowrap text-center`} title="Trọng lượng đóng gói (gram) — ưu tiên số nhập tay, để trống tự lấy theo DB sản phẩm">
               KL (g)
             </th>
-            <th className={`${th} whitespace-nowrap text-right`} title="Cần thu COD (bấm để sửa khi đóng hàng)">
+            <th className={`${th} w-[5.6rem] whitespace-nowrap text-right`} title="Cần thu COD (bấm để sửa khi đóng hàng)">
               Cần thu
             </th>
           </tr>
@@ -647,10 +663,12 @@ export default function PurchaseSheetTable({
             const span = Math.max(1, items.length);
             const days = daysSince(order.deposit_paid_at || order.created_at);
             const due = Math.max(0, Number(order.total_amount || 0) - Number(order.deposit_paid || 0));
-            const channel = order.order_channel ? channelLabel[order.order_channel] : '';
+            const channel =
+              (order.external_source_name || '').trim() ||
+              (order.order_channel ? channelLabel[order.order_channel] : '');
             const zebra = oi % 2 === 1 ? 'bg-gray-50/70' : 'bg-white';
             const orderCells = (
-              <td className={`${td} whitespace-nowrap`} rowSpan={span}>
+              <td className={`${td} w-[5.8rem] max-w-[6.2rem] whitespace-nowrap`} rowSpan={span}>
                 <button
                   type="button"
                   onClick={() => onOpenOrder(order)}
@@ -663,7 +681,7 @@ export default function PurchaseSheetTable({
                 >
                   {order.order_code}
                 </button>
-                <div className="mt-0.5 flex flex-wrap gap-1">
+                <div className="mt-0.5 flex flex-wrap gap-0.5">
                   <span
                     className={`rounded px-1 text-[10px] ${
                       order.fulfillment_source === 'china' ? 'bg-red-50 text-red-700' : 'bg-emerald-50 text-emerald-700'
@@ -671,7 +689,14 @@ export default function PurchaseSheetTable({
                   >
                     {order.fulfillment_source === 'china' ? 'TQ' : 'VN'}
                   </span>
-                  {channel ? <span className="rounded bg-blue-50 px-1 text-[10px] text-blue-700">{channel}</span> : null}
+                  {channel ? (
+                    <span
+                      className="max-w-[4.5rem] truncate rounded bg-blue-50 px-1 text-[10px] text-blue-700"
+                      title={channel}
+                    >
+                      {channel}
+                    </span>
+                  ) : null}
                 </div>
                 {days != null ? (
                   <p className={`mt-0.5 ${days >= LATE_DAYS ? 'font-semibold text-red-600' : 'text-amber-700'}`}>
@@ -793,9 +818,9 @@ export default function PurchaseSheetTable({
                   <td className={`${td} text-gray-400`} colSpan={9}>
                     Đơn không có sản phẩm
                   </td>
-                  <td className={`${td} min-w-[7.5rem]`}>
+                  <td className={`${td} w-[8.2rem]`}>
                     <div className="flex items-center gap-1">
-                      <span className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] leading-tight ${badge.cls}`}>
+                      <span className={`inline-flex shrink-0 items-center gap-1 rounded border px-1 py-0.5 text-[11px] leading-tight ${badge.cls}`}>
                         {badge.code != null ? (
                           <span className={`inline-flex h-4 min-w-[1rem] items-center justify-center rounded px-1 font-mono text-[10px] font-bold ${badge.numCls}`}>
                             {badge.code}
@@ -816,7 +841,7 @@ export default function PurchaseSheetTable({
                         disabled={busyIds.has(busyKey)}
                         title={codeLegend}
                         aria-label={`Nhập mã trạng thái/tag — ${order.order_code}`}
-                        className="w-10 rounded border border-gray-300 bg-white px-1 py-0.5 text-center font-mono text-[11px] focus:border-[#ea580c] focus:outline-none focus:ring-1 focus:ring-[#ea580c] disabled:opacity-50"
+                        className="w-8 rounded border border-gray-300 bg-white px-1 py-0.5 text-center font-mono text-[11px] focus:border-[#ea580c] focus:outline-none focus:ring-1 focus:ring-[#ea580c] disabled:opacity-50"
                       />
                     </div>
                     {renderTagChips(busyKey)}
@@ -855,7 +880,7 @@ export default function PurchaseSheetTable({
                           {orderCells}
                         </>
                       ) : null}
-                      <td className={`${td} w-[8.5rem] min-w-[7.5rem] max-w-[8.5rem] ${inactiveCls}`}>
+                      <td className={`${td} min-w-[9rem] ${inactiveCls}`}>
                         <div className="flex gap-1.5">
                           {productImageUrl ? (
                             // eslint-disable-next-line @next/next/no-img-element
@@ -872,7 +897,7 @@ export default function PurchaseSheetTable({
                           </span>
                         </div>
                       </td>
-                      <td className={`${td} max-w-[4.5rem] text-[11px] ${inactiveCls}`}>{color || '—'}</td>
+                      <td className={`${td} w-[5.5rem] max-w-[6.5rem] text-[11px] ${inactiveCls}`}>{color || '—'}</td>
                       <td
                         className={`${td} w-[2.7rem] min-w-[2.7rem] max-w-[2.7rem] px-1 text-center text-[11px] ${inactiveCls}`}
                         onMouseEnter={sizeText ? (e) => showSizeTooltip(sizeText, e.currentTarget) : undefined}
@@ -1040,7 +1065,7 @@ export default function PurchaseSheetTable({
                           aria-label={`Mã vận chuyển TQ — ${order.order_code} — ${it.product_name}`}
                         />
                       </td>
-                      <td className={`${td} min-w-[7.8rem] max-w-[10.5rem]`}>
+                      <td className={`${td} w-[8.2rem]`}>
                         <div className="flex items-center gap-1">
                           <span
                             className={`inline-flex shrink-0 items-center gap-1 rounded border px-1 py-0.5 text-[11px] leading-tight ${badge.cls}`}
@@ -1065,7 +1090,7 @@ export default function PurchaseSheetTable({
                             disabled={busy}
                             title={codeLegend}
                             aria-label={`Nhập mã trạng thái/tag — ${order.order_code} — ${it.product_name}`}
-                            className="w-10 rounded border border-gray-300 bg-white px-1 py-0.5 text-center font-mono text-[11px] focus:border-[#ea580c] focus:outline-none focus:ring-1 focus:ring-[#ea580c] disabled:opacity-50"
+                            className="w-8 rounded border border-gray-300 bg-white px-1 py-0.5 text-center font-mono text-[11px] focus:border-[#ea580c] focus:outline-none focus:ring-1 focus:ring-[#ea580c] disabled:opacity-50"
                           />
                         </div>
                         {ii === 0 ? renderTagChips(it.id) : null}

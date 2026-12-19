@@ -23,12 +23,14 @@ const PAGE_SIZE = 25;
 type OrderDateFilterMode = 'day' | 'week' | 'month' | 'range' | 'all';
 
 const DATE_FILTER_OPTIONS: { key: OrderDateFilterMode; label: string; title: string }[] = [
-  { key: 'day', label: 'Ngày', title: 'Đơn tạo hôm nay' },
-  { key: 'week', label: 'Tuần', title: 'Đơn tạo trong tuần này (Thứ 2 – Chủ nhật)' },
-  { key: 'month', label: 'Tháng', title: 'Đơn tạo trong tháng này' },
+  { key: 'day', label: 'Ngày', title: 'Chọn ngày cụ thể (bấm để mở danh sách ngày)' },
+  { key: 'week', label: 'Tuần', title: 'Chọn tuần cụ thể (Thứ 2 – Chủ nhật)' },
+  { key: 'month', label: 'Tháng', title: 'Chọn tháng cụ thể' },
   { key: 'range', label: 'Khoảng ngày', title: 'Chọn khoảng ngày tuỳ chỉnh' },
   { key: 'all', label: 'Tất cả', title: 'Không giới hạn ngày tạo đơn' },
 ];
+
+const WEEKDAY_SHORT = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
 
 function formatYmd(d: Date): string {
   const y = d.getFullYear();
@@ -37,44 +39,124 @@ function formatYmd(d: Date): string {
   return `${y}-${m}-${day}`;
 }
 
+function parseYmd(ymd: string): Date | null {
+  const parts = (ymd || '').trim().split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return null;
+  const [y, m, d] = parts;
+  if (y < 2000 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  return new Date(y, m - 1, d);
+}
+
 function formatDm(ymd: string): string {
   const [, m, d] = ymd.split('-');
   return d && m ? `${d}/${m}` : ymd;
 }
 
-function getCurrentWeekYmd(): { fromYmd: string; toYmd: string } {
-  const now = new Date();
-  const dayOfWeek = now.getDay();
+function formatYm(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function getWeekYmdForDate(anchor: Date): { fromYmd: string; toYmd: string } {
+  const dayOfWeek = anchor.getDay();
   const diffToMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
-  const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() + diffToMonday);
+  const monday = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate() + diffToMonday);
   const sunday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6);
   return { fromYmd: formatYmd(monday), toYmd: formatYmd(sunday) };
 }
 
+function getCurrentWeekYmd(): { fromYmd: string; toYmd: string } {
+  return getWeekYmdForDate(new Date());
+}
+
+function getRecentDayOptions(count = 14): { ymd: string; primary: string; secondary: string }[] {
+  const now = new Date();
+  const out: { ymd: string; primary: string; secondary: string }[] = [];
+  for (let i = 0; i < count; i++) {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    const ymd = formatYmd(d);
+    const dm = formatDm(ymd);
+    const primary = i === 0 ? 'Hôm nay' : i === 1 ? 'Hôm qua' : `${WEEKDAY_SHORT[d.getDay()]} · ${dm}`;
+    const secondary = i <= 1 ? `${WEEKDAY_SHORT[d.getDay()]} ${dm}` : String(d.getFullYear());
+    out.push({ ymd, primary, secondary });
+  }
+  return out;
+}
+
+function getRecentWeekOptions(count = 12): {
+  mondayYmd: string;
+  fromYmd: string;
+  toYmd: string;
+  primary: string;
+  secondary: string;
+}[] {
+  const now = new Date();
+  const curWeek = getWeekYmdForDate(now);
+  const baseMonday = parseYmd(curWeek.fromYmd) || now;
+  const out: {
+    mondayYmd: string;
+    fromYmd: string;
+    toYmd: string;
+    primary: string;
+    secondary: string;
+  }[] = [];
+  for (let i = 0; i < count; i++) {
+    const monday = new Date(baseMonday.getFullYear(), baseMonday.getMonth(), baseMonday.getDate() - i * 7);
+    const sunday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6);
+    const fromYmd = formatYmd(monday);
+    const toYmd = formatYmd(sunday);
+    const rangeLabel = `${formatDm(fromYmd)}–${formatDm(toYmd)}`;
+    const primary = i === 0 ? 'Tuần này' : i === 1 ? 'Tuần trước' : `Cách ${i} tuần`;
+    out.push({ mondayYmd: fromYmd, fromYmd, toYmd, primary, secondary: rangeLabel });
+  }
+  return out;
+}
+
+function getRecentMonthOptions(count = 12): { ym: string; primary: string; secondary: string }[] {
+  const now = new Date();
+  const out: { ym: string; primary: string; secondary: string }[] = [];
+  for (let i = 0; i < count; i++) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const ym = formatYm(d);
+    const mmYyyy = `${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+    const primary = i === 0 ? 'Tháng này' : i === 1 ? 'Tháng trước' : `Tháng ${mmYyyy}`;
+    out.push({ ym, primary, secondary: i <= 1 ? mmYyyy : '' });
+  }
+  return out;
+}
+
 function getDateFilterBounds(
   mode: OrderDateFilterMode,
+  selectedDayYmd: string,
+  selectedWeekMondayYmd: string,
+  selectedMonthYm: string,
   customFrom: string,
   customTo: string,
 ): { fromYmd: string; toYmd: string; label: string } | null {
   if (mode === 'all') return null;
   const now = new Date();
   if (mode === 'day') {
-    const today = formatYmd(now);
-    return { fromYmd: today, toYmd: today, label: formatDm(today) };
+    const parsed = parseYmd(selectedDayYmd) || now;
+    const ymd = formatYmd(parsed);
+    const label = parsed.getFullYear() === now.getFullYear() ? formatDm(ymd) : `${formatDm(ymd)}/${parsed.getFullYear()}`;
+    return { fromYmd: ymd, toYmd: ymd, label };
   }
   if (mode === 'week') {
-    const { fromYmd, toYmd } = getCurrentWeekYmd();
+    const anchor = parseYmd(selectedWeekMondayYmd) || now;
+    const { fromYmd, toYmd } = getWeekYmdForDate(anchor);
     return { fromYmd, toYmd, label: `${formatDm(fromYmd)}–${formatDm(toYmd)}` };
   }
   if (mode === 'month') {
-    const first = new Date(now.getFullYear(), now.getMonth(), 1);
-    const last = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+    const parts = (selectedMonthYm || '').split('-').map(Number);
+    const year = parts.length === 2 && Number.isFinite(parts[0]) ? parts[0] : now.getFullYear();
+    const monthIdx = parts.length === 2 && Number.isFinite(parts[1]) ? parts[1] - 1 : now.getMonth();
+    const first = new Date(year, monthIdx, 1);
+    const last = new Date(year, monthIdx + 1, 0);
     const fromYmd = formatYmd(first);
     const toYmd = formatYmd(last);
     return {
       fromYmd,
       toYmd,
-      label: `${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`,
+      label: `${String(first.getMonth() + 1).padStart(2, '0')}/${first.getFullYear()}`,
     };
   }
   const rawFrom = customFrom.trim();
@@ -295,6 +377,10 @@ export default function UnshippedReceivablePage() {
   const [search, setSearch] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
   const [dateFilterMode, setDateFilterMode] = useState<OrderDateFilterMode>('week');
+  const [selectedDayYmd, setSelectedDayYmd] = useState<string>(() => formatYmd(new Date()));
+  const [selectedWeekMondayYmd, setSelectedWeekMondayYmd] = useState<string>(() => getCurrentWeekYmd().fromYmd);
+  const [selectedMonthYm, setSelectedMonthYm] = useState<string>(() => formatYm(new Date()));
+  const [dateDropdownOpen, setDateDropdownOpen] = useState(false);
   const [customDateFrom, setCustomDateFrom] = useState<string>('');
   const [customDateTo, setCustomDateTo] = useState<string>('');
   const [scanOpen, setScanOpen] = useState(false);
@@ -326,11 +412,40 @@ export default function UnshippedReceivablePage() {
   const [lastDispatch, setLastDispatch] = useState<EmsDispatchResult | null>(null);
   const loadSeqRef = useRef(0);
   const lastSearchSyncRef = useRef(0);
+  const dateFilterRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!dateDropdownOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (dateFilterRef.current && !dateFilterRef.current.contains(e.target as Node)) {
+        setDateDropdownOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDateDropdownOpen(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [dateDropdownOpen]);
 
   const hasAnyFilter = selectedStages.length > 0 || selectedTags.length > 0 || !!shopFilter;
-  const dateBounds = getDateFilterBounds(dateFilterMode, customDateFrom, customDateTo);
+  const dateBounds = getDateFilterBounds(
+    dateFilterMode,
+    selectedDayYmd,
+    selectedWeekMondayYmd,
+    selectedMonthYm,
+    customDateFrom,
+    customDateTo,
+  );
   const dateFromParam = dateBounds ? `${dateBounds.fromYmd}T00:00:00+07:00` : undefined;
   const dateToParam = dateBounds ? `${dateBounds.toYmd}T23:59:59+07:00` : undefined;
+  const recentDayOptions = getRecentDayOptions(14);
+  const recentWeekOptions = getRecentWeekOptions(12);
+  const recentMonthOptions = getRecentMonthOptions(12);
 
   const visibleTags = tagUsage.filter(
     (t) => t.count > 0 || !STAGE_DUPLICATE_TAGS.has(t.tag.trim().toLowerCase()),
@@ -1159,10 +1274,11 @@ export default function UnshippedReceivablePage() {
             ) : null}
 
             {/* Bộ lọc đơn gọn theo ngày / tuần / tháng / khoảng ngày */}
-            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Lọc đơn theo thời gian">
+            <div ref={dateFilterRef} className="relative flex flex-wrap items-center gap-1.5" role="group" aria-label="Lọc đơn theo thời gian">
               <div className="inline-flex items-center rounded-lg border border-gray-200 bg-gray-100/90 p-0.5 text-xs">
                 {DATE_FILTER_OPTIONS.map((opt) => {
                   const active = dateFilterMode === opt.key;
+                  const hasPicker = opt.key === 'day' || opt.key === 'week' || opt.key === 'month';
                   return (
                     <button
                       key={opt.key}
@@ -1170,21 +1286,52 @@ export default function UnshippedReceivablePage() {
                       aria-pressed={active}
                       title={opt.title}
                       onClick={() => {
-                        if (opt.key === 'range' && !customDateFrom && !customDateTo) {
-                          const wk = getCurrentWeekYmd();
-                          setCustomDateFrom(wk.fromYmd);
-                          setCustomDateTo(formatYmd(new Date()));
+                        if (opt.key === 'range') {
+                          if (!customDateFrom && !customDateTo) {
+                            const wk = getCurrentWeekYmd();
+                            setCustomDateFrom(wk.fromYmd);
+                            setCustomDateTo(formatYmd(new Date()));
+                          }
+                          setDateFilterMode('range');
+                          setDateDropdownOpen(false);
+                          setPage(1);
+                          return;
                         }
-                        setDateFilterMode(opt.key);
-                        setPage(1);
+                        if (opt.key === 'all') {
+                          setDateFilterMode('all');
+                          setDateDropdownOpen(false);
+                          setPage(1);
+                          return;
+                        }
+                        if (active) {
+                          setDateDropdownOpen((v) => !v);
+                        } else {
+                          setDateFilterMode(opt.key);
+                          setDateDropdownOpen(true);
+                          setPage(1);
+                        }
                       }}
-                      className={`rounded-md px-2 py-1 transition-colors ${
+                      className={`inline-flex items-center gap-0.5 rounded-md px-2 py-1 transition-colors ${
                         active
                           ? 'bg-white font-semibold text-[#ea580c] shadow-sm ring-1 ring-orange-200/80'
                           : 'font-medium text-gray-600 hover:text-gray-900'
                       }`}
                     >
-                      {opt.label}
+                      <span>{opt.label}</span>
+                      {hasPicker ? (
+                        <svg
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          className={`h-3 w-3 transition-transform ${
+                            active && dateDropdownOpen ? 'rotate-180 text-[#ea580c]' : 'opacity-60'
+                          }`}
+                          aria-hidden="true"
+                        >
+                          <path d="M4.5 6.5L8 10l3.5-3.5" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                      ) : null}
                     </button>
                   );
                 })}
@@ -1215,9 +1362,182 @@ export default function UnshippedReceivablePage() {
                   />
                 </div>
               ) : dateBounds ? (
-                <span className="text-[11px] font-medium tabular-nums text-gray-500">
-                  {dateBounds.label}
-                </span>
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setDateDropdownOpen((v) => !v)}
+                    aria-expanded={dateDropdownOpen}
+                    aria-haspopup="listbox"
+                    title={
+                      dateFilterMode === 'day'
+                        ? 'Bấm để chọn ngày khác'
+                        : dateFilterMode === 'week'
+                          ? 'Bấm để chọn tuần khác'
+                          : 'Bấm để chọn tháng khác'
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-orange-200 bg-orange-50/80 px-2 py-1 text-xs font-semibold tabular-nums text-[#ea580c] transition-colors hover:bg-orange-100/80"
+                  >
+                    <span>{dateBounds.label}</span>
+                    <svg
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      className={`h-3 w-3 transition-transform ${dateDropdownOpen ? 'rotate-180' : ''}`}
+                      aria-hidden="true"
+                    >
+                      <path d="M4.5 6.5L8 10l3.5-3.5" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </button>
+
+                  {dateDropdownOpen ? (
+                    <div
+                      role="listbox"
+                      aria-label={
+                        dateFilterMode === 'day'
+                          ? 'Chọn ngày'
+                          : dateFilterMode === 'week'
+                            ? 'Chọn tuần'
+                            : 'Chọn tháng'
+                      }
+                      className="absolute left-0 top-full z-30 mt-1 w-60 rounded-xl border border-gray-200 bg-white p-1.5 shadow-lg"
+                    >
+                      {dateFilterMode === 'day' ? (
+                        <>
+                          <div className="mb-1.5 flex items-center gap-1 border-b border-gray-100 pb-1.5">
+                            <input
+                              type="date"
+                              value={selectedDayYmd}
+                              onChange={(e) => {
+                                if (!e.target.value) return;
+                                setSelectedDayYmd(e.target.value);
+                                setDateDropdownOpen(false);
+                                setPage(1);
+                              }}
+                              aria-label="Chọn ngày bất kỳ trên lịch"
+                              className="min-w-0 flex-1 rounded-md border border-gray-200 bg-gray-50 px-2 py-1 text-xs text-gray-800 focus:border-[#ea580c] focus:bg-white focus:outline-none"
+                            />
+                            {selectedDayYmd !== formatYmd(new Date()) ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedDayYmd(formatYmd(new Date()));
+                                  setDateDropdownOpen(false);
+                                  setPage(1);
+                                }}
+                                className="shrink-0 rounded-md bg-orange-50 px-2 py-1 text-[11px] font-semibold text-[#ea580c] hover:bg-orange-100"
+                              >
+                                Hôm nay
+                              </button>
+                            ) : null}
+                          </div>
+                          <div className="max-h-56 space-y-0.5 overflow-y-auto">
+                            {recentDayOptions.map((opt) => {
+                              const isSel = opt.ymd === selectedDayYmd;
+                              return (
+                                <button
+                                  key={opt.ymd}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isSel}
+                                  onClick={() => {
+                                    setSelectedDayYmd(opt.ymd);
+                                    setDateDropdownOpen(false);
+                                    setPage(1);
+                                  }}
+                                  className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
+                                    isSel
+                                      ? 'bg-orange-50 font-semibold text-[#ea580c]'
+                                      : 'text-gray-700 hover:bg-gray-100'
+                                  }`}
+                                >
+                                  <span>{opt.primary}</span>
+                                  <span className="text-[11px] tabular-nums text-gray-400">{opt.secondary}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </>
+                      ) : dateFilterMode === 'week' ? (
+                        <>
+                          <div className="mb-1.5 border-b border-gray-100 pb-1.5">
+                            <label className="mb-0.5 block px-1 text-[10px] font-medium text-gray-500">
+                              Chọn ngày bất kỳ để nhảy tới tuần đó
+                            </label>
+                            <input
+                              type="date"
+                              value={selectedWeekMondayYmd}
+                              onChange={(e) => {
+                                const d = parseYmd(e.target.value);
+                                if (!d) return;
+                                setSelectedWeekMondayYmd(getWeekYmdForDate(d).fromYmd);
+                                setDateDropdownOpen(false);
+                                setPage(1);
+                              }}
+                              aria-label="Chọn ngày thuộc tuần cần xem"
+                              className="w-full rounded-md border border-gray-200 bg-gray-50 px-2 py-1 text-xs text-gray-800 focus:border-[#ea580c] focus:bg-white focus:outline-none"
+                            />
+                          </div>
+                          <div className="max-h-56 space-y-0.5 overflow-y-auto">
+                            {recentWeekOptions.map((opt) => {
+                              const isSel = opt.mondayYmd === selectedWeekMondayYmd;
+                              return (
+                                <button
+                                  key={opt.mondayYmd}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isSel}
+                                  onClick={() => {
+                                    setSelectedWeekMondayYmd(opt.mondayYmd);
+                                    setDateDropdownOpen(false);
+                                    setPage(1);
+                                  }}
+                                  className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
+                                    isSel
+                                      ? 'bg-orange-50 font-semibold text-[#ea580c]'
+                                      : 'text-gray-700 hover:bg-gray-100'
+                                  }`}
+                                >
+                                  <span>{opt.primary}</span>
+                                  <span className="text-[11px] tabular-nums text-gray-500">{opt.secondary}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="max-h-56 space-y-0.5 overflow-y-auto">
+                          {recentMonthOptions.map((opt) => {
+                            const isSel = opt.ym === selectedMonthYm;
+                            return (
+                              <button
+                                key={opt.ym}
+                                type="button"
+                                role="option"
+                                aria-selected={isSel}
+                                onClick={() => {
+                                  setSelectedMonthYm(opt.ym);
+                                  setDateDropdownOpen(false);
+                                  setPage(1);
+                                }}
+                                className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
+                                  isSel
+                                    ? 'bg-orange-50 font-semibold text-[#ea580c]'
+                                    : 'text-gray-700 hover:bg-gray-100'
+                                }`}
+                              >
+                                <span>{opt.primary}</span>
+                                {opt.secondary ? (
+                                  <span className="text-[11px] tabular-nums text-gray-400">{opt.secondary}</span>
+                                ) : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
               ) : null}
             </div>
 
@@ -1442,7 +1762,17 @@ export default function UnshippedReceivablePage() {
               onTagsChanged={refreshTags}
               onOpenOrder={(order) => setDetailOrder(order)}
               onChanged={(next) => {
-                setOrders((prev) => prev.map((row) => (row.id === next.id ? { ...row, ...next } : row)));
+                setOrders((prev) =>
+                  prev.map((row) =>
+                    row.id === next.id
+                      ? {
+                          ...row,
+                          ...next,
+                          external_source_name: next.external_source_name ?? row.external_source_name,
+                        }
+                      : row
+                  )
+                );
                 refreshCounts();
               }}
               onCopied={(msg) => notify('ok', msg)}

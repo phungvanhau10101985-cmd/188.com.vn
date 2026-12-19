@@ -656,6 +656,9 @@ def admin_purchase_export_excel(
     except purchase_flow.PurchaseFlowError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    from app.services.order_sla import enrich_admin_orders_external_source
+
+    enrich_admin_orders_external_source(db, items)
     xlsx_bytes = purchase_flow.export_purchase_orders_excel(items)
     raw_slug = purchase_stage or preset or ("tag" if tag else "tat_ca")
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(raw_slug)).strip("_")[:40] or "don_hang"
@@ -734,6 +737,10 @@ def admin_set_order_tags(
         status = 404 if "Không tìm thấy" in str(exc) else 400
         raise HTTPException(status_code=status, detail=str(exc)) from exc
     order = crud.order.get_order(db, order_id=order_id)
+    if order:
+        from app.services.order_sla import enrich_admin_orders_external_source
+
+        enrich_admin_orders_external_source(db, [order])
     if order and order.external_source_id and order.external_ref:
         from app.services import partner_fulfillment_export as partner_sync_svc
 
@@ -765,6 +772,10 @@ def admin_update_order_packing(
         status = 404 if "Không tìm thấy" in str(exc) else 400
         raise HTTPException(status_code=status, detail=str(exc)) from exc
     order = crud.order.get_order(db, order_id=order_id)
+    if order:
+        from app.services.order_sla import enrich_admin_orders_external_source
+
+        enrich_admin_orders_external_source(db, [order])
     if order and order.external_source_id and order.external_ref:
         from app.services import partner_fulfillment_export as partner_sync_svc
 
@@ -872,7 +883,10 @@ def admin_update_items_purchase(
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     order_ids = sorted({it.order_id for it in items})
-    orders_out = [crud.order.get_order(db, order_id=oid) for oid in order_ids]
+    orders_out = [o for o in (crud.order.get_order(db, order_id=oid) for oid in order_ids) if o is not None]
+    from app.services.order_sla import enrich_admin_orders_external_source
+
+    enrich_admin_orders_external_source(db, orders_out)
     ext_ids = [o.id for o in orders_out if o and o.external_source_id and o.external_ref]
     if ext_ids:
         from app.services import partner_fulfillment_export as partner_sync_svc
@@ -1219,6 +1233,9 @@ def admin_lookup_order_by_code(
     order = crud.order.get_order_by_code(db, code)
     if not order:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy đơn {code} trên 188.com.vn")
+    from app.services.order_sla import enrich_admin_orders_external_source
+
+    enrich_admin_orders_external_source(db, [order])
     return order
 
 
@@ -2067,6 +2084,9 @@ def admin_update_order(
         from app.services import partner_fulfillment_export as partner_sync_svc
 
         partner_sync_svc.enqueue_partner_fulfillment_push([order.id])
+    from app.services.order_sla import enrich_admin_orders_external_source
+
+    enrich_admin_orders_external_source(db, [order])
     return order
 
 @router.post("/admin/{order_id}/confirm-deposit", response_model=schemas.AdminOrderDepositConfirmOut)

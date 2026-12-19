@@ -7,10 +7,39 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
+from app.models.external_order_source import ExternalOrderSource
 from app.models.order import Order, OrderStatus
 from app.models.order_shipment import OrderShipmentEvent
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+
+
+def enrich_admin_orders_external_source(db: Session, orders: list[Order]) -> None:
+    """Gắn tên shop đối tác (vd `gudo.vn`) từ ExternalOrderSource lên từng Order để hiển thị thay nhãn `NanoAI`."""
+    if not orders:
+        return
+    source_ids = sorted({o.external_source_id for o in orders if o and o.external_source_id})
+    label_by_id: dict[int, str] = {}
+    if source_ids:
+        rows = (
+            db.query(
+                ExternalOrderSource.id,
+                ExternalOrderSource.shop_name,
+                ExternalOrderSource.name,
+            )
+            .filter(ExternalOrderSource.id.in_(source_ids))
+            .all()
+        )
+        for sid, shop_name, name in rows:
+            label = (shop_name or name or "").strip()
+            if label:
+                label_by_id[sid] = label
+    for order in orders:
+        if order is None:
+            continue
+        order.external_source_name = (
+            label_by_id.get(order.external_source_id) if order.external_source_id else None
+        )
 
 
 def business_hours_between(start: datetime, end: datetime) -> float:
@@ -38,6 +67,7 @@ def business_hours_between(start: datetime, end: datetime) -> float:
 def enrich_admin_orders_sla(db: Session, orders: list[Order]) -> None:
     if not orders:
         return
+    enrich_admin_orders_external_source(db, orders)
     now = datetime.now(timezone.utc)
     events = (
         db.query(OrderShipmentEvent)

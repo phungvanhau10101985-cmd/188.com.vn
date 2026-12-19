@@ -509,8 +509,11 @@ export interface AdminOrder {
   deposit_exception_note?: string | null;
   fulfillment_needs_review?: boolean;
   sla_warnings?: string[];
-  /** Kênh tạo đơn: web (rỗng/null) | zalo | facebook | other (đơn ngoài admin nhập tay) */
+  /** Kênh tạo đơn: web (rỗng/null) | zalo | facebook | other (đơn ngoài admin nhập tay) | nanoai (đồng bộ đối tác) */
   order_channel?: string | null;
+  /** ID & tên shop nguồn khi đơn đồng bộ từ đối tác (vd `gudo.vn`) — ưu tiên hiển thị thay nhãn `NanoAI`. */
+  external_source_id?: number | null;
+  external_source_name?: string | null;
   /** Tag admin gắn cho đơn (theo dõi nội bộ). */
   admin_tags?: string[];
   /** Trọng lượng đóng gói (gram) do người đóng nhập. */

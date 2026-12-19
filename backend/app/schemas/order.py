@@ -211,6 +211,8 @@ class AdminOrderResponse(OrderResponse):
     processed_by: Optional[int]
     admin_notes: Optional[str]
     order_channel: Optional[str] = "web"
+    external_source_id: Optional[int] = None
+    external_source_name: Optional[str] = None
     admin_tags: List[str] = Field(default_factory=list)
     shipping_weight_grams: Optional[int] = None
     auto_weight_grams: Optional[int] = None

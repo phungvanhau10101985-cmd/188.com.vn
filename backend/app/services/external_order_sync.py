@@ -253,6 +253,108 @@ def _shipped(order: Order) -> bool:
     return bool(order.shipped_at or (order.tracking_number or "").strip())
 
 
+def _backfill_item_metadata(order: Order, remote_items: List[Dict[str, Any]]) -> bool:
+    """Bổ sung các trường metadata còn trống (Shop TQ, link gốc, ảnh, tên ngắn EMS, KL)
+    từ dữ liệu shop nguồn sang OrderItem đã đồng bộ trước đó mà không đụng mã đặt TQ / mã VC."""
+    local_items = list(order.items or [])
+    if not local_items or not remote_items:
+        return False
+
+    def _norm(v: Any) -> str:
+        return ("" if v is None else str(v)).strip().lower()
+
+    def _sku_norm(v: Any) -> str:
+        return _norm(external_order_svc.sku_base(str(v or "")))
+
+    available = set(range(len(remote_items)))
+    matched: List[tuple[OrderItem, Dict[str, Any]]] = []
+    unmatched_local: List[tuple[int, OrderItem]] = []
+
+    # 1) Khớp chính xác theo (tên, màu, size)
+    for idx, it in enumerate(local_items):
+        lkey = (_norm(it.product_name), _norm(it.selected_color or it.selected_color_name), _norm(it.selected_size))
+        found = None
+        for r_idx in sorted(available):
+            r = remote_items[r_idx]
+            rkey = (_norm(r.get("product_name")), _norm(r.get("color")), _norm(r.get("size")))
+            if lkey == rkey:
+                found = r_idx
+                break
+        if found is not None:
+            available.remove(found)
+            matched.append((it, remote_items[found]))
+        else:
+            unmatched_local.append((idx, it))
+
+    # 2) Khớp theo SKU (+ màu/size nếu có)
+    still_unmatched: List[tuple[int, OrderItem]] = []
+    for idx, it in unmatched_local:
+        l_sku = _sku_norm(it.product_sku_snapshot or (it.product.code if it.product else ""))
+        l_color = _norm(it.selected_color or it.selected_color_name)
+        l_size = _norm(it.selected_size)
+        found = None
+        if l_sku:
+            for r_idx in sorted(available):
+                r = remote_items[r_idx]
+                if _sku_norm(r.get("sku")) == l_sku and _norm(r.get("color")) == l_color and _norm(r.get("size")) == l_size:
+                    found = r_idx
+                    break
+            if found is None:
+                for r_idx in sorted(available):
+                    r = remote_items[r_idx]
+                    if _sku_norm(r.get("sku")) == l_sku:
+                        found = r_idx
+                        break
+        if found is not None:
+            available.remove(found)
+            matched.append((it, remote_items[found]))
+        else:
+            still_unmatched.append((idx, it))
+
+    # 3) Khớp theo vị trí khi số dòng trùng nhau (vd 1-1)
+    if len(local_items) == len(remote_items):
+        for idx, it in still_unmatched:
+            if idx in available:
+                available.remove(idx)
+                matched.append((it, remote_items[idx]))
+
+    updated = False
+    for it, raw in matched:
+        shop_cn = (raw.get("shop_name_chinese") or "").strip()[:255]
+        if shop_cn and not (it.shop_name_chinese_snapshot or "").strip():
+            it.shop_name_chinese_snapshot = shop_cn
+            updated = True
+
+        url = (raw.get("source_url") or "").strip()[:1000]
+        if url and not (it.source_url or "").strip():
+            it.source_url = url
+            if not (it.source_platform or "").strip():
+                it.source_platform = external_order_svc.detect_source_platform(url)
+            updated = True
+
+        img = (raw.get("image") or "").strip()[:500]
+        if img and not (it.product_image or "").strip():
+            it.product_image = img
+            updated = True
+
+        short_ems = (raw.get("short_ems_name") or "").strip()[:200]
+        if short_ems and not (it.short_ems_name_snapshot or "").strip():
+            it.short_ems_name_snapshot = short_ems
+            updated = True
+
+        weight = external_order_svc._parse_weight_grams(raw.get("weight_grams"))
+        if weight and not it.weight_grams_snapshot:
+            it.weight_grams_snapshot = weight
+            updated = True
+
+        sku_snap = external_order_svc.sku_base(raw.get("sku") or "")
+        if sku_snap and not (it.product_sku_snapshot or "").strip() and it.product_id is None:
+            it.product_sku_snapshot = sku_snap[:100]
+            updated = True
+
+    return updated
+
+
 def _status_val(order: Order) -> str:
     return str(getattr(order.status, "value", order.status) or "")
 
@@ -292,9 +394,9 @@ def upsert_remote_order(db: Session, source: ExternalOrderSource, row: Dict[str,
         ship = max(Decimal("0"), _money(row.get("shipping_fee")))
         discount = min(max(Decimal("0"), _money(row.get("discount_amount"))), subtotal + ship)
         total = subtotal + ship - discount
-        shop = source.shop_name or source.name or "NanoAI"
+        shop = source.shop_name or source.name or "Shop ngoài"
         header = (
-            f"[Đơn NanoAI · {shop}] Mã bên shop: {code} — đồng bộ tự động lúc "
+            f"[Đơn {shop}] Mã bên shop: {code} — đồng bộ tự động lúc "
             f"{datetime.now().strftime('%d/%m/%Y %H:%M')}"
         )
         order = external_order_svc.create_external_order(
@@ -328,7 +430,8 @@ def upsert_remote_order(db: Session, source: ExternalOrderSource, row: Dict[str,
             raise OrderSourceError(f"Đơn {code}: shop báo huỷ nhưng 188 đã gửi ({order.order_code})")
         now = datetime.now(timezone.utc)
         order.status = OrderStatus.CANCELLED
-        order.cancelled_reason = f"Shop NanoAI huỷ đơn {code}"
+        shop_label = source.shop_name or source.name or "Shop ngoài"
+        order.cancelled_reason = f"{shop_label} huỷ đơn {code}"
         order.cancelled_at = now
         order.updated_at = now
         return "cancelled"
@@ -402,6 +505,8 @@ def upsert_remote_order(db: Session, source: ExternalOrderSource, row: Dict[str,
             )
         order.subtotal = subtotal
         order.total_amount = (subtotal + _money(order.shipping_fee) - _money(order.discount_amount)).quantize(Decimal("0.01"))
+        changed = True
+    elif items and _backfill_item_metadata(order, items):
         changed = True
 
     total = _money(order.total_amount)

@@ -77,9 +77,10 @@ def _row(oid="u-1", status="deposit_paid", paid=300000, items=None, **extra):
 
 
 class FakePortal:
-    def __init__(self, pages, server_time="2026-12-17T09:00:00Z"):
+    def __init__(self, pages, server_time="2026-12-17T09:00:00Z", shop_name="Shop Test"):
         self.pages = pages
         self.server_time = server_time
+        self.shop_name = shop_name
         self.calls = []
 
     def __call__(self, url):
@@ -91,7 +92,7 @@ class FakePortal:
             "contract": "deposited-orders-export",
             "version": 1,
             "server_time": self.server_time,
-            "shop": {"id": "p1", "name": "Shop Test"},
+            "shop": {"id": "p1", "name": self.shop_name},
             "pagination": {"page": page, "limit": 100, "total_records": 0, "total_pages": len(self.pages)},
             "data": self.pages[page - 1],
         }
@@ -266,3 +267,79 @@ def test_resync_repairs_legacy_created_at_stamped_after_deposit(db):
     assert stats["updated"] == 1
     db.refresh(o)
     assert o.created_at.strftime("%Y-%m-%dT%H:%M:%S") == "2026-12-16T03:10:00"
+
+
+def test_resync_backfills_missing_shop_name_chinese_without_touching_tq_order(db, monkeypatch):
+    from app.services import external_order as ext_svc
+
+    monkeypatch.setattr(ext_svc, "lookup_gudo_product_for_sku", lambda sku: None)
+    src = _source(db)
+    initial_item = {
+        "id": "l-1",
+        "sku": "Cz6776",
+        "name": "Giày cao cổ nam da bò",
+        "image": "",
+        "color": "Màu trắng",
+        "size": "40",
+        "quantity": 1,
+        "unit_price": 1280000,
+        "total_price": 1280000,
+        "source_url": "https://detail.1688.com/offer/1.html",
+        "shop_name_chinese": "",
+    }
+    sync.sync_source(db, src, fetch=FakePortal([[_row("u-g1", items=[initial_item])]]))
+    o = db.query(Order).filter(Order.external_ref == "u-g1").one()
+    assert o.items[0].shop_name_chinese_snapshot is None
+    assert o.items[0].product_image is None
+
+    # Đã bắt đầu đặt hàng TQ (có mã đơn TQ) — resync vẫn phải bổ sung Shop TQ & ảnh còn trống mà không xoá mã đơn TQ.
+    o.items[0].tq_order_no = "TQ-888"
+    db.commit()
+
+    enriched_item = {
+        **initial_item,
+        "image": "https://gudo-vn-3f93.b-cdn.net/localized-images/Cz6776.jpg?width=640&quality=68",
+        "shop_name_chinese": "广州喵吗时装有限公司",
+    }
+    stats = sync.sync_source(db, src, full=True, fetch=FakePortal([[_row("u-g1", items=[enriched_item])]]))
+    assert stats["updated"] == 1
+    db.refresh(o)
+    it = o.items[0]
+    assert it.shop_name_chinese_snapshot == "广州喵吗时装有限公司"
+    assert it.shop_name_chinese == "广州喵吗时装有限公司"
+    assert it.product_image == "https://gudo-vn-3f93.b-cdn.net/localized-images/Cz6776.jpg?width=640&quality=68"
+    assert it.tq_order_no == "TQ-888"
+
+
+def test_external_source_name_enriched_for_admin_and_excel_export(db):
+    from io import BytesIO
+    import openpyxl
+
+    from app.schemas.order import AdminOrderResponse
+    from app.services.order_sla import enrich_admin_orders_sla
+    from app.services.purchase_flow import export_purchase_orders_excel
+
+    src = ExternalOrderSource(
+        name="Gudo.vn",
+        shop_name="gudo.vn",
+        kind="nanoai",
+        url=URL,
+        enabled=True,
+    )
+    db.add(src)
+    db.commit()
+
+    sync.sync_source(db, src, fetch=FakePortal([[_row("u-g2")]], shop_name="gudo.vn"))
+    o = db.query(Order).filter(Order.external_ref == "u-g2").one()
+    enrich_admin_orders_sla(db, [o])
+
+    assert getattr(o, "external_source_name", None) == "gudo.vn"
+    dto = AdminOrderResponse.model_validate(o)
+    assert dto.external_source_id == src.id
+    assert dto.external_source_name == "gudo.vn"
+
+    xlsx_bytes = export_purchase_orders_excel([o])
+    wb = openpyxl.load_workbook(BytesIO(xlsx_bytes))
+    ws = wb.active
+    # Cột 3 là «Kênh»
+    assert ws.cell(row=2, column=3).value == "gudo.vn"

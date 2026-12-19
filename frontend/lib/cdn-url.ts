@@ -1,15 +1,29 @@
-import { getCdnPublicBase } from '@/lib/site-config';
+import { CDN_PUBLIC_FALLBACK, getCdnPublicBase } from '@/lib/site-config';
 
-const BUNNY_LEGACY_HOST_SUFFIX = '.b-cdn.net';
+const OWN_LEGACY_BUNNY_HOSTS: ReadonlySet<string> = (() => {
+  const hosts = new Set<string>(['188comvn.b-cdn.net']);
+  try {
+    const h = new URL(CDN_PUBLIC_FALLBACK).hostname.trim().toLowerCase();
+    if (h.endsWith('.b-cdn.net')) hosts.add(h);
+  } catch {
+    // ignore malformed fallback
+  }
+  return hosts;
+})();
 
-/** Host Pull Zone mặc định cũ — một số ISP VN không phân giải được *.b-cdn.net. */
+/**
+ * Host Pull Zone mặc định cũ CỦA RIÊNG 188.com.vn — một số ISP VN không phân giải được *.b-cdn.net.
+ * Chỉ rewrite host thuộc Pull Zone 188 (vd `188comvn.b-cdn.net`), KHÔNG đụng `*.b-cdn.net` của shop đối tác
+ * (vd `gudo-vn-*.b-cdn.net`) vì `/cdn-media` trên 188 chỉ proxy về Pull Zone của 188.
+ */
 export function isLegacyBunnyCdnHost(hostname: string): boolean {
-  return (hostname || '').trim().toLowerCase().endsWith(BUNNY_LEGACY_HOST_SUFFIX);
+  return OWN_LEGACY_BUNNY_HOSTS.has((hostname || '').trim().toLowerCase());
 }
 
 /**
- * URL ảnh lưu trong DB/HTML trỏ `*.b-cdn.net` → base CDN hiện tại (vd. `https://cdn.188.com.vn`).
- * Khách không cần đổi DNS; chỉ cần deploy `NEXT_PUBLIC_CDN_URL` trỏ domain khách truy cập được.
+ * URL ảnh lưu trong DB/HTML trỏ Pull Zone cũ của 188 (`188comvn.b-cdn.net`) → base CDN hiện tại
+ * (vd. `https://188.com.vn/cdn-media` hoặc `https://cdn.188.com.vn`).
+ * Không rewrite host `*.b-cdn.net` của shop khác (vd Gudo.vn).
  */
 export function rewriteLegacyBunnyCdnUrl(raw: string): string {
   const s = (raw || '').trim();

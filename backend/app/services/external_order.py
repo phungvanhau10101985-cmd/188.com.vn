@@ -352,13 +352,14 @@ def create_external_order(
         raw_name = (raw.get("product_name") or "").strip()
         raw_url = (raw.get("source_url") or "").strip()
         raw_image = (raw.get("image") or "").strip()
+        raw_shop_cn = (raw.get("shop_name_chinese") or "").strip()
         raw_unit = _money(raw.get("unit_price"))
         gudo_product: Optional[Dict[str, Any]] = None
         if (
             product is None
             and code_raw
             and is_gudo_sku_candidate(code_raw)
-            and (not raw_name or raw_unit <= 0 or not raw_url or not raw_image)
+            and (not raw_name or raw_unit <= 0 or not raw_url or not raw_image or not raw_shop_cn)
         ):
             gudo_product = lookup_gudo_product_for_sku(code_raw)
 

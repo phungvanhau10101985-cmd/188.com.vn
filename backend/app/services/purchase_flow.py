@@ -673,7 +673,10 @@ def export_purchase_orders_excel(orders: Sequence[Order]) -> bytes:
     stt = 0
     for order in orders:
         items = list(order.items or [])
-        channel = _EXPORT_CHANNEL_LABELS.get((order.order_channel or "web").strip().lower(), "Web")
+        channel = (
+            (getattr(order, "external_source_name", None) or "").strip()
+            or _EXPORT_CHANNEL_LABELS.get((order.order_channel or "web").strip().lower(), "Web")
+        )
         route = "TQ" if (order.fulfillment_source or "").lower() == "china" else "VN"
         dt_str = _fmt_dt(order.deposit_paid_at or order.created_at)
         tags_str = ", ".join(tags_from_db(order.admin_tags))
