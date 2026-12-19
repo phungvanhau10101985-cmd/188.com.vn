@@ -57,7 +57,7 @@ function buildRecipientName(customerName: string, orderCodes: string[]): string 
 }
 
 function activeItemsOf(order: AdminOrder) {
-  return (order.items || []).filter((it) => !['out_of_stock', 'cancelled'].includes(it.purchase_status || ''));
+  return (order.items || []).filter((it) => !['out_of_stock', 'defect', 'cancelled'].includes(it.purchase_status || ''));
 }
 
 function buildProductSummary(orders: AdminOrder[]): string {
@@ -140,12 +140,14 @@ type Props = {
   orders: AdminOrder[];
   /** Nhãn nguồn danh sách gửi (VD: «2 đơn Đang đóng hàng» hoặc «3 đơn đã chọn»). */
   sourceLabel?: string;
+  /** Các đơn bị chặn vì chưa đóng gói đủ sản phẩm. */
+  skippedWarnings?: string[];
   onClose: () => void;
   onDispatched: (result: EmsDispatchResult) => void;
 };
 
 /** Modal xác nhận gửi hàng EMS — hỗ trợ ghép đơn, sửa trọng lượng/COD/tên SP trước khi đồng bộ sang Vận chuyển EMS. */
-export default function EmsDispatchModal({ open, orders, sourceLabel, onClose, onDispatched }: Props) {
+export default function EmsDispatchModal({ open, orders, sourceLabel, skippedWarnings, onClose, onDispatched }: Props) {
   const [dispatchDate, setDispatchDate] = useState<string>(todayYmd);
   const [parcels, setParcels] = useState<ParcelDraft[]>([]);
   const [mergeSelected, setMergeSelected] = useState<Set<string>>(new Set());
@@ -349,6 +351,17 @@ export default function EmsDispatchModal({ open, orders, sourceLabel, onClose, o
         {error ? (
           <div className="mx-4 mt-2 shrink-0 rounded-md border border-red-200 bg-red-50 px-3 py-1.5 text-xs text-red-700" role="alert">
             {error}
+          </div>
+        ) : null}
+
+        {skippedWarnings && skippedWarnings.length > 0 ? (
+          <div className="mx-4 mt-2 shrink-0 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900" role="status">
+            <p className="font-semibold">Đã chặn {skippedWarnings.length} đơn chưa đóng đủ sản phẩm (chưa đưa vào gói gửi):</p>
+            <ul className="mt-1 list-disc space-y-0.5 pl-4">
+              {skippedWarnings.map((msg, i) => (
+                <li key={i}>{msg}</li>
+              ))}
+            </ul>
           </div>
         ) : null}
 

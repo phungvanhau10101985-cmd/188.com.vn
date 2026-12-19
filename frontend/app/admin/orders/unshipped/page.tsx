@@ -404,6 +404,7 @@ export default function UnshippedReceivablePage() {
   const [dispatchOpen, setDispatchOpen] = useState(false);
   const [dispatchOrders, setDispatchOrders] = useState<AdminOrder[]>([]);
   const [dispatchSourceLabel, setDispatchSourceLabel] = useState<string>('');
+  const [dispatchSkippedWarnings, setDispatchSkippedWarnings] = useState<string[]>([]);
   const [dispatchLoading, setDispatchLoading] = useState(false);
   const [dispatchDates, setDispatchDates] = useState<EmsDispatchDateGroup[]>([]);
   const [selectedDispatchDate, setSelectedDispatchDate] = useState<string>('');
@@ -412,6 +413,7 @@ export default function UnshippedReceivablePage() {
   const [lastDispatch, setLastDispatch] = useState<EmsDispatchResult | null>(null);
   const loadSeqRef = useRef(0);
   const lastSearchSyncRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
   const dateFilterRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -525,8 +527,14 @@ export default function UnshippedReceivablePage() {
   }, [refreshCounts, refreshTags, refreshDispatchBatches]);
 
   const notify = (type: 'ok' | 'err', msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast({ type, msg });
-    window.setTimeout(() => setToast(null), 3000);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, type === 'err' ? 7000 : 3000);
   };
 
   const load = useCallback(async () => {
@@ -673,11 +681,55 @@ export default function UnshippedReceivablePage() {
   const packingTagCount =
     tagUsage.find((t) => t.tag.trim().toLowerCase() === 'đang đóng hàng')?.count ?? 0;
 
+  const getOrderIncompletePackingMessage = (order: AdminOrder): string | null => {
+    const allItems = order.items || [];
+    if (allItems.length === 0) return null;
+    const active = allItems.filter(
+      (it) => !['out_of_stock', 'defect', 'cancelled'].includes(it.purchase_status || ''),
+    );
+    if (active.length === 0) {
+      return `Đơn ${order.order_code} không còn sản phẩm hợp lệ để gửi (tất cả đã hết hàng/huỷ).`;
+    }
+    const packed = active.filter((it) => Boolean(it.packing_at));
+    const unpacked = active.filter((it) => !it.packing_at);
+    if ((active.length > 1 && unpacked.length > 0) || (packed.length > 0 && unpacked.length > 0)) {
+      const missingNames = unpacked
+        .slice(0, 3)
+        .map((it) => (it.product_name || it.product_sku || `SP #${it.id}`).slice(0, 40))
+        .join(', ');
+      const extra = unpacked.length > 3 ? ` (+${unpacked.length - 3} SP)` : '';
+      return `Không gửi được đơn ${order.order_code}: mới đóng ${packed.length}/${active.length} sản phẩm (chưa đóng: ${missingNames}${extra}). Hãy đánh dấu «8 Đang đóng hàng» hoặc «4 Hết hàng» cho sản phẩm còn lại.`;
+    }
+    return null;
+  };
+
+  const openDispatchWithValidation = (candidates: AdminOrder[], labelPrefix: string) => {
+    const ready: AdminOrder[] = [];
+    const blocked: string[] = [];
+    for (const o of candidates) {
+      const msg = getOrderIncompletePackingMessage(o);
+      if (msg) blocked.push(msg);
+      else ready.push(o);
+    }
+    if (ready.length === 0) {
+      notify(
+        'err',
+        blocked[0] || 'Chưa có đơn nào đủ điều kiện đóng gói để gửi EMS',
+      );
+      return;
+    }
+    if (blocked.length > 0) {
+      notify('err', blocked[0]);
+    }
+    setDispatchOrders(ready);
+    setDispatchSkippedWarnings(blocked);
+    setDispatchSourceLabel(`${ready.length} ${labelPrefix}`);
+    setDispatchOpen(true);
+  };
+
   const handleOpenDispatch = async () => {
     if (selectedOrdersList.length > 0) {
-      setDispatchOrders(selectedOrdersList);
-      setDispatchSourceLabel(`${selectedOrdersList.length} đơn đã tích chọn`);
-      setDispatchOpen(true);
+      openDispatchWithValidation(selectedOrdersList, 'đơn đã tích chọn');
       return;
     }
     setDispatchLoading(true);
@@ -685,6 +737,7 @@ export default function UnshippedReceivablePage() {
       const first = await adminOrderAPI.getAllOrders({
         preset: 'awaiting_ship',
         tag: 'Đang đóng hàng',
+        include_external_synced: true,
         skip: 0,
         limit: 200,
       });
@@ -694,6 +747,7 @@ export default function UnshippedReceivablePage() {
         const next = await adminOrderAPI.getAllOrders({
           preset: 'awaiting_ship',
           tag: 'Đang đóng hàng',
+          include_external_synced: true,
           skip: items.length,
           limit: 200,
         });
@@ -704,9 +758,7 @@ export default function UnshippedReceivablePage() {
         notify('err', 'Chưa có đơn nào đang gắn tag «Đang đóng hàng» (hoặc tích chọn đơn để gửi EMS)');
         return;
       }
-      setDispatchOrders(items);
-      setDispatchSourceLabel(`${items.length} đơn «Đang đóng hàng»`);
-      setDispatchOpen(true);
+      openDispatchWithValidation(items, 'đơn «Đang đóng hàng»');
     } catch (err: unknown) {
       notify('err', err instanceof Error ? err.message : 'Không tải được danh sách đơn đang đóng hàng');
     } finally {
@@ -806,10 +858,15 @@ export default function UnshippedReceivablePage() {
         open={dispatchOpen}
         orders={dispatchOrders}
         sourceLabel={dispatchSourceLabel}
-        onClose={() => setDispatchOpen(false)}
+        skippedWarnings={dispatchSkippedWarnings}
+        onClose={() => {
+          setDispatchOpen(false);
+          setDispatchSkippedWarnings([]);
+        }}
         onDispatched={(res) => {
           setDispatchOpen(false);
           setDispatchOrders([]);
+          setDispatchSkippedWarnings([]);
           setSelectedOrderIds(new Set());
           setLastDispatch(res);
           const skippedMsg =

@@ -243,6 +243,9 @@ class EmsShippingImportRowResponse(BaseModel):
     sync_message: str
     ems_error: Optional[str] = None
     cod_amount: Optional[int] = None
+    cod_original_amount: Optional[int] = None
+    cod_edited_at: Optional[str] = None
+    cod_edit_note: Optional[str] = None
     cod_paid_amount: Optional[int] = None
     cod_paid_date: Optional[str] = None
     cod_settlement_status: Optional[str] = None

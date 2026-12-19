@@ -184,6 +184,7 @@ class OrderItem(Base):
     purchase_status = Column(String(20), nullable=True)
     purchased_at = Column(DateTime(timezone=True), nullable=True)
     received_at = Column(DateTime(timezone=True), nullable=True, index=True)  # Đã về kho VN
+    packing_at = Column(DateTime(timezone=True), nullable=True)  # Đang đóng gói dòng sản phẩm này
     is_warehouse_item = Column(Boolean, nullable=False, default=False)
 
     # Tồn kho thanh lý: giữ khi đã cọc, trừ khi giao thành công
@@ -217,12 +218,12 @@ class OrderItem(Base):
 
     @property
     def shop_name_chinese(self):
-        """Tên shop Trung Quốc của sản phẩm (ưu tiên DB 188, fallback snapshot từ nguồn ngoài)."""
-        val = (self.product.shop_name_chinese or "").strip() if self.product else ""
-        if val:
-            return val
+        """Tên shop Trung Quốc của sản phẩm (ưu tiên snapshot nhập tay / đối tác, fallback DB 188)."""
         snap = (self.shop_name_chinese_snapshot or "").strip()
-        return snap or None
+        if snap:
+            return snap
+        val = (self.product.shop_name_chinese or "").strip() if self.product else ""
+        return val or None
 
     @property
     def short_ems_name(self):

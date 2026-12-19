@@ -325,6 +325,8 @@ def get_shipping_operations_stats(db: Session) -> dict[str, Any]:
     cod_pending_unpaid_total = 0
     cod_manual_confirmed_count = 0
     cod_manual_confirmed_total = 0
+    cod_edited_count = 0
+    cod_edited_total = 0
     total_cod_sum = 0
     total_cod_amount = 0
     delivery_cod_totals: dict[DeliveryBucket, int] = {
@@ -346,6 +348,10 @@ def get_shipping_operations_stats(db: Session) -> dict[str, Any]:
         delivery_cod_totals[delivery] += cod_amt
         if _has_cod(record):
             total_cod_amount += cod_amt
+
+        if getattr(record, "cod_edited_at", None) is not None:
+            cod_edited_count += 1
+            cod_edited_total += cod_amt
 
         if record.order_id is not None:
             shop_linked_count += 1
@@ -407,6 +413,8 @@ def get_shipping_operations_stats(db: Session) -> dict[str, Any]:
         "cod_paid_count": cod_counts["paid"],
         "cod_manual_confirmed_count": cod_manual_confirmed_count,
         "cod_manual_confirmed_total": cod_manual_confirmed_total,
+        "cod_edited_count": cod_edited_count,
+        "cod_edited_total": cod_edited_total,
         "cod_returned_unpaid_count": cod_counts["returned_unpaid"],
         "cod_pending_unpaid_count": cod_counts["pending_unpaid"],
         "cod_in_transit_unpaid_total": cod_in_transit_unpaid_total,
@@ -851,6 +859,7 @@ _OPS_BUCKET_LABELS: dict[str, str] = {
     "cod_delivered_unpaid": "Giao OK · EMS chưa trả COD cho shop",
     "cod_paid": "COD EMS đã trả shop",
     "cod_manual_confirmed": "Đơn duyệt thủ công đã trả COD",
+    "cod_edited": "Đơn sửa COD",
     "cod_received_in_period": "COD nhận trong kỳ",
     "cod_returned_unpaid": "COD hoàn · chưa trả",
     "cod_pending_unpaid": "COD chưa rõ trạng thái",
@@ -889,6 +898,8 @@ def _matches_ops_bucket(record: EmsShippingRecord, bucket: str) -> bool:
         return cod_bucket == "paid"
     if bucket == "cod_manual_confirmed":
         return getattr(record, "cod_manual_confirmed_at", None) is not None
+    if bucket == "cod_edited":
+        return getattr(record, "cod_edited_at", None) is not None
     if bucket == "cod_received_in_period":
         return _is_cod_paid(record) and _record_cod_paid_date(record) is not None
     if bucket == "cod_returned_unpaid":
@@ -1138,6 +1149,82 @@ def list_operations_bucket_records(
         },
         "rows": rows,
     }
+
+
+def edit_ems_record_cod(
+    db: Session,
+    record_id: int,
+    *,
+    cod_amount: int,
+    note: str = "",
+    admin_id: int | None = None,
+) -> dict[str, Any]:
+    """Sửa số tiền COD sau khi đơn đã ấn gửi EMS, đồng bộ ngược sang đơn shop & gắn tag «Sửa COD»."""
+    from decimal import Decimal
+    from sqlalchemy import or_ as sa_or
+    from app.services.ems_shipment_import import _enrich_row_from_live_order, _record_to_dict
+    from app.services.purchase_flow import COD_EDITED_TAG_KEY, COD_EDITED_TAG_NAME, tags_from_db, tags_to_db
+
+    record = db.query(EmsShippingRecord).filter(EmsShippingRecord.id == int(record_id)).first()
+    if record is None:
+        raise ValueError("Không tìm thấy vận đơn EMS")
+    new_cod = int(cod_amount)
+    if new_cod < 0:
+        raise ValueError("Số tiền COD phải >= 0")
+
+    old_cod = int(record.cod_amount or 0)
+    if getattr(record, "cod_original_amount", None) is None:
+        record.cod_original_amount = old_cod
+    now = datetime.now(timezone.utc)
+    clean_note = (note or "").strip()[:500] or None
+    record.cod_amount = new_cod
+    record.cod_edited_at = now
+    record.cod_edited_by_admin_id = admin_id
+    record.cod_edit_note = clean_note
+
+    # Tìm toàn bộ đơn shop gắn với vận đơn này (đơn lẻ hoặc đơn ghép chung mã H...)
+    match_clauses = []
+    if record.order_id is not None:
+        match_clauses.append(Order.id == record.order_id)
+    if (record.order_code or "").strip():
+        match_clauses.append(func.upper(Order.order_code) == record.order_code.strip().upper())
+    if (record.reference_code or "").strip():
+        match_clauses.append(func.upper(func.coalesce(Order.tracking_number, "")) == record.reference_code.strip().upper())
+
+    linked_orders: list[Order] = []
+    if match_clauses:
+        linked_orders = db.query(Order).filter(sa_or(*match_clauses)).all()
+
+    partner_push_ids: list[int] = []
+    note_line = f"[Sửa COD vận chuyển EMS] {old_cod:,} → {new_cod:,} đ".replace(",", ".")
+    if clean_note:
+        note_line += f" ({clean_note})"
+
+    for idx, order in enumerate(linked_orders):
+        cur_tags = tags_from_db(order.admin_tags)
+        if not any(t.strip().lower() == COD_EDITED_TAG_KEY for t in cur_tags):
+            cur_tags.append(COD_EDITED_TAG_NAME)
+            order.admin_tags = tags_to_db(cur_tags)
+        if len(linked_orders) == 1:
+            dep = Decimal(str(order.deposit_paid or 0))
+            dec_cod = Decimal(str(new_cod)).quantize(Decimal("0.01"))
+            order.remaining_amount = dec_cod
+            order.total_amount = (dep + dec_cod).quantize(Decimal("0.01"))
+        order.admin_notes = "\n".join(p for p in [order.admin_notes, note_line] if p)
+        order.updated_at = now
+        if order.external_source_id and order.external_ref:
+            partner_push_ids.append(order.id)
+
+    db.commit()
+    db.refresh(record)
+    if partner_push_ids:
+        try:
+            from app.services import partner_fulfillment_export as partner_sync_svc
+
+            partner_sync_svc.enqueue_partner_fulfillment_push(partner_push_ids)
+        except Exception:
+            pass
+    return _enrich_row_from_live_order(db, _record_to_dict(record))
 
 
 def find_ems_record_by_token(db: Session, token: str) -> EmsShippingRecord | None:

@@ -246,7 +246,7 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
               product_name: p.name || '',
               unit_price: p.price > 0 ? String(Math.round(p.price)) : '',
               source_url: p.source_url || curHint.inferredUrl || '',
-              shop_name_chinese: p.shop_name_chinese || '',
+              shop_name_chinese: p.shop_name_chinese || r.shop_name_chinese,
               short_ems_name: p.short_ems_name || '',
               weight_grams: p.weight_grams ?? null,
               image: p.image || '',
@@ -272,7 +272,7 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
               product_name: '',
               unit_price: '',
               source_url: curHint.inferredUrl || hint.inferredUrl || '',
-              shop_name_chinese: '',
+              shop_name_chinese: r.shop_name_chinese,
               image: '',
               size: curHint.inferredSize || '',
             };
@@ -295,7 +295,7 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
               product_name: '',
               unit_price: '',
               source_url: curHint.inferredUrl || hint.inferredUrl || '',
-              shop_name_chinese: '',
+              shop_name_chinese: r.shop_name_chinese,
               image: '',
               size: curHint.inferredSize || '',
             };
@@ -313,7 +313,6 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
                 source_site: '',
                 lookedUpBase: base,
                 lookupNote: 'Nhập tay',
-                shop_name_chinese: '',
                 image: '',
               }
             : r,
@@ -332,7 +331,6 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
                   lookedUpBase: base,
                   lookupNote: `1688 #${hint.itemId}`,
                   source_url: hint.inferredUrl || '',
-                  shop_name_chinese: '',
                   image: '',
                 }
               : r,
@@ -349,7 +347,6 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
                   lookedUpBase: base,
                   lookupNote: `Taobao #${hint.itemId}`,
                   source_url: hint.inferredUrl || '',
-                  shop_name_chinese: '',
                   image: '',
                 }
               : r,
@@ -831,15 +828,17 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
                           placeholder="Tự điền theo mã A / T / web hoặc dán link…"
                         />
                       </label>
-                      <div className="sm:col-span-3">
+                      <label className="block sm:col-span-3">
                         <span className={labelCls}>Shop TQ</span>
-                        <p
-                          className="truncate rounded-md border border-gray-200 bg-white px-2 py-1.5 text-xs text-gray-700"
-                          title={it.shop_name_chinese || 'Tự tra khi mã SP có trên web'}
-                        >
-                          {it.shop_name_chinese || '—'}
-                        </p>
-                      </div>
+                        <input
+                          className={inputCls}
+                          value={it.shop_name_chinese}
+                          onChange={(e) => updateItem(it.key, { shop_name_chinese: e.target.value })}
+                          maxLength={255}
+                          placeholder="Nhập tên shop TQ…"
+                          title={it.shop_name_chinese || 'Nhập tay tên shop TQ hoặc tự điền khi mã SP có trên web'}
+                        />
+                      </label>
                       <div className="flex items-end justify-between gap-2 sm:col-span-3">
                         <div>
                           <span className={labelCls}>Thành tiền</span>

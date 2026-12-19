@@ -448,3 +448,42 @@ def test_export_purchase_orders_excel(db):
     assert row2[17] == "Đã đặt"
     assert row2[18] == "Sửa COD, Gấp"
     assert row2[21] == 850000  # 1,000,000 - 150,000
+
+
+def test_per_item_packing_does_not_unset_sibling_items(db):
+    o = _order(db, "DH101", n_items=3)
+    i1, i2, i3 = o.items
+
+    pf.update_items(db, [i1.id], packing=True)
+    db.commit()
+    db.refresh(o)
+    assert i1.packing_at is not None and i2.packing_at is None and i3.packing_at is None
+    assert "Đang đóng hàng" in pf.tags_from_db(o.admin_tags)
+
+    # Đánh dấu sản phẩm thứ 2 → sản phẩm 1 vẫn giữ nguyên, tag đơn không bị gỡ.
+    pf.update_items(db, [i2.id], packing=True)
+    db.commit()
+    db.refresh(o)
+    assert i1.packing_at is not None and i2.packing_at is not None and i3.packing_at is None
+    assert "Đang đóng hàng" in pf.tags_from_db(o.admin_tags)
+
+    # Đánh dấu sản phẩm thứ 3 → cả 3 đều đang đóng.
+    pf.update_items(db, [i3.id], packing=True)
+    db.commit()
+    db.refresh(o)
+    assert all(it.packing_at is not None for it in o.items)
+    assert "Đang đóng hàng" in pf.tags_from_db(o.admin_tags)
+
+    # Gỡ sản phẩm 2 → sản phẩm 1 & 3 vẫn giữ nguyên, đơn vẫn còn tag «Đang đóng hàng».
+    pf.update_items(db, [i2.id], packing=False)
+    db.commit()
+    db.refresh(o)
+    assert i1.packing_at is not None and i2.packing_at is None and i3.packing_at is not None
+    assert "Đang đóng hàng" in pf.tags_from_db(o.admin_tags)
+
+    # Gỡ nốt 1 & 3 → không còn SP nào đang đóng → tự gỡ tag khỏi đơn.
+    pf.update_items(db, [i1.id, i3.id], packing=False)
+    db.commit()
+    db.refresh(o)
+    assert all(it.packing_at is None for it in o.items)
+    assert "Đang đóng hàng" not in pf.tags_from_db(o.admin_tags)

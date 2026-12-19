@@ -79,6 +79,7 @@ const TIMELINE_BUCKET_LABELS: Record<OpsBucketKey, string> = {
   cod_delivered_unpaid: 'Giao OK · EMS chưa trả COD',
   cod_paid: 'COD EMS trả shop',
   cod_manual_confirmed: 'Đơn duyệt thủ công đã trả COD',
+  cod_edited: 'Đơn sửa COD',
   cod_received_in_period: 'COD nhận trong kỳ',
   cod_returned_unpaid: 'COD hoàn · chưa trả',
   cod_pending_unpaid: 'COD chưa rõ trạng thái',
@@ -987,6 +988,7 @@ function EmsSearchResultCard({
   onConfirmCodFull,
   onCodReasonSaved,
   onConfirmCodManual,
+  onEditCod,
 }: {
   row: EmsShippingImportRow;
   onViewStatus: (row: EmsShippingImportRow) => void;
@@ -995,9 +997,11 @@ function EmsSearchResultCard({
   onConfirmCodFull?: (row: EmsShippingImportRow) => void;
   onCodReasonSaved?: (row: EmsShippingImportRow) => void;
   onConfirmCodManual?: (row: EmsShippingImportRow) => void;
+  onEditCod?: (row: EmsShippingImportRow) => void;
 }) {
   const codMismatch = isCodMismatchStatus(row.cod_settlement_status);
   const manualCod = isManualCodConfirmed(row);
+  const codEdited = Boolean(row.cod_edited_at);
   return (
     <article
       className={`rounded-xl border p-4 space-y-3 ${
@@ -1030,6 +1034,11 @@ function EmsSearchResultCard({
               Duyệt thủ công
             </span>
           ) : null}
+          {codEdited ? (
+            <span className="inline-flex rounded-full border border-orange-300 bg-orange-100 px-2.5 py-0.5 text-xs font-medium text-orange-900">
+              Sửa COD
+            </span>
+          ) : null}
           {codMismatch ? (
             <span className="inline-flex rounded-full border border-amber-200 bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-900">
               Đã đối soát nhưng lệch
@@ -1048,7 +1057,17 @@ function EmsSearchResultCard({
       <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-3">
         <DetailField label="Mã EMS">{row.ems_tracking_code || '—'}</DetailField>
         <DetailField label="Mã vận đơn shop (đã lưu)">{row.tracking_number_saved || '—'}</DetailField>
-        <DetailField label="Thu hộ (COD)">{formatCodAmount(row.cod_amount)}</DetailField>
+        <DetailField label="Thu hộ (COD)">
+          {formatCodAmount(row.cod_amount)}
+          {codEdited && row.cod_original_amount != null && row.cod_original_amount !== row.cod_amount ? (
+            <span className="block text-xs text-orange-800 mt-0.5">
+              Gốc: <span className="line-through">{formatCodAmount(row.cod_original_amount)}</span>
+              {row.cod_edit_note ? ` · ${row.cod_edit_note}` : ''}
+            </span>
+          ) : codEdited && row.cod_edit_note ? (
+            <span className="block text-xs text-orange-800 mt-0.5">{row.cod_edit_note}</span>
+          ) : null}
+        </DetailField>
         <DetailField label="COD EMS trả shop">
           {formatCodPaidDisplay(row)}
           {codMismatch ? (
@@ -1102,7 +1121,7 @@ function EmsSearchResultCard({
         <CodUnpaidNoteEditor row={row} onSaved={onCodReasonSaved} onConfirm={onConfirmCodManual} />
       ) : null}
 
-      {row.order_code || (row.id != null && onRefresh) || (codMismatch && row.id != null && onConfirmCodFull) ? (
+      {row.order_code || (row.id != null && (onRefresh || onEditCod)) || (codMismatch && row.id != null && onConfirmCodFull) ? (
         <div className="flex flex-wrap items-center gap-3">
           {row.order_code ? (
             <button
@@ -1111,6 +1130,15 @@ function EmsSearchResultCard({
               className="text-sm font-medium text-emerald-700 hover:text-emerald-900 hover:underline"
             >
               Xem chi tiết trạng thái đơn shop →
+            </button>
+          ) : null}
+          {row.id != null && onEditCod ? (
+            <button
+              type="button"
+              onClick={() => onEditCod(row)}
+              className="rounded-lg border border-orange-300 bg-orange-50 px-2.5 py-1 text-xs font-semibold text-orange-900 hover:bg-orange-100"
+            >
+              Sửa COD
             </button>
           ) : null}
           {row.id != null && onRefresh ? (
@@ -1227,6 +1255,11 @@ export default function AdminShippingPage() {
   const [codManualConfirm, setCodManualConfirm] = useState<EmsShippingImportRow | null>(null);
   const [codManualConfirmBusy, setCodManualConfirmBusy] = useState(false);
   const [codManualConfirmError, setCodManualConfirmError] = useState<string | null>(null);
+  const [codEditTarget, setCodEditTarget] = useState<EmsShippingImportRow | null>(null);
+  const [codEditDraft, setCodEditDraft] = useState('');
+  const [codEditNote, setCodEditNote] = useState('');
+  const [codEditBusy, setCodEditBusy] = useState(false);
+  const [codEditError, setCodEditError] = useState<string | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [deleteConfirmKeys, setDeleteConfirmKeys] = useState<string[] | null>(null);
   const [orderStatusModal, setOrderStatusModal] = useState<OrderStatusModalState | null>(null);
@@ -1473,6 +1506,42 @@ export default function AdminShippingPage() {
     setResult((prev) => (prev?.rows ? { ...prev, rows: prev.rows.map(merge) } : prev));
     setOpsBucketRows((rows) => rows.map(merge));
   }, []);
+
+  const openCodEditModal = useCallback((row: EmsShippingImportRow) => {
+    setCodEditTarget(row);
+    setCodEditDraft(row.cod_amount != null ? String(Math.round(row.cod_amount)) : '0');
+    setCodEditNote(row.cod_edit_note || '');
+    setCodEditError(null);
+  }, []);
+
+  const submitCodEdit = useCallback(async () => {
+    if (codEditTarget?.id == null) return;
+    const raw = codEditDraft.trim().toLowerCase().replace(/\s/g, '');
+    const isK = raw.endsWith('k');
+    const digits = raw.replace(/[^0-9]/g, '');
+    if (!digits) {
+      setCodEditError('Nhập số tiền COD mới (vd: 760000 hoặc 760k)');
+      return;
+    }
+    const parsed = parseInt(digits, 10) * (isK ? 1000 : 1);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      setCodEditError('Số tiền COD không hợp lệ');
+      return;
+    }
+    setCodEditBusy(true);
+    setCodEditError(null);
+    try {
+      const res = await adminCodSettlementAPI.editCod(codEditTarget.id, parsed, codEditNote.trim());
+      patchShippingRow(res.row);
+      setCodEditTarget(null);
+      await loadOpsStats({ silent: true });
+      if (activeOpsBucket) await loadOpsBucketRecords(activeOpsBucket, opsBucketPage);
+    } catch (err) {
+      setCodEditError(err instanceof Error ? err.message : 'Không sửa được số tiền COD.');
+    } finally {
+      setCodEditBusy(false);
+    }
+  }, [activeOpsBucket, codEditDraft, codEditNote, codEditTarget, loadOpsBucketRecords, loadOpsStats, opsBucketPage, patchShippingRow]);
 
   const submitCodFullConfirm = useCallback(async () => {
     if (codFullConfirm?.id == null) return;
@@ -2595,6 +2664,7 @@ export default function AdminShippingPage() {
                       setCodManualConfirmError(null);
                       setCodManualConfirm(r);
                     }}
+                    onEditCod={openCodEditModal}
                   />
                 ))}
                 {filteredTotal > EMS_SEARCH_PREVIEW_LIMIT ? (
@@ -2766,7 +2836,7 @@ export default function AdminShippingPage() {
               </p>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1 border-t border-gray-100">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-1 border-t border-gray-100">
               {(
                 [
                   ['shop_linked', 'Ghép đơn shop', opsStats.shop_linked_count, 'text-emerald-800'],
@@ -2785,6 +2855,15 @@ export default function AdminShippingPage() {
                 />
               ))}
               <OpsStatCard
+                label="Sửa COD"
+                count={opsStats.cod_edited_count ?? 0}
+                amount={opsStats.cod_edited_total ?? 0}
+                color="text-orange-800"
+                compact
+                active={activeOpsBucket === 'cod_edited'}
+                onClick={() => openOpsBucket('cod_edited', 'Đơn sửa COD')}
+              />
+              <OpsStatCard
                 label="Đơn duyệt thủ công"
                 count={opsStats.cod_manual_confirmed_count ?? 0}
                 amount={opsStats.cod_manual_confirmed_total ?? 0}
@@ -2795,7 +2874,7 @@ export default function AdminShippingPage() {
               />
             </div>
             <p className="text-xs text-amber-900">
-              Đơn giao thành công quá 1 tháng, đã ghi lý do và được xác nhận tay là EMS đã trả COD. Bấm ô «Đơn duyệt thủ công» để xem lại.
+              Ô <strong>«Sửa COD»</strong> gom các vận đơn đã sửa tiền COD sau khi gửi (tự đồng bộ sang mục <strong>6 Sửa COD</strong> bên Quản lý đơn đặt và gửi). Ô «Đơn duyệt thủ công» là đơn giao OK quá 1 tháng đã duyệt tay.
             </p>
 
             <p className="text-xs text-gray-500 pt-1 border-t border-gray-100">
@@ -4841,7 +4920,31 @@ export default function AdminShippingPage() {
                             ) : null}
                           </td>
                           <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
-                            {formatCodAmount(row.cod_amount)}
+                            <div>{formatCodAmount(row.cod_amount)}</div>
+                            {row.cod_edited_at ? (
+                              <div className="mt-0.5 space-y-0.5 text-right">
+                                {row.cod_original_amount != null && row.cod_original_amount !== row.cod_amount ? (
+                                  <div className="text-[11px] text-gray-400 line-through">
+                                    {formatCodAmount(row.cod_original_amount)}
+                                  </div>
+                                ) : null}
+                                <span
+                                  className="inline-flex rounded-full border border-orange-300 bg-orange-50 px-1.5 py-0.5 text-[10px] font-semibold text-orange-800"
+                                  title={row.cod_edit_note || 'Đã sửa COD sau khi gửi'}
+                                >
+                                  Sửa COD
+                                </span>
+                              </div>
+                            ) : null}
+                            {row.id != null ? (
+                              <button
+                                type="button"
+                                onClick={() => openCodEditModal(row)}
+                                className="mt-1 block ml-auto text-[11px] font-medium text-orange-700 hover:text-orange-900 hover:underline"
+                              >
+                                Sửa COD
+                              </button>
+                            ) : null}
                           </td>
                           <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
                             <div>{formatCodPaidDisplay(row)}</div>
@@ -4940,6 +5043,15 @@ export default function AdminShippingPage() {
                                   className="text-xs font-medium text-indigo-700 hover:text-indigo-900 hover:underline whitespace-nowrap disabled:opacity-50"
                                 >
                                   Tra lại EMS
+                                </button>
+                              ) : null}
+                              {row.id != null ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openCodEditModal(row)}
+                                  className="text-xs font-medium text-orange-700 hover:text-orange-900 hover:underline whitespace-nowrap"
+                                >
+                                  Sửa COD
                                 </button>
                               ) : null}
                               <button
@@ -5123,6 +5235,7 @@ export default function AdminShippingPage() {
                       setCodManualConfirmError(null);
                       setCodManualConfirm(r);
                     }}
+                    onEditCod={openCodEditModal}
                   />
                 ))
               )}
@@ -5154,6 +5267,95 @@ export default function AdminShippingPage() {
                 </div>
               </div>
             ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {codEditTarget ? (
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cod-edit-title"
+          onClick={() => {
+            if (!codEditBusy) setCodEditTarget(null);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-xl bg-white shadow-xl border border-gray-200 p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 id="cod-edit-title" className="text-base font-semibold text-gray-900">
+              Sửa tiền COD sau khi đã gửi
+            </h3>
+            <p className="mt-1.5 text-sm text-gray-600">
+              Đơn{' '}
+              <strong>
+                {codEditTarget.order_code || codEditTarget.ems_tracking_code || codEditTarget.reference_code || '—'}
+              </strong>{' '}
+              · mã gửi <span className="font-mono">{codEditTarget.reference_code || '—'}</span>
+            </p>
+            <p className="mt-1 text-xs text-gray-500">
+              COD hiện tại: <strong>{formatCodAmount(codEditTarget.cod_amount)}</strong>
+              {codEditTarget.cod_original_amount != null &&
+              codEditTarget.cod_original_amount !== codEditTarget.cod_amount
+                ? ` · COD gốc ban đầu: ${formatCodAmount(codEditTarget.cod_original_amount)}`
+                : ''}
+            </p>
+            <div className="mt-3 space-y-3">
+              <label className="block">
+                <span className="block text-xs font-medium text-gray-700 mb-1">Số tiền COD mới (đ)</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={codEditDraft}
+                  onChange={(e) => setCodEditDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !codEditBusy) {
+                      e.preventDefault();
+                      void submitCodEdit();
+                    }
+                  }}
+                  placeholder="vd: 760000 hoặc 760k"
+                  autoFocus
+                  className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm font-semibold tabular-nums text-gray-900 focus:border-[#ea580c] focus:outline-none focus:ring-2 focus:ring-orange-100"
+                />
+              </label>
+              <label className="block">
+                <span className="block text-xs font-medium text-gray-700 mb-1">Ghi chú / lý do sửa COD (tuỳ chọn)</span>
+                <input
+                  type="text"
+                  value={codEditNote}
+                  onChange={(e) => setCodEditNote(e.target.value)}
+                  maxLength={500}
+                  placeholder="VD: Khách chuyển thêm cọc, giảm phí ship, đổi sản phẩm…"
+                  className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-900 focus:border-[#ea580c] focus:outline-none focus:ring-2 focus:ring-orange-100"
+                />
+              </label>
+            </div>
+            <p className="mt-2 text-xs text-orange-800 bg-orange-50 border border-orange-200 rounded-lg px-2.5 py-1.5">
+              Sau khi lưu, hệ thống sẽ cập nhật COD trên vận đơn + đơn hàng và tự động đồng bộ sang mục{' '}
+              <strong>6 Sửa COD</strong> bên Quản lý đơn đặt và gửi.
+            </p>
+            {codEditError ? <p className="mt-2 text-sm text-red-700">{codEditError}</p> : null}
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={codEditBusy}
+                onClick={() => setCodEditTarget(null)}
+                className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50"
+              >
+                Huỷ
+              </button>
+              <button
+                type="button"
+                disabled={codEditBusy}
+                onClick={() => void submitCodEdit()}
+                className="rounded-lg bg-[#ea580c] px-3 py-1.5 text-sm font-semibold text-white hover:bg-[#c2410c] disabled:opacity-50"
+              >
+                {codEditBusy ? 'Đang lưu…' : 'Lưu sửa COD'}
+              </button>
+            </div>
           </div>
         </div>
       ) : null}

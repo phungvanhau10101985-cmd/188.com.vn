@@ -877,6 +877,7 @@ def admin_update_items_purchase(
             purchase_status=body.purchase_status,
             received=body.received,
             purchased=body.purchased,
+            packing=body.packing,
         )
         db.commit()
     except purchase_flow.PurchaseFlowError as exc:
@@ -1537,6 +1538,29 @@ def admin_confirm_cod_paid_manually(
         row = cod_settlement_svc.confirm_cod_paid_manually(
             db,
             record_id,
+            admin_id=current_admin.id,
+        )
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "row": row}
+
+
+@router.post("/admin/shipping/cod-edit")
+def admin_edit_ems_record_cod(
+    record_id: int = Body(...),
+    cod_amount: int = Body(...),
+    note: str = Body(""),
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("ems_shipping")),
+):
+    """Sửa số tiền COD sau khi đơn đã ấn gửi EMS, tự đồng bộ tag «Sửa COD» sang Quản lý đơn đặt và gửi."""
+    try:
+        row = shipping_ops_svc.edit_ems_record_cod(
+            db,
+            record_id,
+            cod_amount=cod_amount,
+            note=note,
             admin_id=current_admin.id,
         )
     except ValueError as exc:

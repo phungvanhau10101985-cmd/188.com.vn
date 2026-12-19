@@ -262,6 +262,27 @@ def update_order_packing(
         if old_cod != cod:
             note_line = f"[Sửa COD đóng hàng] {old_cod:,} → {cod:,} đ".replace(",", ".")
             order.admin_notes = "\n".join(p for p in [order.admin_notes, note_line] if p)
+            # Nếu đơn đã gửi EMS rồi mà sửa COD → đồng bộ sang vận đơn EMS & gắn nhãn «Sửa COD»
+            ems_rec = (
+                db.query(EmsShippingRecord)
+                .filter(
+                    (EmsShippingRecord.order_id == order.id)
+                    | (func.upper(EmsShippingRecord.order_code) == (order.order_code or "").upper())
+                )
+                .first()
+            )
+            if ems_rec is not None:
+                if getattr(ems_rec, "cod_original_amount", None) is None:
+                    ems_rec.cod_original_amount = int(ems_rec.cod_amount or old_cod)
+                ems_rec.cod_amount = cod
+                ems_rec.cod_edited_at = datetime.now(timezone.utc)
+                ems_rec.cod_edit_note = f"Sửa từ trang đơn ({old_cod:,} → {cod:,} đ)".replace(",", ".")
+                from app.services.purchase_flow import COD_EDITED_TAG_KEY, COD_EDITED_TAG_NAME
+
+                cur_tags = tags_from_db(order.admin_tags)
+                if not any(t.strip().lower() == COD_EDITED_TAG_KEY for t in cur_tags):
+                    cur_tags.append(COD_EDITED_TAG_NAME)
+                    order.admin_tags = tags_to_db(cur_tags)
 
     db.flush()
     return order
@@ -287,6 +308,32 @@ def _primary_sku_for_orders(orders: Sequence[Order]) -> Optional[str]:
             sku = (it.product_sku or "").strip()
             if sku:
                 return sku[:255]
+    return None
+
+
+def validate_order_ready_for_ems_dispatch(order: Order) -> Optional[str]:
+    """Đơn nhiều sản phẩm chỉ được gửi EMS khi mọi dòng còn hiệu lực đều đã đánh dấu «Đang đóng hàng»
+    (hoặc các dòng còn lại đã đánh dấu «Hết hàng» / lỗi / huỷ). Trả thông báo lỗi nếu chưa đủ."""
+    items = list(order.items or [])
+    if not items:
+        return None
+    active = _active_items(order)
+    if not active:
+        return f"Đơn {order.order_code} không còn sản phẩm hợp lệ để gửi (tất cả đã hết hàng/huỷ)."
+    packed = [it for it in active if getattr(it, "packing_at", None) is not None]
+    unpacked = [it for it in active if getattr(it, "packing_at", None) is None]
+    if (len(active) > 1 and unpacked) or (packed and unpacked):
+        missing_names = ", ".join(
+            (it.product_name or it.product_sku or f"SP #{it.id}")[:40]
+            for it in unpacked[:3]
+        )
+        if len(unpacked) > 3:
+            missing_names += f" (+{len(unpacked) - 3} SP)"
+        return (
+            f"Đơn {order.order_code} mới đóng {len(packed)}/{len(active)} sản phẩm "
+            f"(chưa đóng: {missing_names}). Hãy đánh dấu «8 Đang đóng hàng» hoặc «4 Hết hàng» "
+            f"cho sản phẩm còn lại trước khi gửi EMS."
+        )
     return None
 
 
@@ -354,6 +401,16 @@ def dispatch_orders_to_ems(
     if not valid_parcels:
         codes = ", ".join(f"{x['order_code']} ({x['reference_code']})" for x in skipped_already_sent)
         raise EmsDispatchError(f"Các đơn đã chọn đều đã gửi EMS trước đó: {codes}")
+
+    # Kiểm tra đơn nhiều sản phẩm đã đóng gói đủ các dòng còn hiệu lực chưa
+    incomplete_msgs: List[str] = []
+    for _, p_orders in valid_parcels:
+        for o in p_orders:
+            err = validate_order_ready_for_ems_dispatch(o)
+            if err:
+                incomplete_msgs.append(err)
+    if incomplete_msgs:
+        raise EmsDispatchError(" | ".join(incomplete_msgs))
 
     # Tính số thứ tự đợt gửi trong ngày (Đợt 1, Đợt 2...)
     prev_seq = (
@@ -456,11 +513,14 @@ def dispatch_orders_to_ems(
                 OrderStatus.CANCELLED.value,
             ):
                 o.status = OrderStatus.SHIPPING
-            # Chuyển sang Đã gửi → tự gỡ tag «Đang đóng hàng» khỏi đơn
+            # Chuyển sang Đã gửi → tự gỡ tag «Đang đóng hàng» khỏi đơn và từng dòng sản phẩm
             cur_tags = tags_from_db(o.admin_tags)
             rem_tags = [t for t in cur_tags if t.strip().lower() != PACKING_TAG_KEY]
             if len(rem_tags) != len(cur_tags):
                 o.admin_tags = tags_to_db(rem_tags)
+            for it in o.items or []:
+                if getattr(it, "packing_at", None) is not None:
+                    it.packing_at = None
 
         if any_synced:
             orders_synced += 1

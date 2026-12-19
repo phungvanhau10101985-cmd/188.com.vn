@@ -48,6 +48,13 @@ class EmsShippingRecord(Base):
     cod_amount = Column(Numeric(15, 0), nullable=True)
     cod_paid_amount = Column(Numeric(15, 0), nullable=True)
     cod_paid_date = Column(Date, nullable=True, index=True)
+    """Số tiền COD gốc lúc gửi EMS (trước khi sửa COD sau gửi)."""
+    cod_original_amount = Column(Numeric(15, 0), nullable=True)
+    cod_edited_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    cod_edited_by_admin_id = Column(
+        Integer, ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True
+    )
+    cod_edit_note = Column(Text, nullable=True)
     cod_settlement_status = Column(String(40), nullable=True, index=True)
     cod_settlement_message = Column(Text, nullable=True)
     """Lý do shop ghi khi giao thành công nhưng EMS chưa trả COD."""

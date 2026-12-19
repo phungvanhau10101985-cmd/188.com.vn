@@ -398,6 +398,7 @@ export interface AdminOrderItem {
   purchase_status?: string | null;
   purchased_at?: string | null;
   received_at?: string | null;
+  packing_at?: string | null;
 }
 
 export type PurchaseStage =
@@ -3692,6 +3693,7 @@ export const adminOrderAPI = {
     purchase_status?: string | null;
     received?: boolean | null;
     purchased?: boolean | null;
+    packing?: boolean | null;
   }) =>
     fetchAdmin<AdminOrder[]>('/orders/admin/items/purchase', {
       method: 'PATCH',
@@ -5483,6 +5485,9 @@ export interface EmsShippingImportRow {
   sync_message: string;
     ems_error?: string | null;
     cod_amount?: number | null;
+    cod_original_amount?: number | null;
+    cod_edited_at?: string | null;
+    cod_edit_note?: string | null;
     cod_paid_amount?: number | null;
   cod_paid_date?: string | null;
   cod_settlement_status?: string | null;
@@ -5995,6 +6000,8 @@ export interface EmsShippingOperationsStats {
   cod_paid_count: number;
   cod_manual_confirmed_count?: number;
   cod_manual_confirmed_total?: number;
+  cod_edited_count?: number;
+  cod_edited_total?: number;
   cod_returned_unpaid_count: number;
   cod_pending_unpaid_count: number;
   cod_in_transit_unpaid_total: number;
@@ -6150,6 +6157,7 @@ export type OpsBucketKey =
   | 'cod_delivered_unpaid'
   | 'cod_paid'
   | 'cod_manual_confirmed'
+  | 'cod_edited'
   | 'cod_received_in_period'
   | 'cod_returned_unpaid'
   | 'cod_pending_unpaid'
@@ -6287,6 +6295,12 @@ export const adminCodSettlementAPI = {
     fetchAdmin<{ ok: boolean; row: EmsShippingImportRow }>('/orders/admin/shipping/cod-manual-confirm', {
       method: 'POST',
       body: JSON.stringify({ record_id: recordId }),
+    }),
+
+  editCod: (recordId: number, codAmount: number, note = '') =>
+    fetchAdmin<{ ok: boolean; row: EmsShippingImportRow }>('/orders/admin/shipping/cod-edit', {
+      method: 'POST',
+      body: JSON.stringify({ record_id: recordId, cod_amount: codAmount, note }),
     }),
 };
 

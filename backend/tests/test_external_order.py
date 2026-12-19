@@ -367,3 +367,30 @@ def test_gudo_sku_lookup_exact_match_and_order_creation(db, monkeypatch):
     assert item.product_sku_snapshot == "CL3009/38"
     assert order.total_amount == Decimal("1030000.00")
     assert order.remaining_amount == Decimal("830000.00")
+
+
+def test_external_order_manual_shop_name_chinese_saved_and_displayed(db):
+    from app.schemas.order import AdminOrderResponse
+
+    order = svc.create_external_order(
+        db,
+        **_base_kwargs(
+            paid_amount=100000,
+            items=[
+                {
+                    "sku": "a634330770204/",
+                    "product_name": "Áo khoác nam 1688",
+                    "shop_name_chinese": "广州喵吗时装有限公司",
+                    "quantity": 1,
+                    "unit_price": 450000,
+                }
+            ],
+        ),
+    )
+    db.commit()
+    db.refresh(order)
+    it = order.items[0]
+    assert it.shop_name_chinese_snapshot == "广州喵吗时装有限公司"
+    assert it.shop_name_chinese == "广州喵吗时装有限公司"
+    dto = AdminOrderResponse.model_validate(order)
+    assert dto.items[0].shop_name_chinese == "广州喵吗时装有限公司"

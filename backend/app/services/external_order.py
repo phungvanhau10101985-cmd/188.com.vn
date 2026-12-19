@@ -395,6 +395,7 @@ def create_external_order(
         )
         shop_cn_snap = (
             (raw.get("shop_name_chinese") or "").strip()[:255]
+            or ((product.shop_name_chinese or "").strip()[:255] if product else "")
             or ((gudo_product.get("shop_name_chinese") or "").strip()[:255] if gudo_product else "")
             or None
         )

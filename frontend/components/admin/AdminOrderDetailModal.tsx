@@ -98,8 +98,8 @@ function shopOrigin(): string {
   return 'https://188.com.vn';
 }
 
-function orderItemImageUrl(src: string | null | undefined): string {
-  if (!src?.trim()) return cdnUrl('/images/placeholder-product.jpg');
+function orderItemImageUrl(src: string | null | undefined): string | null {
+  if (!src?.trim()) return null;
   const s = normalizeRemoteImageUrlForDisplay(src);
   if (/^https?:\/\//i.test(s)) return s;
   return cdnUrl(s.startsWith('/') ? s : `/${s}`);
@@ -460,35 +460,40 @@ export default function AdminOrderDetailModal({
                   return (
                     <tr key={item.id} className="border-b align-top">
                       <td className="py-2 pr-2 align-middle">
-                        {rawImageUrl ? (
-                          <a
-                            href={rawImageUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title="Mở ảnh biến thể"
-                            className="inline-block rounded-lg ring-offset-2 hover:ring-2 hover:ring-blue-300"
-                          >
-                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                        {(() => {
+                          const imgSrc = orderItemImageUrl(item.product_image);
+                          if (!imgSrc) {
+                            return (
+                              <div className="flex h-32 w-32 shrink-0 items-center justify-center rounded-lg border border-dashed border-gray-200 bg-gray-50 text-xs text-gray-400">
+                                Chưa có ảnh
+                              </div>
+                            );
+                          }
+                          const imgEl = (
+                            /* eslint-disable-next-line @next/next/no-img-element */
                             <img
-                              src={orderItemImageUrl(item.product_image)}
+                              src={imgSrc}
                               alt=""
                               className="block w-32 h-32 shrink-0 aspect-square rounded-lg object-cover border border-gray-100 bg-gray-50"
                               width={128}
                               height={128}
                               referrerPolicy="no-referrer"
                             />
-                          </a>
-                        ) : (
-                          /* eslint-disable-next-line @next/next/no-img-element */
-                          <img
-                            src={orderItemImageUrl(item.product_image)}
-                            alt=""
-                            className="block w-32 h-32 shrink-0 aspect-square rounded-lg object-cover border border-gray-100 bg-gray-50"
-                            width={128}
-                            height={128}
-                            referrerPolicy="no-referrer"
-                          />
-                        )}
+                          );
+                          return rawImageUrl ? (
+                            <a
+                              href={rawImageUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title="Mở ảnh biến thể"
+                              className="inline-block rounded-lg ring-offset-2 hover:ring-2 hover:ring-blue-300"
+                            >
+                              {imgEl}
+                            </a>
+                          ) : (
+                            imgEl
+                          );
+                        })()}
                       </td>
                       <td className="py-2 min-w-0 pr-2">
                         <div className="font-medium text-gray-900 leading-snug">
@@ -502,6 +507,12 @@ export default function AdminOrderDetailModal({
                         </div>
                         <div className="mt-1.5 space-y-0.5 text-xs text-gray-600">
                           {skuLabel ? <p>Mã SP (SKU): {skuLabel}</p> : null}
+                          {item.shop_name_chinese ? (
+                            <p>
+                              Shop TQ:{' '}
+                              <span className="font-medium text-gray-800">{item.shop_name_chinese}</span>
+                            </p>
+                          ) : null}
                           <OrderItemVariantMeta item={item} className="space-y-0.5" />
                           {externalLinkLine('Link Trung Quốc', item.product_url)}
                           {href ? (

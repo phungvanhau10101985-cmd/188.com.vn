@@ -431,3 +431,168 @@ def test_search_orders_by_tracking_numbers(db):
     items, total = crud_order.get_orders_admin_paginated(db, q="758 9988")
     assert total == 1
     assert [o.order_code for o in items] == ["DH3003"]
+
+
+def test_partial_packing_blocked_and_out_of_stock_reduces_total_then_dispatches(db, monkeypatch):
+    """Đơn 3 SP: mới đóng 2/3 không gửi được; đánh dấu SP thứ 3 Hết hàng → giảm tiền đơn và gửi được 2 SP còn lại."""
+    import app.services.ems_tracking_refresh as refresh_mod
+    from app.services import purchase_flow as pf
+
+    monkeypatch.setattr(refresh_mod, "enqueue_tracking_refresh", lambda *a, **k: "job-test")
+
+    o = Order(
+        order_code="DH500",
+        customer_name="Nguyễn Văn Test",
+        customer_phone="0988654321",
+        customer_address="25 Xuân Thủy, Cầu Giấy, Hà Nội",
+        subtotal=Decimal("2300000.00"),
+        total_amount=Decimal("2300000.00"),
+        deposit_paid=Decimal("690000.00"),
+        remaining_amount=Decimal("1610000.00"),
+        fulfillment_source="china",
+        status="processing",
+        payment_status="deposit_paid",
+    )
+    db.add(o)
+    db.flush()
+    i1 = OrderItem(
+        order_id=o.id,
+        product_name="Áo khoác phao",
+        unit_price=Decimal("650000"),
+        quantity=1,
+        total_price=Decimal("650000"),
+        fulfillment_source="china",
+    )
+    i2 = OrderItem(
+        order_id=o.id,
+        product_name="Quần jean nam",
+        unit_price=Decimal("400000"),
+        quantity=2,
+        total_price=Decimal("800000"),
+        fulfillment_source="china",
+    )
+    i3 = OrderItem(
+        order_id=o.id,
+        product_name="Giày da cổ cao",
+        unit_price=Decimal("850000"),
+        quantity=1,
+        total_price=Decimal("850000"),
+        fulfillment_source="china",
+    )
+    db.add_all([i1, i2, i3])
+    db.commit()
+
+    # 1) Mới đánh dấu 2/3 sản phẩm Đang đóng hàng → ấn gửi EMS phải bị chặn!
+    pf.update_items(db, [i1.id], packing=True)
+    pf.update_items(db, [i2.id], packing=True)
+    db.commit()
+
+    with pytest.raises(svc.EmsDispatchError) as exc_info:
+        svc.dispatch_orders_to_ems(db, dispatch_date=date(2026, 12, 19), parcels=[{"order_ids": [o.id]}])
+    assert "mới đóng 2/3 sản phẩm" in str(exc_info.value)
+    assert "Giày da cổ cao" in str(exc_info.value)
+
+    # 2) Đánh dấu SP thứ 3 «Hết hàng» → tổng tiền & COD tự giảm theo 2 SP còn lại!
+    pf.update_items(db, [i3.id], purchase_status="out_of_stock", received=False, packing=False)
+    db.commit()
+    db.refresh(o)
+    assert o.subtotal == Decimal("1450000.00")
+    assert o.total_amount == Decimal("1450000.00")
+    assert o.remaining_amount == Decimal("760000.00")  # 1.450.000 - 690.000
+
+    # Thử hoàn tác Hết hàng → tổng tiền khôi phục lại 2.300.000, rồi đánh dấu Hết hàng lại để gửi
+    pf.update_items(db, [i3.id], purchase_status="")
+    db.commit()
+    db.refresh(o)
+    assert o.total_amount == Decimal("2300000.00")
+    assert o.remaining_amount == Decimal("1610000.00")
+
+    pf.update_items(db, [i3.id], purchase_status="out_of_stock")
+    db.commit()
+    db.refresh(o)
+    assert o.total_amount == Decimal("1450000.00")
+    assert o.remaining_amount == Decimal("760000.00")
+
+    # 3) Giờ 2/2 SP còn hiệu lực đều đã đóng hàng → gửi EMS thành công với đúng 2 SP & tiền mới!
+    res = svc.dispatch_orders_to_ems(db, dispatch_date=date(2026, 12, 19), parcels=[{"order_ids": [o.id]}])
+    assert res["parcel_count"] == 1
+    assert res["total_cod_amount"] == 760_000
+
+    xlsx_bytes, _ = svc.export_ems_dispatch_excel(db, batch_id=res["batch_id"])
+    ws = openpyxl.load_workbook(BytesIO(xlsx_bytes))["Sheet1"]
+    row = [ws.cell(2, c).value for c in range(1, 17)]
+    assert "Áo khoác phao" in row[4] and "Quần jean nam" in row[4]
+    assert "Giày da cổ cao" not in row[4]
+    assert row[6] == 3  # SL: 1 + 2 (không tính SP hết hàng)
+    assert row[7] == 1_450_000  # Tổng tiền hàng sau khi trừ SP hết hàng
+    assert row[15] == 760_000   # COD cần thu sau khi trừ cọc 690k
+
+    # Dòng hết hàng vẫn phải báo «Hết hàng» (không được hiển thị «Đã gửi») sau khi đơn đã gửi 2 SP còn lại
+    db.refresh(o)
+    db.refresh(i1)
+    db.refresh(i3)
+    assert pf._export_item_status_label(o, i1) == "Đã gửi"
+    assert pf._export_item_status_label(o, i3) == "Hết hàng"
+
+
+def test_ems_cod_edit_and_return_sync_between_shipping_and_unshipped(db, monkeypatch):
+    """Sửa COD & Đơn hoàn bên Vận chuyển EMS tự đồng bộ sang mục [6] Sửa COD và [5] Đơn hoàn bên Quản lý đơn đặt và gửi."""
+    import app.services.ems_tracking_refresh as refresh_mod
+    from app.crud import order as crud_order
+    from app.models.order_tag_option import OrderTagOption
+    from app.services import purchase_flow as pf
+    from app.services import shipping_operations as ship_ops
+
+    OrderTagOption.__table__.create(bind=db.get_bind(), checkfirst=True)
+    monkeypatch.setattr(refresh_mod, "enqueue_tracking_refresh", lambda *a, **k: "job-test")
+
+    o1 = _mk_order(db, "DH601", name="Khách Sửa COD", phone="0912345678", total=1_200_000, deposit=300_000)
+    o2 = _mk_order(db, "DH602", name="Khách Hoàn", phone="0987654321", total=800_000, deposit=200_000)
+    db.commit()
+
+    # Đẩy 2 đơn sang Vận chuyển EMS
+    svc.dispatch_orders_to_ems(
+        db,
+        dispatch_date=date(2026, 12, 19),
+        parcels=[{"order_ids": [o1.id]}, {"order_ids": [o2.id]}],
+    )
+    rec1 = db.query(EmsShippingRecord).filter(EmsShippingRecord.order_id == o1.id).one()
+    rec2 = db.query(EmsShippingRecord).filter(EmsShippingRecord.order_id == o2.id).one()
+    assert int(rec1.cod_amount) == 900_000
+
+    # 1) Sửa COD sau khi đã gửi bên trang Vận chuyển EMS (900k → 750k)
+    edited_row = ship_ops.edit_ems_record_cod(
+        db, rec1.id, cod_amount=750_000, note="Khách chuyển khoản thêm 150k"
+    )
+    assert edited_row["cod_amount"] == 750_000
+    assert edited_row["cod_original_amount"] == 900_000
+    assert edited_row["cod_edited_at"] is not None
+    assert edited_row["cod_edit_note"] == "Khách chuyển khoản thêm 150k"
+
+    # Thống kê & nhóm «Sửa COD» bên Vận chuyển EMS có ngay 1 đơn
+    ops_stats = ship_ops.get_shipping_operations_stats(db)
+    assert ops_stats["cod_edited_count"] == 1
+    assert ops_stats["cod_edited_total"] == 750_000
+    bucket_res = ship_ops.list_operations_bucket_records(db, "cod_edited")
+    assert bucket_res["pagination"]["total"] == 1
+    assert bucket_res["rows"][0]["order_code"] == "DH601"
+
+    # Bên Quản lý đơn đặt và gửi tự đồng bộ tiền mới + hiện ở mục [6] Sửa COD
+    db.refresh(o1)
+    assert o1.remaining_amount == Decimal("750000.00")
+    assert o1.total_amount == Decimal("1050000.00")
+    assert "Sửa COD" in pf.tags_from_db(o1.admin_tags)
+    cod_orders, cod_total = crud_order.get_orders_admin_paginated(db, tag="Sửa COD", include_external_synced=True)
+    assert cod_total == 1 and [o.order_code for o in cod_orders] == ["DH601"]
+    tag_opts = {t["tag"]: t["count"] for t in pf.list_tag_options(db)}
+    assert tag_opts["Sửa COD"] == 1
+
+    # 2) Đơn hoàn bên Vận chuyển EMS (kể cả chỉ khớp qua order_code / tracking_number) tự đồng bộ sang [5] Đơn hoàn
+    rec2.order_id = None
+    rec2.ems_status = "Phát hoàn thành công"
+    db.commit()
+    ret_orders, ret_total = crud_order.get_orders_admin_paginated(
+        db, purchase_stage="returned", include_external_synced=True
+    )
+    assert ret_total == 1 and [o.order_code for o in ret_orders] == ["DH602"]
+    assert pf.purchase_stage_counts(db)["returned"] == 1

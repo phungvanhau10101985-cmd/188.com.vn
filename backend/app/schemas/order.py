@@ -200,6 +200,7 @@ class AdminOrderItemResponse(OrderItemResponse):
     purchase_status: Optional[str] = None
     purchased_at: Optional[datetime] = None
     received_at: Optional[datetime] = None
+    packing_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
@@ -386,6 +387,7 @@ class ItemPurchaseUpdate(BaseModel):
     purchase_status: Optional[str] = Field(None, pattern="^(|out_of_stock|defect|cancelled)$")
     received: Optional[bool] = None
     purchased: Optional[bool] = None
+    packing: Optional[bool] = None
 
 
 class OrderTagsIn(BaseModel):

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence
 
 from sqlalchemy import and_, exists, func, or_
@@ -38,6 +39,10 @@ PURCHASE_STAGES = (
     "returned",
 )
 DEFAULT_TAG_OPTIONS = ("Sửa COD", "Đã xác nhận", "Đang đóng hàng")
+COD_EDITED_TAG_NAME = "Sửa COD"
+COD_EDITED_TAG_KEY = COD_EDITED_TAG_NAME.lower()
+PACKING_TAG_NAME = "Đang đóng hàng"
+PACKING_TAG_KEY = PACKING_TAG_NAME.lower()
 PROTECTED_TAG_KEYS = {t.lower() for t in DEFAULT_TAG_OPTIONS}
 # Giống shipping_operations._is_ems_return_pending_shop (bản SQL để lọc + phân trang)
 _EMS_RETURN_MARKERS = (
@@ -136,19 +141,43 @@ def china_open_orders_clause():
     )
 
 
+def _ems_link_condition():
+    """Khớp EmsShippingRecord với Order (qua order_id, order_code hoặc mã tham chiếu H... đã lưu trên tracking_number)."""
+    from app.models.order_shipment import EmsShippingRecord
+
+    return or_(
+        EmsShippingRecord.order_id == Order.id,
+        and_(
+            func.length(func.trim(func.coalesce(EmsShippingRecord.order_code, ""))) > 0,
+            func.upper(EmsShippingRecord.order_code) == func.upper(Order.order_code),
+        ),
+        and_(
+            func.length(func.trim(func.coalesce(Order.tracking_number, ""))) > 0,
+            func.upper(func.coalesce(EmsShippingRecord.reference_code, ""))
+            == func.upper(func.coalesce(Order.tracking_number, "")),
+        ),
+    )
+
+
 def returned_orders_clause():
-    """Đơn hoàn: trạng thái «Đã hoàn», hoặc có vận đơn EMS báo hoàn mà chưa giao thành công / chưa trả COD."""
+    """Đơn hoàn: trạng thái «Đã hoàn», hoặc vận đơn EMS tương ứng báo hoàn / đã xác nhận hoàn trả shop."""
     from app.models.order_shipment import EmsShippingRecord
 
     status_text = func.lower(func.coalesce(EmsShippingRecord.ems_status, ""))
     ems_return = exists().where(
-        EmsShippingRecord.order_id == Order.id,
-        or_(*[status_text.like(f"%{m}%") for m in _EMS_RETURN_MARKERS]),
-        func.lower(func.coalesce(EmsShippingRecord.cod_settlement_status, "")).notin_(
-            ["matched", "confirmed_full", "manual_confirmed"]
-        ),
-        func.lower(func.coalesce(EmsShippingRecord.ems_phase, "")).notin_(
-            ["delivered", "cod_collected", "cod_settled"]
+        _ems_link_condition(),
+        or_(
+            EmsShippingRecord.shop_return_received_at.isnot(None),
+            func.lower(func.coalesce(EmsShippingRecord.order_status, "")) == OrderStatus.RETURNED.value,
+            and_(
+                or_(*[status_text.like(f"%{m}%") for m in _EMS_RETURN_MARKERS]),
+                func.lower(func.coalesce(EmsShippingRecord.cod_settlement_status, "")).notin_(
+                    ["matched", "confirmed_full", "manual_confirmed"]
+                ),
+                func.lower(func.coalesce(EmsShippingRecord.ems_phase, "")).notin_(
+                    ["delivered", "cod_collected", "cod_settled"]
+                ),
+            ),
         ),
     )
     return and_(
@@ -258,6 +287,40 @@ def order_progress(order: Order) -> Dict[str, Any]:
     }
 
 
+def _recalculate_order_totals_for_active_items(order: Order) -> None:
+    """Tính lại tổng tiền & tiền còn phải thu (COD) của đơn theo các dòng sản phẩm còn hiệu lực
+    (loại bỏ các dòng đã đánh dấu hết hàng / lỗi / huỷ)."""
+    items = list(order.items or [])
+    if not items:
+        return
+    active = [it for it in items if (it.purchase_status or "") not in INACTIVE_PURCHASE_STATUSES]
+    if not active:
+        order.subtotal = Decimal("0.00")
+        order.total_amount = Decimal("0.00")
+        order.remaining_amount = Decimal("0.00")
+        return
+
+    subtotal = Decimal("0.00")
+    for it in active:
+        line = it.total_price
+        if line is None:
+            line = Decimal(str(it.unit_price or 0)) * max(1, int(it.quantity or 1))
+        else:
+            line = Decimal(str(line))
+        if line > 0:
+            subtotal += line
+    subtotal = subtotal.quantize(Decimal("0.01"))
+    ship = Decimal(str(order.shipping_fee or 0))
+    discount = Decimal(str(order.discount_amount or 0))
+    new_total = max(Decimal("0.00"), (subtotal + ship - discount).quantize(Decimal("0.01")))
+    dep = Decimal(str(order.deposit_paid or 0))
+    new_remaining = max(Decimal("0.00"), (new_total - dep).quantize(Decimal("0.01")))
+
+    order.subtotal = subtotal
+    order.total_amount = new_total
+    order.remaining_amount = new_remaining
+
+
 def update_items(
     db: Session,
     item_ids: Sequence[int],
@@ -268,6 +331,7 @@ def update_items(
     purchase_status: Optional[str] = None,
     received: Optional[bool] = None,
     purchased: Optional[bool] = None,
+    packing: Optional[bool] = None,
 ) -> List[OrderItem]:
     """Cập nhật hàng loạt; tham số None = không đổi, chuỗi rỗng = xoá."""
     ids = sorted({int(i) for i in item_ids or []})
@@ -279,6 +343,8 @@ def update_items(
     if purchase_status is not None and purchase_status not in ITEM_PURCHASE_STATUSES:
         raise PurchaseFlowError("Trạng thái dòng hàng không hợp lệ")
     now = _now()
+    recalc_order_ids = set()
+    packing_sync_order_ids = set()
     for it in items:
         if product_sku is not None:
             sku_val = str(product_sku).strip()[:100]
@@ -300,11 +366,51 @@ def update_items(
         if tq_tracking_no is not None:
             it.tq_tracking_no = normalize_code(tq_tracking_no) or None
         if purchase_status is not None:
-            it.purchase_status = purchase_status or None
+            old_inactive = (it.purchase_status or "") in INACTIVE_PURCHASE_STATUSES
+            new_status = purchase_status or None
+            new_inactive = (new_status or "") in INACTIVE_PURCHASE_STATUSES
+            it.purchase_status = new_status
+            if old_inactive != new_inactive and it.order_id is not None:
+                recalc_order_ids.add(int(it.order_id))
+            if new_inactive and it.packing_at is not None:
+                it.packing_at = None
+                if it.order_id is not None:
+                    packing_sync_order_ids.add(int(it.order_id))
         if received is not None:
             it.received_at = (it.received_at or now) if received else None
+        if packing is not None:
+            it.packing_at = (it.packing_at or now) if packing else None
+            if it.order_id is not None:
+                packing_sync_order_ids.add(int(it.order_id))
     affected_order_ids = sorted({it.order_id for it in items if it.order_id is not None})
     if affected_order_ids:
+        db.flush()
+        need_order_load = sorted(recalc_order_ids | packing_sync_order_ids)
+        if need_order_load:
+            orders = (
+                db.query(Order)
+                .options(selectinload(Order.items))
+                .filter(Order.id.in_(need_order_load))
+                .all()
+            )
+            for order in orders:
+                if order.id in recalc_order_ids:
+                    _recalculate_order_totals_for_active_items(order)
+                if order.id in packing_sync_order_ids:
+                    any_packing = any(
+                        x.packing_at is not None
+                        and (x.purchase_status or "") not in INACTIVE_PURCHASE_STATUSES
+                        for x in (order.items or [])
+                    )
+                    cur_tags = tags_from_db(order.admin_tags)
+                    has_tag = any(t.strip().lower() == PACKING_TAG_KEY for t in cur_tags)
+                    if any_packing and not has_tag:
+                        cur_tags.append(PACKING_TAG_NAME)
+                        order.admin_tags = tags_to_db(cur_tags)
+                    elif not any_packing and has_tag:
+                        order.admin_tags = tags_to_db(
+                            [t for t in cur_tags if t.strip().lower() != PACKING_TAG_KEY]
+                        )
         db.query(Order).filter(Order.id.in_(affected_order_ids)).update(
             {Order.updated_at: now}, synchronize_session=False
         )
@@ -472,15 +578,30 @@ def tag_filter_clause(tag: str):
     t = normalize_tags([tag])
     if not t:
         return None
-    esc = t[0].lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return func.lower(func.coalesce(Order.admin_tags, "")).like(f"%,{esc},%", escape="\\")
+    low = t[0].lower()
+    esc = low.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    tag_match = func.lower(func.coalesce(Order.admin_tags, "")).like(f"%,{esc},%", escape="\\")
+    if low == COD_EDITED_TAG_KEY:
+        from app.models.order_shipment import EmsShippingRecord
+
+        ems_cod_edited = exists().where(
+            _ems_link_condition(),
+            EmsShippingRecord.cod_edited_at.isnot(None),
+        )
+        return or_(tag_match, ems_cod_edited)
+    return tag_match
 
 
 def set_order_tags(db: Session, order_id: int, tags: Sequence[str]) -> Order:
     order = db.query(Order).filter(Order.id == order_id).first()
     if order is None:
         raise PurchaseFlowError("Không tìm thấy đơn")
-    order.admin_tags = tags_to_db(normalize_tags(tags))
+    clean = normalize_tags(tags)
+    order.admin_tags = tags_to_db(clean)
+    if not any(t.strip().lower() == PACKING_TAG_KEY for t in clean):
+        for it in order.items or []:
+            if it.packing_at is not None:
+                it.packing_at = None
     db.flush()
     return order
 
@@ -490,6 +611,12 @@ def _tag_counts(db: Session) -> Dict[str, int]:
     for (raw,) in db.query(Order.admin_tags).filter(Order.admin_tags.isnot(None)).all():
         for tag in tags_from_db(raw):
             counts[tag.lower()] = counts.get(tag.lower(), 0) + 1
+    # Đồng bộ tự động số đơn «Sửa COD» với vận đơn đã sửa COD bên Vận chuyển EMS
+    cod_clause = tag_filter_clause(COD_EDITED_TAG_NAME)
+    if cod_clause is not None:
+        counts[COD_EDITED_TAG_KEY] = int(
+            db.query(func.count(Order.id)).filter(cod_clause).scalar() or 0
+        )
     return counts
 
 
@@ -587,6 +714,14 @@ _EXPORT_CHANNEL_LABELS = {
 
 
 def _export_item_status_label(order: Order, item: Optional[OrderItem]) -> str:
+    if item is not None:
+        ps = (item.purchase_status or "").strip()
+        if ps == "out_of_stock":
+            return "Hết hàng"
+        if ps == "defect":
+            return "Hàng lỗi"
+        if ps == "cancelled":
+            return "Khách huỷ"
     st = getattr(order.status, "value", order.status) or ""
     if st == OrderStatus.RETURNED.value:
         return "Đơn hoàn"
@@ -598,13 +733,6 @@ def _export_item_status_label(order: Order, item: Optional[OrderItem]) -> str:
         return "Đã gửi"
     if item is None:
         return "Chưa gửi"
-    ps = (item.purchase_status or "").strip()
-    if ps == "out_of_stock":
-        return "Hết hàng"
-    if ps == "defect":
-        return "Hàng lỗi"
-    if ps == "cancelled":
-        return "Khách huỷ"
     if item.received_at is not None:
         return "Về kho"
     if item.purchased_at is not None or (item.tq_order_no or "").strip():

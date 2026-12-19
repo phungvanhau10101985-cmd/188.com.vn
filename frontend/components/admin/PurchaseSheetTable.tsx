@@ -39,6 +39,8 @@ type Field = 'product_sku' | 'tq_order_no' | 'tq_tracking_no';
 type SheetCol = Field | 'status_code' | 'weight_grams' | 'cod_amount';
 
 const LATE_DAYS = 10;
+const PACKING_TAG_NAME = 'Đang đóng hàng';
+const PACKING_TAG_KEY = PACKING_TAG_NAME.toLowerCase();
 
 function matchesSearchCell(value: string | null | undefined, query?: string): boolean {
   const q = (query || '').trim().toLowerCase();
@@ -57,6 +59,31 @@ function getStatusBadge(
   it: AdminOrderItem | null,
   stageCodeMap: Map<PurchaseStage, number>,
 ): { code: number | null; label: string; cls: string; numCls: string } {
+  // Dòng đã đánh dấu Hết hàng / Hàng lỗi / Khách huỷ không gửi theo đơn → luôn giữ đúng nhãn dòng đó kể cả khi đơn đã gửi các SP còn lại.
+  if (it?.purchase_status === 'out_of_stock') {
+    return {
+      code: stageCodeMap.get('out_of_stock') ?? null,
+      label: 'Hết hàng',
+      cls: 'border-red-200 bg-red-50 font-medium text-red-700',
+      numCls: 'bg-red-600 text-white',
+    };
+  }
+  if (it?.purchase_status === 'defect') {
+    return {
+      code: null,
+      label: 'Hàng lỗi',
+      cls: 'border-amber-200 bg-amber-50 font-medium text-amber-800',
+      numCls: 'bg-amber-600 text-white',
+    };
+  }
+  if (it?.purchase_status === 'cancelled') {
+    return {
+      code: null,
+      label: 'Khách huỷ',
+      cls: 'border-slate-200 bg-slate-100 text-slate-500',
+      numCls: 'bg-slate-500 text-white',
+    };
+  }
   if (order.status === 'returned') {
     return {
       code: stageCodeMap.get('returned') ?? null,
@@ -85,30 +112,6 @@ function getStatusBadge(
       label: 'Chưa gửi',
       cls: 'border-amber-200 bg-amber-50 text-amber-800',
       numCls: 'bg-amber-600 text-white',
-    };
-  }
-  if (it.purchase_status === 'out_of_stock') {
-    return {
-      code: stageCodeMap.get('out_of_stock') ?? null,
-      label: 'Hết hàng',
-      cls: 'border-red-200 bg-red-50 font-medium text-red-700',
-      numCls: 'bg-red-600 text-white',
-    };
-  }
-  if (it.purchase_status === 'defect') {
-    return {
-      code: null,
-      label: 'Hàng lỗi',
-      cls: 'border-amber-200 bg-amber-50 font-medium text-amber-800',
-      numCls: 'bg-amber-600 text-white',
-    };
-  }
-  if (it.purchase_status === 'cancelled') {
-    return {
-      code: null,
-      label: 'Khách huỷ',
-      cls: 'border-slate-200 bg-slate-100 text-slate-500',
-      numCls: 'bg-slate-500 text-white',
     };
   }
   if (it.received_at) {
@@ -428,6 +431,32 @@ export default function PurchaseSheetTable({
     }
   };
 
+  const removeItemPacking = async (order: AdminOrder, it: AdminOrderItem, busyKey: number) => {
+    setBusy([busyKey], true);
+    try {
+      if (it.packing_at) {
+        const updated = await adminOrderAPI.updateItemsPurchase({
+          item_ids: [it.id],
+          packing: false,
+        });
+        const next = updated.find((o) => o.id === order.id);
+        if (next) onChanged(next);
+        onTagsChanged();
+      } else {
+        const nextTags = (order.admin_tags ?? []).filter(
+          (t) => t.trim().toLowerCase() !== PACKING_TAG_KEY,
+        );
+        const updated = await adminOrderAPI.setOrderTags(order.id, nextTags);
+        onChanged(updated);
+        onTagsChanged();
+      }
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Không gỡ được trạng thái đang đóng hàng');
+    } finally {
+      setBusy([busyKey], false);
+    }
+  };
+
   const applyQuickCodes = async (order: AdminOrder, it: AdminOrderItem | null) => {
     const key = it ? it.id : -order.id;
     const raw = (codeDraft[key] || '').trim();
@@ -455,18 +484,21 @@ export default function PurchaseSheetTable({
       purchase_status?: string;
       purchased?: boolean;
       received?: boolean;
+      packing?: boolean;
       tq_tracking_no?: string;
     } | null = null;
     let orderStatusTarget: string | null = null;
-    let nextTags = [...(order.admin_tags ?? [])];
+    const nextTags = [...(order.admin_tags ?? [])];
     let tagsChanged = false;
+    let packingTouched = false;
 
     if (resetToUnpurchased) {
       if (it?.tq_order_no) {
         onError('Dòng đã có mã đơn TQ — xoá mã đơn TQ trước khi chuyển về «Chưa đặt»');
         return;
       }
-      itemPatch = { purchase_status: '', purchased: false, received: false };
+      itemPatch = { purchase_status: '', purchased: false, received: false, packing: false };
+      packingTouched = true;
       if (order.status === 'returned') orderStatusTarget = 'processing';
     }
 
@@ -478,30 +510,32 @@ export default function PurchaseSheetTable({
               onError('Dòng đã có mã đơn TQ — xoá mã đơn TQ trước khi chuyển về «Chưa đặt»');
               return;
             }
-            itemPatch = { purchase_status: '', purchased: false, received: false };
+            itemPatch = { ...(itemPatch || {}), purchase_status: '', purchased: false, received: false, packing: false };
+            packingTouched = true;
             if (order.status === 'returned') orderStatusTarget = 'processing';
             break;
           case 'purchased':
-            itemPatch = { purchase_status: '', purchased: true, received: false };
+            itemPatch = { ...(itemPatch || {}), purchase_status: '', purchased: true, received: false };
             if (order.status === 'returned') orderStatusTarget = 'processing';
             break;
           case 'no_tracking':
-            itemPatch = { purchase_status: '', purchased: true, received: false, tq_tracking_no: '' };
+            itemPatch = { ...(itemPatch || {}), purchase_status: '', purchased: true, received: false, tq_tracking_no: '' };
             if (order.status === 'returned') orderStatusTarget = 'processing';
             break;
           case 'waiting_arrival':
-            itemPatch = { purchase_status: '', purchased: true, received: false };
+            itemPatch = { ...(itemPatch || {}), purchase_status: '', purchased: true, received: false };
             if (order.status === 'returned') orderStatusTarget = 'processing';
             break;
           case 'ready_to_ship':
-            itemPatch = { purchase_status: '', purchased: true, received: true };
+            itemPatch = { ...(itemPatch || {}), purchase_status: '', purchased: true, received: true };
             if (order.status === 'returned') orderStatusTarget = 'processing';
             break;
           case 'shipped':
             orderStatusTarget = 'shipping';
             break;
           case 'out_of_stock':
-            itemPatch = { purchase_status: 'out_of_stock', received: false };
+            itemPatch = { ...(itemPatch || {}), purchase_status: 'out_of_stock', received: false, packing: false };
+            packingTouched = true;
             if (order.status === 'returned') orderStatusTarget = 'processing';
             break;
           case 'returned':
@@ -510,10 +544,18 @@ export default function PurchaseSheetTable({
         }
       } else {
         const lower = entry.tag.trim().toLowerCase();
-        const existsIdx = nextTags.findIndex((t) => t.trim().toLowerCase() === lower);
-        if (existsIdx >= 0) nextTags.splice(existsIdx, 1);
-        else nextTags.push(entry.tag);
-        tagsChanged = true;
+        if (lower === PACKING_TAG_KEY && it) {
+          // Đánh số 8 trên từng dòng sản phẩm: chỉ đánh dấu thêm cho dòng đó, không tự gỡ dòng khác.
+          itemPatch = { ...(itemPatch || {}), packing: true };
+          packingTouched = true;
+        } else {
+          // Tag mức đơn: gõ số chỉ gắn thêm (không tự gỡ khi gõ lại ở dòng khác; muốn gỡ bấm × trên nhãn).
+          const existsIdx = nextTags.findIndex((t) => t.trim().toLowerCase() === lower);
+          if (existsIdx < 0) {
+            nextTags.push(entry.tag);
+            tagsChanged = true;
+          }
+        }
       }
     }
 
@@ -521,8 +563,20 @@ export default function PurchaseSheetTable({
     try {
       let latest: AdminOrder | null = null;
       if (itemPatch && it) {
-        const updated = await adminOrderAPI.updateItemsPurchase({ item_ids: [it.id], ...itemPatch });
+        let targetIds = [it.id];
+        if (itemPatch.packing === true && order.items.length > 1) {
+          const hadOrderPackingTag = (order.admin_tags ?? []).some(
+            (t) => t.trim().toLowerCase() === PACKING_TAG_KEY,
+          );
+          const anyItemPacking = order.items.some((x) => Boolean(x.packing_at));
+          // Đơn cũ đang hiện [8] Đang đóng hàng ở dòng đầu (chưa có packing_at) → giữ lại dòng đầu khi đánh 8 dòng khác.
+          if (hadOrderPackingTag && !anyItemPacking && order.items[0].id !== it.id) {
+            targetIds = [order.items[0].id, it.id];
+          }
+        }
+        const updated = await adminOrderAPI.updateItemsPurchase({ item_ids: targetIds, ...itemPatch });
         latest = updated.find((o) => o.id === order.id) ?? latest;
+        if (packingTouched) onTagsChanged();
       }
       if (orderStatusTarget && orderStatusTarget !== order.status) {
         latest = await adminOrderAPI.updateOrder(order.id, {
@@ -605,22 +659,22 @@ export default function PurchaseSheetTable({
         }
       }}
     >
-      <table className="w-full min-w-[73rem] table-fixed border-collapse text-xs">
+      <table className="w-full min-w-[78rem] table-fixed border-collapse text-xs">
         <colgroup>
           <col className="w-7" />
-          <col className="w-[5.8rem]" />
-          <col />
-          <col className="w-[5.5rem]" />
-          <col className="w-[2.7rem]" />
+          <col className="w-[5.6rem]" />
+          <col className="w-[13.5rem]" />
+          <col className="w-[6.2rem]" />
+          <col className="w-[2.8rem]" />
           <col className="w-[2.2rem]" />
-          <col className="w-[5.8rem]" />
+          <col className="w-[6.2rem]" />
           <col className="w-[3.2rem]" />
-          <col className="w-[5.4rem]" />
-          <col className="w-[6.8rem]" />
-          <col className="w-[6.5rem]" />
+          <col className="w-[6.2rem]" />
+          <col className="w-[7.2rem]" />
+          <col className="w-[7rem]" />
           <col className="w-[8.2rem]" />
           <col className="w-[3.8rem]" />
-          <col className="w-[5.6rem]" />
+          <col className="w-[7.4rem]" />
         </colgroup>
         <thead>
           <tr>
@@ -638,22 +692,25 @@ export default function PurchaseSheetTable({
                 '#'
               )}
             </th>
-            <th className={`${th} w-[5.8rem] max-w-[6.2rem] whitespace-nowrap`}>Mã đơn</th>
-            <th className={`${th} min-w-[9rem]`}>Sản phẩm</th>
-            <th className={`${th} w-[5.5rem]`}>Màu</th>
-            <th className={`${th} w-[2.7rem] min-w-[2.7rem] max-w-[2.7rem] px-1 text-center`}>Size</th>
+            <th className={`${th} w-[5.6rem] whitespace-nowrap`}>Mã đơn</th>
+            <th className={`${th} w-[13.5rem]`}>Sản phẩm</th>
+            <th className={`${th} w-[6.2rem]`}>Màu</th>
+            <th className={`${th} w-[2.8rem] px-1 text-center`}>Size</th>
             <th className={`${th} w-[2.2rem] px-1 text-center`}>SL</th>
-            <th className={`${th} w-[5.8rem] whitespace-nowrap`}>Mã SP</th>
+            <th className={`${th} w-[6.2rem] whitespace-nowrap`}>Mã SP</th>
             <th className={`${th} w-[3.2rem] whitespace-nowrap`}>Link</th>
-            <th className={`${th} w-[5.4rem] whitespace-nowrap`}>Shop TQ</th>
-            <th className={`${th} w-[6.8rem] whitespace-nowrap`}>Mã đơn TQ</th>
-            <th className={`${th} w-[6.5rem] whitespace-nowrap`}>Mã VC TQ</th>
+            <th className={`${th} w-[6.2rem] whitespace-nowrap`}>Shop TQ</th>
+            <th className={`${th} w-[7.2rem] whitespace-nowrap`}>Mã đơn TQ</th>
+            <th className={`${th} w-[7rem] whitespace-nowrap`}>Mã VC TQ</th>
             <th className={`${th} w-[8.2rem] whitespace-nowrap`}>Trạng thái</th>
             <th className={`${th} w-[3.8rem] whitespace-nowrap text-center`} title="Trọng lượng đóng gói (gram) — ưu tiên số nhập tay, để trống tự lấy theo DB sản phẩm">
               KL (g)
             </th>
-            <th className={`${th} w-[5.6rem] whitespace-nowrap text-right`} title="Cần thu COD (bấm để sửa khi đóng hàng)">
-              Cần thu
+            <th
+              className={`${th} w-[7.4rem] whitespace-nowrap text-right`}
+              title="Từ trên xuống: Tổng tiền · Đã cọc · Cần thu COD (bấm vào số Cần thu để sửa)"
+            >
+              Số tiền
             </th>
           </tr>
         </thead>
@@ -750,35 +807,92 @@ export default function PurchaseSheetTable({
               </td>
             );
             const dueCell = (
-              <td className={`${td} w-[5.6rem] whitespace-nowrap p-0.5 text-right`} rowSpan={span}>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={codDraft[order.id] ?? formatVnd(due)}
-                  onChange={(e) => setCodDraft((d) => ({ ...d, [order.id]: e.target.value }))}
-                  onFocus={(e) => {
-                    setCodDraft((d) => ({ ...d, [order.id]: String(Math.round(due)) }));
-                    window.setTimeout(() => e.target.select(), 0);
-                  }}
-                  onBlur={() => void saveCod(order)}
-                  onKeyDown={(e) => onCellKey(e, 'cod_amount', oi)}
-                  data-sheet-col="cod_amount"
-                  data-sheet-row={oi}
-                  disabled={orderBusy}
-                  title="Bấm để sửa số tiền COD thu khi giao (VD: 450k hoặc 450000)"
-                  aria-label={`Số tiền COD cần thu — ${order.order_code}`}
-                  className="w-[5.2rem] rounded border border-transparent bg-transparent px-1 py-0.5 text-right font-semibold tabular-nums text-gray-900 hover:border-gray-300 focus:border-[#ea580c] focus:bg-white focus:outline-none disabled:opacity-50"
-                />
-                <p className="px-1 text-[10px] tabular-nums text-gray-400">{formatVnd(order.total_amount)}</p>
+              <td className={`${td} w-[7.4rem] whitespace-nowrap p-0.5 text-right`} rowSpan={span}>
+                <div
+                  className="flex items-center justify-between gap-1 px-1 text-[10px] leading-tight text-gray-500"
+                  title="Tổng tiền đơn hàng"
+                >
+                  <span>Tổng</span>
+                  <span className="font-medium tabular-nums text-gray-700">{formatVnd(order.total_amount)}</span>
+                </div>
+                <div
+                  className="mt-0.5 flex items-center justify-between gap-1 px-1 text-[10px] leading-tight text-emerald-700"
+                  title="Tiền khách đã đặt cọc"
+                >
+                  <span>Cọc</span>
+                  <span className="font-medium tabular-nums">{formatVnd(order.deposit_paid || 0)}</span>
+                </div>
+                <div
+                  className="mt-0.5 flex items-center justify-between gap-1 border-t border-gray-100 pt-0.5"
+                  title="Cần thu COD (bấm vào số để sửa)"
+                >
+                  <span className="pl-1 text-[10px] font-semibold text-[#ea580c]">Thu</span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={codDraft[order.id] ?? formatVnd(due)}
+                    onChange={(e) => setCodDraft((d) => ({ ...d, [order.id]: e.target.value }))}
+                    onFocus={(e) => {
+                      setCodDraft((d) => ({ ...d, [order.id]: String(Math.round(due)) }));
+                      window.setTimeout(() => e.target.select(), 0);
+                    }}
+                    onBlur={() => void saveCod(order)}
+                    onKeyDown={(e) => onCellKey(e, 'cod_amount', oi)}
+                    data-sheet-col="cod_amount"
+                    data-sheet-row={oi}
+                    disabled={orderBusy}
+                    title="Bấm để sửa số tiền COD thu khi giao (VD: 450k hoặc 450000)"
+                    aria-label={`Số tiền COD cần thu — ${order.order_code}`}
+                    className="w-[4.8rem] rounded border border-transparent bg-transparent px-1 py-0 text-right text-[11px] font-bold tabular-nums text-gray-900 hover:border-gray-300 focus:border-[#ea580c] focus:bg-white focus:outline-none disabled:opacity-50"
+                  />
+                </div>
               </td>
             );
 
-            const renderTagChips = (busyKey: number) => {
-              const tags = order.admin_tags ?? [];
-              if (tags.length === 0) return null;
+            const anyItemHasPackingAt = items.some((x) => Boolean(x.packing_at));
+            const orderHasPackingTag = (order.admin_tags ?? []).some(
+              (t) => t.trim().toLowerCase() === PACKING_TAG_KEY,
+            );
+            const packingCode = tagCodeMap.get(PACKING_TAG_KEY);
+
+            const renderTagChips = (busyKey: number, item?: AdminOrderItem, isFirstRow = true) => {
+              const allOrderTags = order.admin_tags ?? [];
+              const otherOrderTags = item
+                ? isFirstRow
+                  ? allOrderTags.filter((t) => t.trim().toLowerCase() !== PACKING_TAG_KEY)
+                  : []
+                : allOrderTags;
+              const showItemPacking = Boolean(
+                item && (Boolean(item.packing_at) || (!anyItemHasPackingAt && orderHasPackingTag && isFirstRow)),
+              );
+              if (!showItemPacking && otherOrderTags.length === 0) return null;
               return (
                 <div className="mt-1 flex flex-wrap items-center gap-1">
-                  {tags.map((t) => {
+                  {showItemPacking && item ? (
+                    <span
+                      key={`packing-${item.id}`}
+                      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${tagColorClass(PACKING_TAG_NAME)}`}
+                    >
+                      {packingCode != null ? (
+                        <span
+                          className={`inline-flex h-3.5 min-w-[0.9rem] items-center justify-center rounded px-0.5 font-mono text-[9px] font-bold ${tagNumColorClass(PACKING_TAG_NAME)}`}
+                        >
+                          {packingCode}
+                        </span>
+                      ) : null}
+                      <span>{PACKING_TAG_NAME}</span>
+                      <button
+                        type="button"
+                        disabled={busyIds.has(busyKey)}
+                        onClick={() => void removeItemPacking(order, item, busyKey)}
+                        className="ml-0.5 opacity-60 hover:text-red-600 hover:opacity-100"
+                        aria-label={`Gỡ ${PACKING_TAG_NAME} khỏi ${item.product_name}`}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ) : null}
+                  {otherOrderTags.map((t) => {
                     const tc = tagCodeMap.get(t.trim().toLowerCase());
                     return (
                       <span
@@ -956,13 +1070,13 @@ export default function PurchaseSheetTable({
                           <span className="text-amber-700">—</span>
                         )}
                       </td>
-                      <td className={`${td} w-[5.4rem] max-w-[5.4rem]`}>
+                      <td className={`${td} w-[6.2rem]`}>
                         {shopCn ? (
-                          <div className="flex items-center gap-0.5">
+                          <div className="flex items-start gap-0.5">
                             <button
                               type="button"
                               onClick={() => void handleCopyShop(it.id, shopCn)}
-                              className={`min-w-0 flex-1 cursor-pointer truncate text-left text-[11px] transition-colors ${
+                              className={`min-w-0 flex-1 cursor-pointer break-all text-left text-[11px] leading-tight line-clamp-2 transition-colors ${
                                 isShopCopied
                                   ? 'font-medium text-emerald-600'
                                   : 'text-gray-800 hover:text-[#ea580c]'
@@ -1093,7 +1207,7 @@ export default function PurchaseSheetTable({
                             className="w-8 rounded border border-gray-300 bg-white px-1 py-0.5 text-center font-mono text-[11px] focus:border-[#ea580c] focus:outline-none focus:ring-1 focus:ring-[#ea580c] disabled:opacity-50"
                           />
                         </div>
-                        {ii === 0 ? renderTagChips(it.id) : null}
+                        {renderTagChips(it.id, it, ii === 0)}
                       </td>
                       {ii === 0 ? (
                         <>
