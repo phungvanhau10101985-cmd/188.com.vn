@@ -9,6 +9,7 @@ from app.db.session import get_db
 from app.services import sepay as sepay_svc
 from app.services.email_service import schedule_deposit_confirmed_email
 from app.services.facebook_capi import schedule_meta_purchase_capi_for_order
+from app.services.google_sheets_purchase_orders_sync import schedule_purchase_orders_sheet_sync
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ async def _handle_sepay_webhook_post(
         if msg == "ok" and order_id:
             schedule_deposit_confirmed_email(order_id)
             schedule_meta_purchase_capi_for_order(order_id)
+            schedule_purchase_orders_sheet_sync("sepay_deposit")
         return JSONResponse({"success": True}, status_code=201)
 
     err_en = _SEPAY_WEBHOOK_ERROR_EN.get(msg, msg.replace("_", " "))

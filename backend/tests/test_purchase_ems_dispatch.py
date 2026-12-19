@@ -330,6 +330,59 @@ def test_dispatch_multiple_batches_merged_parcel_and_16_col_excel(db, monkeypatc
     assert ws_all.max_row == 4
     assert [ws_all.cell(r, 4).value for r in range(2, 5)] == ["H17122601", "H17122602", "H17122603"]
 
+    # Xuất file IMPORT VẬN CHUYỂN (9 cột mẫu Gui EMS) riêng ĐỢT 1, riêng ĐỢT 2 và CẢ NGÀY + kiểm tra import ngược lại
+    imp1, imp_fname1 = svc.export_ems_shipping_import_excel(db, batch_id=res1["batch_id"])
+    assert imp_fname1 == "IMPORT_VAN_CHUYEN_17-12-2026_DOT_1.xlsx"
+    wb_imp1 = openpyxl.load_workbook(BytesIO(imp1))
+    assert wb_imp1.sheetnames == ["Gui EMS"]
+    ws_imp1 = wb_imp1["Gui EMS"]
+    assert [ws_imp1.cell(1, c).value for c in range(1, 10)] == svc.SHIPPING_IMPORT_HEADERS
+    assert ws_imp1.max_row == 3
+    assert [ws_imp1.cell(2, c).value for c in range(1, 10)] == [
+        "H17122601",
+        "Váy Nữ",
+        0.501,
+        "MINH NGUYỆT",
+        "Đường số 40CL, Phường Cát Lái, TP HCM",
+        "0905107570",
+        1_274_000,
+        "B9886/L/2",
+        "DH2106",
+    ]
+    assert [ws_imp1.cell(3, c).value for c in range(1, 10)] == [
+        "H17122602",
+        "Giày Nam, Áo Polo Zalo",
+        1.9,
+        "ANH HẢI",
+        "287 Quang Trung, Đồng Hới",
+        "0983851991",
+        1_150_000,
+        "G01/41/1",
+        "DH2107, DH2108",
+    ]
+    # Round-trip: đưa thẳng file xuất này vào parser import của trang Vận chuyển EMS phải đọc khớp 100%!
+    parsed_back, _ = ems_imp.parse_ems_export_rows(imp1)
+    assert len(parsed_back) == 2
+    assert parsed_back[0]["reference_code"] == "H17122601"
+    assert parsed_back[0]["order_code"] == "DH2106"
+    assert parsed_back[0]["cod_amount"] == 1_274_000
+    assert parsed_back[1]["reference_code"] == "H17122602"
+    assert parsed_back[1]["order_code"] == "DH2107"
+    assert parsed_back[1]["cod_amount"] == 1_150_000
+
+    imp2, imp_fname2 = svc.export_ems_shipping_import_excel(db, batch_id=res2["batch_id"])
+    assert imp_fname2 == "IMPORT_VAN_CHUYEN_17-12-2026_DOT_2.xlsx"
+    ws_imp2 = openpyxl.load_workbook(BytesIO(imp2))["Gui EMS"]
+    assert ws_imp2.max_row == 2
+    assert ws_imp2.cell(2, 1).value == "H17122603"
+    assert ws_imp2.cell(2, 9).value == "DH2109"
+
+    imp_all, imp_fname_all = svc.export_ems_shipping_import_excel(db, dispatch_date=d)
+    assert imp_fname_all == "IMPORT_VAN_CHUYEN_17-12-2026_CA_NGAY.xlsx"
+    ws_imp_all = openpyxl.load_workbook(BytesIO(imp_all))["Gui EMS"]
+    assert ws_imp_all.max_row == 4
+    assert [ws_imp_all.cell(r, 1).value for r in range(2, 5)] == ["H17122601", "H17122602", "H17122603"]
+
 
 def test_search_orders_by_tracking_numbers(db):
     """Gõ mã vận chuyển TQ / mã đơn TQ / mã EMS vào ô tìm kiếm tự động lọc đúng đơn."""

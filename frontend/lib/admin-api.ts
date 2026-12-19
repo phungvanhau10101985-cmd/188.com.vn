@@ -465,6 +465,36 @@ export interface PurchaseReceiveResult {
   same_phone_ready: { order_id: number; order_code: string; customer_name: string }[];
 }
 
+export interface PurchaseGoogleSheetSyncStatus {
+  enabled: boolean;
+  spreadsheet_id: string;
+  sheet_gid: number;
+  sheet_url: string;
+  debounce_seconds: number;
+  syncing: boolean;
+  last_synced_at: string | null;
+  last_attempt_at: string | null;
+  last_row_count: number;
+  last_order_count: number;
+  last_duration_ms: number | null;
+  last_error: string | null;
+  last_reason: string | null;
+  sheet_title: string | null;
+}
+
+export interface PurchaseGoogleSheetSyncResult {
+  ok: boolean;
+  synced: boolean;
+  skipped_unchanged: boolean;
+  orders_count: number;
+  rows_count: number;
+  sheet_title: string | null;
+  sheet_url: string;
+  synced_at: string | null;
+  duration_ms: number;
+  status?: PurchaseGoogleSheetSyncStatus;
+}
+
 /** Kết quả gửi email «Đã nhận cọc» khi admin xác nhận cọc. */
 export interface DepositConfirmedEmailResult {
   sent: boolean;
@@ -3675,14 +3705,30 @@ export const adminOrderAPI = {
   listEmsDispatchBatches: (limit = 80) =>
     fetchAdmin<{ dates: EmsDispatchDateGroup[] }>(`/orders/admin/purchase/ems-dispatch-batches?limit=${limit}`),
 
-  /** Xuất file Excel gửi EMS đúng 16 cột mẫu (A–P) theo đợt hoặc cả ngày. */
-  exportEmsDispatchExcel: (params: { batch_id?: number; dispatch_date?: string }) => {
+  /** Xuất file Excel theo đợt hoặc cả ngày: 16 cột gửi EMS (`ems_16`) hoặc 9 cột import trang Vận chuyển (`shipping_import`). */
+  exportEmsDispatchExcel: (params: {
+    batch_id?: number;
+    dispatch_date?: string;
+    format?: 'ems_16' | 'shipping_import';
+  }) => {
     const sp = new URLSearchParams();
     if (params.batch_id != null) sp.set('batch_id', String(params.batch_id));
     if (params.dispatch_date) sp.set('dispatch_date', params.dispatch_date);
-    const fallback = `HANG_GUI_EMS_${params.dispatch_date || new Date().toISOString().slice(0, 10)}.xlsx`;
+    if (params.format) sp.set('format', params.format);
+    const prefix = params.format === 'shipping_import' ? 'IMPORT_VAN_CHUYEN' : 'HANG_GUI_EMS';
+    const fallback = `${prefix}_${params.dispatch_date || new Date().toISOString().slice(0, 10)}.xlsx`;
     return downloadAdminGetXlsx(`/orders/admin/purchase/ems-dispatch-export?${sp.toString()}`, fallback);
   },
+
+  /** Trạng thái đồng bộ thời gian thực sang Google Sheet. */
+  getPurchaseSheetSyncStatus: () =>
+    fetchAdmin<PurchaseGoogleSheetSyncStatus>('/orders/admin/purchase/google-sheet-sync/status'),
+
+  /** Đồng bộ ngay toàn bộ bảng Quản lý đơn đặt và gửi lên Google Sheet. */
+  triggerPurchaseSheetSync: () =>
+    fetchAdmin<PurchaseGoogleSheetSyncResult>('/orders/admin/purchase/google-sheet-sync', {
+      method: 'POST',
+    }),
 
   /** null = giữ nguyên, '' = xoá */
   updateItemsPurchase: (data: {

@@ -3,7 +3,47 @@ from sqlalchemy import Column, Integer, String, Boolean, DateTime, Enum, Text, F
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 import enum
+import re
 from app.db.base import Base
+
+_PURE_DIGITS_8PLUS_RE = re.compile(r"^\d{8,}$")
+_A188_SHORT_CODE_RE = re.compile(r"a188([A-Za-z][A-Za-z0-9/_-]{1,30})$", re.IGNORECASE)
+
+
+def is_polluted_variant_sku_snapshot(val: str | None) -> bool:
+    """
+    Nhận diện `product_sku_snapshot` bị lưu nhầm từ skuId số của 1688 (vd 6130592272410)
+    hoặc tên màu biến thể (vd 'màu đen', 'B1859 # đỏ rượu') thay vì mã SP dạng chữ+số (W8059, B7139).
+    Giữ nguyên các mã hợp lệ như W8059, B7139, Q0140/37/1, CL3009/38, A690798493077/M/17.
+    """
+    s = (val or "").strip()
+    if not s:
+        return True
+    if _PURE_DIGITS_8PLUS_RE.match(s):
+        return True
+    if not any(ch.isdigit() for ch in s):
+        return True
+    if " " in s or "#" in s:
+        return True
+    return False
+
+
+def extract_product_short_code(product) -> str | None:
+    """Lấy mã SP chuẩn của shop (dạng chữ+4 số như W8059, B7139) từ đối tượng Product."""
+    if product is None:
+        return None
+    code = (getattr(product, "code", None) or "").strip()
+    if code:
+        return code[:100]
+    pid = (getattr(product, "product_id", None) or "").strip()
+    if pid:
+        m = _A188_SHORT_CODE_RE.search(pid)
+        if m:
+            return m.group(1).upper()[:100]
+    base_sku = (getattr(product, "base_sku", None) or "").strip()
+    if base_sku:
+        return base_sku[:100]
+    return pid[:100] or None
 
 class OrderStatus(enum.Enum):
     PENDING = "pending"              # Chờ xác nhận
@@ -209,7 +249,11 @@ class OrderItem(Base):
 
     @property
     def product_sku(self):
-        return self.product_sku_snapshot or (self.product.code if self.product else None)
+        snap = (self.product_sku_snapshot or "").strip()
+        prod_code = extract_product_short_code(self.product) if self.product else None
+        if snap and (not prod_code or not is_polluted_variant_sku_snapshot(snap)):
+            return snap
+        return prod_code or (snap or None)
 
     @property
     def product_url(self):

@@ -63,15 +63,14 @@ def _checkout_color_name(product: Any, requested: Any, cart_line: Any) -> Option
 
 
 def _checkout_sku_snapshot(product: Any, selected_color: Optional[str], selected_size: Optional[str]) -> Optional[str]:
-    from app.services.variant_sale_price import resolve_variant_quote
+    """
+    Lưu mã sản phẩm chuẩn của shop (vd W8059, B7139, HN256/XL) vào đơn hàng —
+    KHÔNG lấy sku_code biến thể 1688 (dãy số 12-13 chữ số như 6130592272410 hay tên màu).
+    """
+    del selected_color, selected_size
+    from app.models.order import extract_product_short_code
 
-    quote = resolve_variant_quote(product, selected_color, selected_size)
-    code = ""
-    if quote and quote.get("sku_code"):
-        code = str(quote["sku_code"]).strip()
-    if not code:
-        code = str(getattr(product, "code", "") or "").strip()
-    return code[:100] or None
+    return extract_product_short_code(product)
 
 
 def group_checkout_items(items: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:

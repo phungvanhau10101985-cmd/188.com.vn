@@ -858,6 +858,15 @@ def _start_api_singleton_daemons() -> None:
             )
     except Exception as _e_hdm:
         print(f"   ⚠️  Hàng Đặt Mới autofill startup: {_e_hdm}")
+    try:
+        from app.services.google_sheets_purchase_orders_sync import (
+            start_purchase_orders_sheet_sync_daemon_if_enabled,
+        )
+
+        if start_purchase_orders_sheet_sync_daemon_if_enabled():
+            print("   📊 Đồng bộ Google Sheet «Quản lý đơn đặt và gửi»: BẬT (real-time + định kỳ).")
+    except Exception as _e_pos:
+        print(f"   ⚠️  Purchase orders Google Sheet sync startup: {_e_pos}")
 
 
 _ensure_newsletter_router()

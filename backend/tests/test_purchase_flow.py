@@ -487,3 +487,71 @@ def test_per_item_packing_does_not_unset_sibling_items(db):
     db.refresh(o)
     assert all(it.packing_at is None for it in o.items)
     assert "Đang đóng hàng" not in pf.tags_from_db(o.admin_tags)
+
+
+def test_order_item_sku_uses_product_short_code_not_1688_numeric_skuid(db):
+    """Mã SP phải là mã chuẩn (vd W8059), không lấy dãy số skuId 1688 (6130592272410) hay tên màu."""
+    from app.services.checkout_fulfillment import _checkout_sku_snapshot
+
+    p = Product(
+        product_id="A1077249215034a188W8059",
+        code="W8059",
+        name="Áo măng tô nam",
+        slug="ao-mang-to-nam-w8059",
+        price=1_200_000,
+        product_info={
+            "variants": [
+                {"color": "màu đen", "size": "L", "price": 1_200_000, "sku_code": "6130592272410"},
+            ]
+        },
+    )
+    db.add(p)
+    db.flush()
+
+    # Checkout không được lưu skuId số 1688 vào product_sku_snapshot
+    assert _checkout_sku_snapshot(p, "màu đen", "L") == "W8059"
+
+    # Dữ liệu cũ bị lưu nhầm skuId 1688 hoặc tên màu → tự hiển thị đúng W8059
+    o = _order(db, "DH2463", n_items=3)
+    it_num, it_color, it_manual = o.items
+    for it in (it_num, it_color, it_manual):
+        it.product_id = p.id
+    it_num.product_sku_snapshot = "6130592272410"
+    it_color.product_sku_snapshot = "màu đen"
+    it_manual.product_sku_snapshot = "Q0140/37/1"
+    db.commit()
+    for it in (it_num, it_color, it_manual):
+        db.refresh(it)
+
+    assert it_num.product_sku == "W8059"
+    assert it_color.product_sku == "W8059"
+    # Mã hợp lệ admin sửa tay vẫn giữ nguyên
+    assert it_manual.product_sku == "Q0140/37/1"
+
+
+def test_partial_purchased_multi_item_order_appears_in_purchased_and_need_purchase(db):
+    """Đơn ghép 3 SP mới đặt 1 SP, 2 SP chưa đặt → xuất hiện ở cả «Đã đặt» lẫn «Chưa đặt hàng»."""
+    o = _order(db, "DH2463", n_items=3)
+    i1, i2, i3 = o.items
+    db.commit()
+
+    assert _codes(db, "purchased") == []
+    assert _codes(db, "need_purchase") == ["DH2463"]
+
+    # Chỉ đặt 1 trong 3 sản phẩm
+    pf.update_items(db, [i1.id], purchased=True)
+    db.commit()
+
+    assert _codes(db, "purchased") == ["DH2463"]
+    assert _codes(db, "need_purchase") == ["DH2463"]
+    assert _codes(db, "waiting_arrival") == ["DH2463"]
+    assert _codes(db, "ready_to_ship") == []
+
+    # Nếu 2 SP kia đánh dấu hết hàng → rời «Chưa đặt hàng», vẫn ở «Đã đặt»
+    pf.update_items(db, [i2.id, i3.id], purchase_status="out_of_stock")
+    db.commit()
+    assert _codes(db, "purchased") == ["DH2463"]
+    assert _codes(db, "need_purchase") == []
+    assert _codes(db, "out_of_stock") == ["DH2463"]
+
+

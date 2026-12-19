@@ -1115,6 +1115,35 @@ class Settings:
             self.GOOGLE_SHEETS_PRODUCT_CATALOG_SHEET_GID: int = int(_gpc_gid) if _gpc_gid else 0
         except ValueError:
             self.GOOGLE_SHEETS_PRODUCT_CATALOG_SHEET_GID = 0
+
+        # Đồng bộ thời gian thực bảng «Quản lý đơn đặt và gửi» sang Google Sheet (tab «Đồng bộ từ web»)
+        _gpo_en = (os.getenv("GOOGLE_SHEETS_PURCHASE_ORDERS_SYNC_ENABLED") or "false").strip().lower()
+        self.GOOGLE_SHEETS_PURCHASE_ORDERS_SYNC_ENABLED: bool = _gpo_en not in (
+            "0", "false", "no", "off", "disabled"
+        )
+        self.GOOGLE_SHEETS_PURCHASE_ORDERS_SPREADSHEET_ID: str = os.getenv(
+            "GOOGLE_SHEETS_PURCHASE_ORDERS_SPREADSHEET_ID",
+            "1oO9uvoKKrD1jzvfCg9ZxxnoJT843lJ0oZM75077nQOI",
+        ).strip()
+        _gpo_gid = os.getenv("GOOGLE_SHEETS_PURCHASE_ORDERS_SHEET_GID", "1240407427").strip()
+        try:
+            self.GOOGLE_SHEETS_PURCHASE_ORDERS_SHEET_GID: int = int(_gpo_gid) if _gpo_gid else 0
+        except ValueError:
+            self.GOOGLE_SHEETS_PURCHASE_ORDERS_SHEET_GID = 0
+        try:
+            self.GOOGLE_SHEETS_PURCHASE_ORDERS_DEBOUNCE_SECONDS: float = max(
+                0.5,
+                float(os.getenv("GOOGLE_SHEETS_PURCHASE_ORDERS_DEBOUNCE_SECONDS", "3") or "3"),
+            )
+        except ValueError:
+            self.GOOGLE_SHEETS_PURCHASE_ORDERS_DEBOUNCE_SECONDS = 3.0
+        try:
+            self.GOOGLE_SHEETS_PURCHASE_ORDERS_POLL_SECONDS: float = max(
+                30.0,
+                float(os.getenv("GOOGLE_SHEETS_PURCHASE_ORDERS_POLL_SECONDS", "180") or "180"),
+            )
+        except ValueError:
+            self.GOOGLE_SHEETS_PURCHASE_ORDERS_POLL_SECONDS = 180.0
         
         # ========================
         # FILE UPLOAD CONFIGURATION

@@ -26,6 +26,11 @@ from app.services.email_service import (
     send_order_received_confirmed_email_task,
 )
 from app.services.facebook_capi import schedule_meta_purchase_capi_for_order
+from app.services.google_sheets_purchase_orders_sync import (
+    get_purchase_orders_sheet_sync_status,
+    schedule_purchase_orders_sheet_sync,
+    sync_purchase_orders_to_google_sheet,
+)
 from app.services import sepay as sepay_svc
 from app.services import affiliate_wallet as affiliate_svc
 from app.services import order_shipment_timeline as shipment_svc
@@ -192,13 +197,15 @@ def create_order(
             request=request,
             user_id=current_user.id if current_user else None,
         )
-        return checkout_fulfillment_svc.create_checkout_fulfillment(
+        out = checkout_fulfillment_svc.create_checkout_fulfillment(
             db=db,
             order_data=order_data,
             current_user=current_user,
             background_tasks=background_tasks,
             meta_ads_context=meta_ads_context,
         )
+        schedule_purchase_orders_sheet_sync("web_order_created")
+        return out
     except Exception:
         db.rollback()
         raise
@@ -745,6 +752,7 @@ def admin_set_order_tags(
         from app.services import partner_fulfillment_export as partner_sync_svc
 
         partner_sync_svc.enqueue_partner_fulfillment_push([order.id])
+    schedule_purchase_orders_sheet_sync("order_tags")
     return order
 
 
@@ -780,6 +788,7 @@ def admin_update_order_packing(
         from app.services import partner_fulfillment_export as partner_sync_svc
 
         partner_sync_svc.enqueue_partner_fulfillment_push([order.id])
+    schedule_purchase_orders_sheet_sync("order_packing")
     return order
 
 
@@ -800,7 +809,7 @@ def admin_purchase_dispatch_ems(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Ngày gửi không hợp lệ (YYYY-MM-DD)") from exc
     try:
-        return dispatch_svc.dispatch_orders_to_ems(
+        out = dispatch_svc.dispatch_orders_to_ems(
             db,
             parcels=[p.model_dump() for p in body.parcels],
             dispatch_date=send_date,
@@ -809,6 +818,31 @@ def admin_purchase_dispatch_ems(
     except dispatch_svc.EmsDispatchError as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    schedule_purchase_orders_sheet_sync("dispatch_ems")
+    return out
+
+
+@router.get("/admin/purchase/google-sheet-sync/status")
+def admin_purchase_google_sheet_sync_status(
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Trạng thái đồng bộ thời gian thực bảng Quản lý đơn đặt và gửi sang Google Sheet."""
+    del current_admin
+    return get_purchase_orders_sheet_sync_status()
+
+
+@router.post("/admin/purchase/google-sheet-sync")
+def admin_purchase_google_sheet_sync_now(
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Đồng bộ ngay bảng Quản lý đơn đặt và gửi lên Google Sheet (bỏ qua cache hash)."""
+    del current_admin
+    try:
+        res = sync_purchase_orders_to_google_sheet(db, force=True, reason="manual_admin")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Đồng bộ Google Sheet thất bại: {exc}") from exc
+    return {**res, "status": get_purchase_orders_sheet_sync_status()}
 
 
 @router.get("/admin/purchase/ems-dispatch-batches")
@@ -829,8 +863,9 @@ def admin_purchase_ems_dispatch_export(
     current_admin: models.AdminUser = Depends(require_module_permission("orders")),
     batch_id: Optional[int] = Query(None, ge=1),
     dispatch_date: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    format: str = Query("ems_16", pattern="^(ems_16|shipping_import)$"),
 ):
-    """Xuất file Excel gửi EMS đúng 16 cột mẫu (A–P) theo 1 đợt gửi hoặc cả ngày gửi."""
+    """Xuất file Excel gửi EMS (16 cột ems_16 hoặc 9 cột mẫu import trang Vận chuyển shipping_import) theo 1 đợt gửi hoặc cả ngày."""
     from datetime import date as date_cls
     from io import BytesIO
     from fastapi.responses import StreamingResponse
@@ -843,7 +878,12 @@ def admin_purchase_ems_dispatch_export(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Ngày gửi không hợp lệ (YYYY-MM-DD)") from exc
     try:
-        xlsx_bytes, filename = dispatch_svc.export_ems_dispatch_excel(
+        exporter = (
+            dispatch_svc.export_ems_shipping_import_excel
+            if format == "shipping_import"
+            else dispatch_svc.export_ems_dispatch_excel
+        )
+        xlsx_bytes, filename = exporter(
             db,
             dispatch_date=parsed_date,
             batch_id=batch_id,
@@ -893,6 +933,7 @@ def admin_update_items_purchase(
         from app.services import partner_fulfillment_export as partner_sync_svc
 
         partner_sync_svc.enqueue_partner_fulfillment_push(ext_ids)
+    schedule_purchase_orders_sheet_sync("items_purchase")
     return orders_out
 
 
@@ -915,6 +956,7 @@ def admin_purchase_tracking_bulk(
         from app.services import partner_fulfillment_export as partner_sync_svc
 
         partner_sync_svc.enqueue_partner_fulfillment_push(affected_ids)
+    schedule_purchase_orders_sheet_sync("tracking_bulk")
     return {"pairs": len(pairs), **out}
 
 
@@ -960,6 +1002,7 @@ def admin_purchase_receive(
             partner_sync_svc.enqueue_partner_fulfillment_push(rec_order_ids)
     except Exception:
         pass
+    schedule_purchase_orders_sheet_sync("purchase_receive")
     return out
 
 
@@ -1218,6 +1261,7 @@ def admin_create_external_order(
         db.rollback()
         raise
     db.refresh(order)
+    schedule_purchase_orders_sheet_sync("external_order_created")
     return order
 
 
@@ -1237,6 +1281,7 @@ def admin_lookup_order_by_code(
     from app.services.order_sla import enrich_admin_orders_external_source
 
     enrich_admin_orders_external_source(db, [order])
+    schedule_purchase_orders_sheet_sync("admin_update_order")
     return order
 
 
@@ -1316,6 +1361,7 @@ async def admin_import_ems_shipment_excel(
         db.rollback()
         raise HTTPException(status_code=400, detail=f"Không đọc được file Excel: {exc}") from exc
 
+    schedule_purchase_orders_sheet_sync("ems_import")
     return payload
 
 
@@ -1566,6 +1612,7 @@ def admin_edit_ems_record_cod(
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    schedule_purchase_orders_sheet_sync("cod_edit")
     return {"ok": True, "row": row}
 
 
@@ -1766,6 +1813,7 @@ def admin_approve_return_received(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    schedule_purchase_orders_sheet_sync("return_received")
     return order
 
 
@@ -1809,21 +1857,24 @@ def admin_confirm_shop_returns_bulk(
         raise HTTPException(status_code=400, detail="Nhập ít nhất một mã EMS hoặc mã tham chiếu.")
     try:
         if text:
-            return shop_return_confirm_svc.confirm_shop_returns_from_text(
+            res = shop_return_confirm_svc.confirm_shop_returns_from_text(
                 db,
                 text,
                 admin_id=current_admin.id,
                 note=body.note,
             )
-        return shop_return_confirm_svc.confirm_shop_returns_from_text(
-            db,
-            "\n".join(codes),
-            admin_id=current_admin.id,
-            note=body.note,
-        )
+        else:
+            res = shop_return_confirm_svc.confirm_shop_returns_from_text(
+                db,
+                "\n".join(codes),
+                admin_id=current_admin.id,
+                note=body.note,
+            )
     except Exception as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    schedule_purchase_orders_sheet_sync("shop_return_confirm")
+    return res
 
 
 @router.get(
@@ -1976,7 +2027,7 @@ async def admin_confirm_shop_returns_excel(
         raise HTTPException(status_code=400, detail="File quá lớn (tối đa 5MB).")
 
     try:
-        return shop_return_confirm_svc.confirm_shop_returns_from_excel(
+        res = shop_return_confirm_svc.confirm_shop_returns_from_excel(
             db,
             raw,
             admin_id=current_admin.id,
@@ -1986,6 +2037,8 @@ async def admin_confirm_shop_returns_excel(
     except Exception as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail=f"Không xử lý được file: {exc}") from exc
+    schedule_purchase_orders_sheet_sync("shop_return_excel")
+    return res
 
 
 @router.get(
@@ -2111,6 +2164,7 @@ def admin_update_order(
     from app.services.order_sla import enrich_admin_orders_external_source
 
     enrich_admin_orders_external_source(db, [order])
+    schedule_purchase_orders_sheet_sync("admin_update_order")
     return order
 
 @router.post("/admin/{order_id}/confirm-deposit", response_model=schemas.AdminOrderDepositConfirmOut)
@@ -2174,6 +2228,7 @@ def admin_confirm_deposit(
     
     db.commit()
     db.refresh(order)
+    schedule_purchase_orders_sheet_sync("confirm_deposit")
 
     deposit_email_out = schemas.DepositConfirmedEmailOut(
         sent=False,
@@ -2259,6 +2314,7 @@ def admin_confirm_deposit_manual(
             raise HTTPException(status_code=400, detail=exc.message) from exc
     db.commit()
     db.refresh(order)
+    schedule_purchase_orders_sheet_sync("confirm_deposit_manual")
     raw_email = deliver_deposit_confirmed_email(order_id)
     deposit_email_out = schemas.DepositConfirmedEmailOut(**raw_email)
     schedule_meta_purchase_capi_for_order(order_id)
@@ -2309,6 +2365,7 @@ def admin_refund_deposit(
 
     db.commit()
     db.refresh(order)
+    schedule_purchase_orders_sheet_sync("refund_deposit")
     return order
 
 

@@ -15,8 +15,12 @@ import {
   type EmsDispatchDateGroup,
   type EmsDispatchResult,
   type OrderTagUsage,
+  type PurchaseGoogleSheetSyncStatus,
   type PurchaseStage,
 } from '@/lib/admin-api';
+
+const DEFAULT_PURCHASE_SHEET_URL =
+  'https://docs.google.com/spreadsheets/d/1oO9uvoKKrD1jzvfCg9ZxxnoJT843lJ0oZM75077nQOI/edit?gid=1240407427#gid=1240407427';
 
 const PAGE_SIZE = 25;
 
@@ -190,9 +194,13 @@ const STAGE_TABS: { key: StageTab; label: string; hint: string }[] = [
   {
     key: 'need_purchase',
     label: 'Chưa đặt hàng',
-    hint: 'Đơn TQ còn sản phẩm chưa mua. Mở link TQ, đặt hàng rồi dán mã đơn hoặc chọn «Đã đặt».',
+    hint: 'Các sản phẩm TQ chưa đặt (ẩn các SP đã đặt trong cùng đơn ghép).',
   },
-  { key: 'purchased', label: 'Đã đặt', hint: 'Đơn TQ đã mua đủ mọi sản phẩm, chưa gửi khách.' },
+  {
+    key: 'purchased',
+    label: 'Đã đặt',
+    hint: 'Các sản phẩm TQ đã đặt hàng, chưa gửi khách (ẩn các SP chưa đặt trong cùng đơn ghép).',
+  },
   {
     key: 'has_tq_order',
     label: 'Có mã đơn TQ',
@@ -411,6 +419,8 @@ export default function UnshippedReceivablePage() {
   const [selectedDispatchBatch, setSelectedDispatchBatch] = useState<string>('all');
   const [exportingEms, setExportingEms] = useState(false);
   const [lastDispatch, setLastDispatch] = useState<EmsDispatchResult | null>(null);
+  const [sheetSyncStatus, setSheetSyncStatus] = useState<PurchaseGoogleSheetSyncStatus | null>(null);
+  const [syncingSheet, setSyncingSheet] = useState(false);
   const loadSeqRef = useRef(0);
   const lastSearchSyncRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
@@ -520,11 +530,19 @@ export default function UnshippedReceivablePage() {
       .catch(() => undefined);
   }, []);
 
+  const refreshSheetSyncStatus = useCallback(() => {
+    adminOrderAPI
+      .getPurchaseSheetSyncStatus()
+      .then(setSheetSyncStatus)
+      .catch(() => undefined);
+  }, []);
+
   useEffect(() => {
     refreshCounts();
     refreshTags();
     refreshDispatchBatches();
-  }, [refreshCounts, refreshTags, refreshDispatchBatches]);
+    refreshSheetSyncStatus();
+  }, [refreshCounts, refreshTags, refreshDispatchBatches, refreshSheetSyncStatus]);
 
   const notify = (type: 'ok' | 'err', msg: string) => {
     if (toastTimerRef.current !== null) {
@@ -584,6 +602,27 @@ export default function UnshippedReceivablePage() {
       }
     }
   }, [appliedSearch, dateFromParam, dateToParam, hasAnyFilter, page, selectedStages, selectedTags, shopFilter]);
+
+  const handleSyncGoogleSheet = async () => {
+    setSyncingSheet(true);
+    try {
+      const res = await adminOrderAPI.triggerPurchaseSheetSync();
+      if (res.status) {
+        setSheetSyncStatus(res.status);
+      } else {
+        refreshSheetSyncStatus();
+      }
+      notify(
+        'ok',
+        `Đã đồng bộ ${res.orders_count} đơn (${res.rows_count} dòng) lên Google Sheet «${res.sheet_title || 'Đồng bộ từ web'}»`,
+      );
+    } catch (err: unknown) {
+      notify('err', err instanceof Error ? err.message : 'Đồng bộ Google Sheet thất bại');
+      refreshSheetSyncStatus();
+    } finally {
+      setSyncingSheet(false);
+    }
+  };
 
   const openOrderByCode = async (code: string) => {
     try {
@@ -768,26 +807,36 @@ export default function UnshippedReceivablePage() {
 
   const activeDateGroup = dispatchDates.find((d) => d.dispatch_date === selectedDispatchDate) || dispatchDates[0] || null;
 
-  const handleExportEmsExcel = async (override?: { batch_id?: number; dispatch_date?: string }) => {
+  const handleExportEmsExcel = async (override?: {
+    batch_id?: number;
+    dispatch_date?: string;
+    format?: 'ems_16' | 'shipping_import';
+  }) => {
+    const fmt = override?.format ?? 'ems_16';
     setExportingEms(true);
     try {
-      if (override) {
-        await adminOrderAPI.exportEmsDispatchExcel(override);
+      if (override && (override.batch_id != null || override.dispatch_date)) {
+        await adminOrderAPI.exportEmsDispatchExcel({ ...override, format: fmt });
       } else if (!activeDateGroup) {
         notify('err', 'Chưa có đợt gửi hàng EMS nào để xuất');
         return;
       } else if (selectedDispatchBatch === 'all' || activeDateGroup.batches.length === 1) {
         if (activeDateGroup.batches.length === 1) {
-          await adminOrderAPI.exportEmsDispatchExcel({ batch_id: activeDateGroup.batches[0].id });
+          await adminOrderAPI.exportEmsDispatchExcel({ batch_id: activeDateGroup.batches[0].id, format: fmt });
         } else {
-          await adminOrderAPI.exportEmsDispatchExcel({ dispatch_date: activeDateGroup.dispatch_date });
+          await adminOrderAPI.exportEmsDispatchExcel({ dispatch_date: activeDateGroup.dispatch_date, format: fmt });
         }
       } else {
-        await adminOrderAPI.exportEmsDispatchExcel({ batch_id: Number(selectedDispatchBatch) });
+        await adminOrderAPI.exportEmsDispatchExcel({ batch_id: Number(selectedDispatchBatch), format: fmt });
       }
-      notify('ok', 'Đã xuất file Excel gửi EMS');
+      notify(
+        'ok',
+        fmt === 'shipping_import'
+          ? 'Đã xuất file Excel import sang Vận chuyển (9 cột Gui EMS)'
+          : 'Đã xuất file Excel gửi EMS (16 cột chuẩn)',
+      );
     } catch (err: unknown) {
-      notify('err', err instanceof Error ? err.message : 'Không xuất được file Excel gửi EMS');
+      notify('err', err instanceof Error ? err.message : 'Không xuất được file Excel');
     } finally {
       setExportingEms(false);
     }
@@ -892,6 +941,46 @@ export default function UnshippedReceivablePage() {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
+          <div className="inline-flex items-center overflow-hidden rounded-lg border border-emerald-300 bg-emerald-50 text-xs font-medium text-emerald-800 sm:text-sm">
+            <a
+              href={sheetSyncStatus?.sheet_url || DEFAULT_PURCHASE_SHEET_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={
+                sheetSyncStatus?.last_synced_at
+                  ? `Mở Google Sheet «${sheetSyncStatus.sheet_title || 'Đồng bộ từ web'}» · Đồng bộ gần nhất: ${new Date(sheetSyncStatus.last_synced_at).toLocaleString('vi-VN')} (${sheetSyncStatus.last_order_count} đơn / ${sheetSyncStatus.last_row_count} dòng)`
+                  : 'Mở bảng tính Google Sheet «Đồng bộ từ web»'
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-2 hover:bg-emerald-100"
+            >
+              <span
+                className={`inline-block h-2 w-2 rounded-full ${
+                  sheetSyncStatus?.last_error
+                    ? 'bg-red-500'
+                    : sheetSyncStatus?.enabled
+                      ? 'bg-emerald-500'
+                      : 'bg-gray-400'
+                }`}
+                title={
+                  sheetSyncStatus?.last_error
+                    ? `Lỗi gần nhất: ${sheetSyncStatus.last_error}`
+                    : sheetSyncStatus?.enabled
+                      ? 'Tự động đồng bộ thời gian thực đang BẬT'
+                      : 'Tự động đồng bộ nền đang tắt (chỉ đồng bộ khi bấm tay)'
+                }
+              />
+              <span>Google Sheet ↗</span>
+            </a>
+            <button
+              type="button"
+              disabled={syncingSheet}
+              onClick={() => void handleSyncGoogleSheet()}
+              title="Đồng bộ toàn bộ đơn đặt & gửi lên Google Sheet ngay lập tức"
+              className="border-l border-emerald-200 bg-white px-2.5 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+            >
+              {syncingSheet ? 'Đang đồng bộ…' : 'Đồng bộ ngay'}
+            </button>
+          </div>
           <button
             type="button"
             onClick={() => setSourcesOpen(true)}
@@ -1161,15 +1250,17 @@ export default function UnshippedReceivablePage() {
                     </option>
                   ))}
                 </select>
-                {activeDateGroup && activeDateGroup.batches.length > 1 ? (
+                {activeDateGroup && activeDateGroup.batches.length >= 1 ? (
                   <select
-                    value={selectedDispatchBatch}
+                    value={activeDateGroup.batches.length === 1 ? String(activeDateGroup.batches[0].id) : selectedDispatchBatch}
                     onChange={(e) => setSelectedDispatchBatch(e.target.value)}
                     disabled={exportingEms}
                     aria-label="Chọn đợt gửi EMS trong ngày"
                     className="rounded border border-blue-200 bg-white px-2 py-1 text-xs text-gray-800 focus:border-blue-500 focus:outline-none"
                   >
-                    <option value="all">Cả ngày ({activeDateGroup.parcel_count} gói)</option>
+                    {activeDateGroup.batches.length > 1 ? (
+                      <option value="all">Cả ngày ({activeDateGroup.parcel_count} gói)</option>
+                    ) : null}
                     {activeDateGroup.batches.map((b) => (
                       <option key={b.id} value={String(b.id)}>
                         Đợt {b.dispatch_seq}
@@ -1180,14 +1271,27 @@ export default function UnshippedReceivablePage() {
                 ) : null}
                 <button
                   type="button"
-                  onClick={() => void handleExportEmsExcel()}
+                  onClick={() => void handleExportEmsExcel({ format: 'ems_16' })}
                   disabled={exportingEms}
+                  title="Xuất file 16 cột nạp cổng EMS theo đợt hoặc cả ngày đang chọn"
                   className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
                 >
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-3.5 w-3.5" aria-hidden="true">
                     <path d="M10 3v9m0 0l-3.5-3.5M10 12l3.5-3.5M4 15.5h12" strokeLinecap="round" strokeLinejoin="round" />
                   </svg>
                   <span>{exportingEms ? 'Đang xuất…' : 'Xuất file gửi EMS'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExportEmsExcel({ format: 'shipping_import' })}
+                  disabled={exportingEms}
+                  title="Xuất đúng file 9 cột (Gui EMS) dùng để lưu trữ hoặc import trực tiếp sang trang Vận chuyển EMS theo từng đợt gửi"
+                  className="inline-flex items-center gap-1 rounded-md bg-teal-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50"
+                >
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-3.5 w-3.5" aria-hidden="true">
+                    <path d="M10 3v9m0 0l-3.5-3.5M10 12l3.5-3.5M4 15.5h12" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                  <span>{exportingEms ? 'Đang xuất…' : 'Export file import vận chuyển'}</span>
                 </button>
               </>
             ) : (
@@ -1716,11 +1820,19 @@ export default function UnshippedReceivablePage() {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => void handleExportEmsExcel({ batch_id: lastDispatch.batch_id })}
+                onClick={() => void handleExportEmsExcel({ batch_id: lastDispatch.batch_id, format: 'ems_16' })}
                 disabled={exportingEms}
                 className="rounded-md bg-emerald-600 px-2.5 py-1 font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
               >
                 Tải file Excel gửi EMS
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleExportEmsExcel({ batch_id: lastDispatch.batch_id, format: 'shipping_import' })}
+                disabled={exportingEms}
+                className="rounded-md bg-teal-600 px-2.5 py-1 font-semibold text-white hover:bg-teal-700 disabled:opacity-50"
+              >
+                Tải file import vận chuyển
               </button>
               <Link
                 href="/admin/orders/shipping"
@@ -1807,6 +1919,8 @@ export default function UnshippedReceivablePage() {
               startIndex={displayFrom}
               channelLabel={CHANNEL_LABEL}
               quickCodes={quickCodes}
+              activeStages={selectedStages}
+              activeTags={selectedTags}
               activeShopFilter={shopFilter}
               searchQuery={trimmedSearch || appliedSearch}
               onFilterShop={(shopName) => {

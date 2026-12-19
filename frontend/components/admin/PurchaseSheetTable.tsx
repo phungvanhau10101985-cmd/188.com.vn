@@ -19,6 +19,10 @@ type Props = {
   channelLabel: Record<string, string>;
   /** Danh sách mã số tương ứng với các mục giai đoạn & tag phía trên. */
   quickCodes: QuickStatusCode[];
+  /** Các bộ lọc giai đoạn đang bật (dùng ẩn bớt dòng SP không khớp trong đơn ghép). */
+  activeStages?: PurchaseStage[];
+  /** Các bộ lọc tag đang bật (vd «Đang đóng hàng» chỉ hiện đúng SP đang đóng). */
+  activeTags?: string[];
   /** Tên shop TQ đang lọc (nếu có). */
   activeShopFilter?: string | null;
   /** Từ khóa đang tìm (dùng highlight ô Mã VC TQ / Mã đơn TQ khớp). */
@@ -191,6 +195,90 @@ function isInactive(it: AdminOrderItem) {
   return ['out_of_stock', 'cancelled'].includes(it.purchase_status || '');
 }
 
+const ITEM_LEVEL_STAGES: ReadonlySet<PurchaseStage> = new Set<PurchaseStage>([
+  'need_purchase',
+  'purchased',
+  'has_tq_order',
+  'no_tq_order',
+  'no_tracking',
+  'has_tracking',
+  'waiting_arrival',
+  'out_of_stock',
+]);
+
+function itemMatchesStage(it: AdminOrderItem, stage: PurchaseStage): boolean {
+  const inactive = isInactive(it);
+  const hasTqOrder = Boolean((it.tq_order_no || '').trim());
+  const isPurchased = Boolean(it.purchased_at) || hasTqOrder;
+  const hasTracking = Boolean((it.tq_tracking_no || '').trim());
+  switch (stage) {
+    case 'need_purchase':
+      return !inactive && !isPurchased;
+    case 'purchased':
+      return !inactive && isPurchased;
+    case 'has_tq_order':
+      return !inactive && hasTqOrder;
+    case 'no_tq_order':
+      return !inactive && !hasTqOrder;
+    case 'no_tracking':
+      return !inactive && isPurchased && !it.received_at && !hasTracking;
+    case 'has_tracking':
+      return !inactive && hasTracking;
+    case 'waiting_arrival':
+      return !inactive && isPurchased && !it.received_at;
+    case 'out_of_stock':
+      return it.purchase_status === 'out_of_stock';
+    default:
+      return true;
+  }
+}
+
+/**
+ * Khi đang bật bộ lọc theo từng sản phẩm (Đã đặt, Chưa đặt hàng, Có/Chưa mã đơn TQ,
+ * Có/Chưa mã VC, Chờ hàng về, Hết hàng, Đang đóng hàng, Shop TQ), chỉ hiện đúng
+ * các dòng sản phẩm khớp bộ lọc — ẩn các dòng không liên quan trong cùng đơn ghép.
+ */
+function selectVisibleOrderItems(
+  order: AdminOrder,
+  activeStages?: PurchaseStage[],
+  activeTags?: string[],
+  activeShopFilter?: string | null,
+): { items: AdminOrderItem[]; filtered: boolean } {
+  const allItems = order.items || [];
+  if (allItems.length === 0) return { items: [], filtered: false };
+
+  const itemStages = (activeStages || []).filter((s) => ITEM_LEVEL_STAGES.has(s));
+  const filterPacking =
+    (activeTags || []).some((t) => t.trim().toLowerCase() === PACKING_TAG_KEY) &&
+    allItems.some((x) => Boolean(x.packing_at));
+  const shopKey = (activeShopFilter || '').trim().toLowerCase();
+  const hasItemFilter = itemStages.length > 0 || filterPacking || Boolean(shopKey);
+  if (!hasItemFilter) {
+    return { items: allItems, filtered: false };
+  }
+
+  let matched = allItems;
+  if (itemStages.length > 0) {
+    const strict = matched.filter((it) => itemStages.every((st) => itemMatchesStage(it, st)));
+    matched =
+      strict.length > 0 || itemStages.length === 1
+        ? strict
+        : matched.filter((it) => itemStages.some((st) => itemMatchesStage(it, st)));
+  }
+  if (filterPacking) {
+    matched = matched.filter((it) => Boolean(it.packing_at));
+  }
+  if (shopKey) {
+    const shopMatched = matched.filter(
+      (it) => (it.shop_name_chinese || '').trim().toLowerCase() === shopKey,
+    );
+    if (shopMatched.length > 0) {
+      matched = shopMatched;
+    }
+  }
+  return { items: matched, filtered: true };
+}
+
 const th = 'sticky top-0 z-10 border border-gray-300 bg-gray-100 px-1.5 py-1.5 text-left font-semibold text-gray-700';
 const td = 'border border-gray-200 px-1.5 py-1 align-top';
 const cellInput =
@@ -209,6 +297,8 @@ export default function PurchaseSheetTable({
   onCopied,
   channelLabel,
   quickCodes,
+  activeStages,
+  activeTags,
   activeShopFilter,
   searchQuery,
   onFilterShop,
@@ -716,7 +806,15 @@ export default function PurchaseSheetTable({
         </thead>
         <tbody>
           {orders.map((order, oi) => {
-            const items = order.items.length ? order.items : [];
+            const { items, filtered: isItemFiltered } = selectVisibleOrderItems(
+              order,
+              activeStages,
+              activeTags,
+              activeShopFilter,
+            );
+            if (isItemFiltered && items.length === 0) return null;
+            const totalOrderItems = order.items.length;
+            const hiddenItemCount = Math.max(0, totalOrderItems - items.length);
             const span = Math.max(1, items.length);
             const days = daysSince(order.deposit_paid_at || order.created_at);
             const due = Math.max(0, Number(order.total_amount || 0) - Number(order.deposit_paid || 0));
@@ -752,6 +850,14 @@ export default function PurchaseSheetTable({
                       title={channel}
                     >
                       {channel}
+                    </span>
+                  ) : null}
+                  {hiddenItemCount > 0 ? (
+                    <span
+                      className="rounded bg-gray-100 px-1 text-[10px] text-gray-600"
+                      title={`Đơn ghép có ${totalOrderItems} SP — đang hiện ${items.length} SP khớp bộ lọc (ẩn ${hiddenItemCount} SP khác). Bấm mã đơn để xem đủ.`}
+                    >
+                      {items.length}/{totalOrderItems} SP
                     </span>
                   ) : null}
                 </div>

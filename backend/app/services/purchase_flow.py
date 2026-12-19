@@ -3,11 +3,11 @@ Luồng mua hàng TQ → nhận hàng → gửi khách, quản lý theo từng d
 
 Giai đoạn của đơn hàng TQ chưa gửi EMS (tính từ các dòng còn hiệu lực — bỏ dòng hết hàng / huỷ).
 Một dòng «đã mua» khi đã đánh dấu đã mua (purchased_at) hoặc đã có mã đơn TQ.
-  need_purchase   : còn dòng chưa mua
-  purchased       : mọi dòng đã mua
+  need_purchase   : có dòng chưa mua
+  purchased       : có dòng đã mua (không bắt buộc đặt đủ cả đơn ghép)
   no_tracking     : có dòng đã mua, chưa về kho mà chưa có mã vận chuyển TQ
-  waiting_arrival : đã mua hết, còn dòng chưa về kho VN
-  ready_to_ship   : mọi dòng đã về kho → ghép đơn và gửi khách
+  waiting_arrival : có dòng đã mua, chưa về kho VN
+  ready_to_ship   : mọi dòng còn hiệu lực đã về kho → ghép đơn và gửi khách
   shipped         : đơn đã gửi khách (có mã vận chuyển / EMS / đã giao) — mọi nguồn hàng
   out_of_stock    : đơn (chưa huỷ) có sản phẩm bị đánh dấu hết hàng — mọi nguồn hàng
   returned        : đơn hoàn — đơn đã chuyển «Đã hoàn», hoặc vận đơn EMS đang báo hoàn (chưa giao / chưa trả COD)
@@ -218,7 +218,7 @@ def purchase_stage_clause(stage: str):
     if stage == "need_purchase":
         return and_(base, has_unpurchased)
     if stage == "purchased":
-        return and_(base, has_active, ~has_unpurchased)
+        return and_(base, exists().where(item_of_order, active, purchased))
     if stage == "has_tq_order":
         return and_(
             base,
@@ -246,7 +246,10 @@ def purchase_stage_clause(stage: str):
             exists().where(item_of_order, active, ~_blank(OrderItem.tq_tracking_no)),
         )
     if stage == "waiting_arrival":
-        return and_(base, ~has_unpurchased, has_unreceived)
+        return and_(
+            base,
+            exists().where(item_of_order, active, purchased, OrderItem.received_at.is_(None)),
+        )
     if stage == "ready_to_ship":
         return and_(base, has_active, ~has_unreceived)
     raise PurchaseFlowError(f"Giai đoạn không hợp lệ: {stage}")

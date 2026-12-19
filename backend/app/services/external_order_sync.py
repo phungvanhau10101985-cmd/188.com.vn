@@ -640,6 +640,10 @@ def _sync_source_locked(db: Session, source: ExternalOrderSource, *, full: bool,
     stats["seconds"] = round(time.monotonic() - started, 1)
     source.last_stats = json.dumps(stats, ensure_ascii=False)
     db.commit()
+    if stats["created"] or stats["updated"] or stats["cancelled"]:
+        from app.services.google_sheets_purchase_orders_sync import schedule_purchase_orders_sheet_sync
+
+        schedule_purchase_orders_sheet_sync("external_sync")
     return stats
 
 

@@ -698,6 +698,50 @@ class MigrationManager:
         finally:
             db.close()
 
+    def migrate_repair_polluted_order_item_sku_snapshots(self) -> bool:
+        """
+        Sửa các dòng order_items cũ bị lưu nhầm skuId số 1688 (vd 6130592272410) hoặc tên màu
+        vào product_sku_snapshot → khôi phục đúng mã SP chuẩn của shop (products.code, vd W8059).
+        Idempotent & nhanh (chỉ cập nhật các dòng bị sai).
+        """
+        from app.db.session import SessionLocal
+        from app.models.order import (
+            OrderItem,
+            extract_product_short_code,
+            is_polluted_variant_sku_snapshot,
+        )
+
+        db = SessionLocal()
+        try:
+            rows = (
+                db.query(OrderItem)
+                .options(selectinload(OrderItem.product))
+                .filter(
+                    OrderItem.product_id.isnot(None),
+                    OrderItem.product_sku_snapshot.isnot(None),
+                )
+                .all()
+            )
+            fixed = 0
+            for item in rows:
+                snap = (item.product_sku_snapshot or "").strip()
+                if not snap or not is_polluted_variant_sku_snapshot(snap):
+                    continue
+                clean_code = extract_product_short_code(item.product)
+                if clean_code and clean_code != snap:
+                    item.product_sku_snapshot = clean_code
+                    fixed += 1
+            if fixed:
+                db.commit()
+                logger.info("  ✓ Đã khôi phục %s dòng order_items có Mã SP bị lưu nhầm skuId 1688 → mã SP chuẩn", fixed)
+            return True
+        except Exception as exc:
+            db.rollback()
+            logger.warning("migrate_repair_polluted_order_item_sku_snapshots: %s", exc)
+            return False
+        finally:
+            db.close()
+
     def migrate_order_fulfillment_indexes(self) -> bool:
         try:
             with engine.begin() as conn:
@@ -1646,6 +1690,7 @@ class MigrationManager:
         results['order_items_product_id_nullable'] = self.migrate_order_items_product_id_nullable()
         results['variant_label_column_widths'] = self.migrate_variant_label_column_widths()
         results['order_fulfillment_backfill'] = self.migrate_order_fulfillment_backfill()
+        results['repair_polluted_order_item_sku_snapshots'] = self.migrate_repair_polluted_order_item_sku_snapshots()
         results['order_fulfillment_indexes'] = self.migrate_order_fulfillment_indexes()
         results['order_status_overrides_create'] = self._create_table_if_not_exists(
             "order_status_overrides", OrderStatusOverride

@@ -53,6 +53,19 @@ EMS_EXPORT_HEADERS = [
     "TONG_TIEN_THU_HO",
 ]
 
+# Mẫu 9 cột (sheet «Gui EMS») chuẩn import vào trang Vận chuyển EMS (file gui ems.xlsx)
+SHIPPING_IMPORT_HEADERS = [
+    "MA_VAN_DON",
+    "TEN_SP",
+    "TRONG_LUONG",
+    "TEN_KH",
+    "DIA_CHI_KH",
+    "SDT_KH",
+    "COD",
+    "MA_SP",
+    "DON_HANG",
+]
+
 _WEIGHT_NUM_RE = re.compile(r"(\d+(?:[.,]\d+)?)")
 _KG_UNIT_RE = re.compile(r"(?:kg|ki[\s\-]*lo|kilogram|千克|公斤)", re.IGNORECASE)
 _G_UNIT_RE = re.compile(r"(?:\bg\b|\bgr\b|gram|gam|克)", re.IGNORECASE)
@@ -570,12 +583,15 @@ def dispatch_orders_to_ems(
             "tong_tien_hang": tong_tien_hang,
             "ghi_chu": ghi_chu,
             "ten_nguoi_nhan": ten_nguoi_nhan,
+            "ten_khach": (primary.customer_name or "").strip(),
             "dien_thoai": dien_thoai,
+            "sdt_day_du": (spec.get("phone") or primary.customer_phone or "").strip(),
             "tinh_thanh": "",
             "quan_huyen": "",
             "buu_chinh": "",
             "so_nha_ten_duong": dia_chi,
             "tong_tien_thu_ho": cod_thu_ho,
+            "ma_sp": result_dict.get("product_code") or "",
             "merged_order_ids": [o.id for o in p_orders],
             "merged_order_codes": order_codes,
         }
@@ -842,6 +858,173 @@ def export_ems_dispatch_excel(
             )
 
     col_widths = [6, 20, 18, 14, 28, 12, 10, 16, 44, 28, 14, 12, 12, 12, 54, 16]
+    for idx, width in enumerate(col_widths, start=1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = width
+
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue(), filename
+
+
+def _format_vn_phone_full(raw: Optional[str]) -> str:
+    """Chuẩn hoá SĐT VN giữ số 0 đầu (vd 0901234567) đúng mẫu cột SDT_KH trên file Gui EMS."""
+    s = re.sub(r"\D+", "", str(raw or "").strip())
+    if not s:
+        return ""
+    if s.startswith("84") and len(s) >= 10:
+        s = "0" + s[2:]
+    elif len(s) == 9 and not s.startswith("0"):
+        s = "0" + s
+    return s
+
+
+def export_ems_shipping_import_excel(
+    db: Session,
+    *,
+    dispatch_date: Optional[date] = None,
+    batch_id: Optional[int] = None,
+) -> Tuple[bytes, str]:
+    """
+    Xuất file Excel (.xlsx) ĐÚNG 9 CỘT mẫu import trang Vận chuyển EMS (sheet «Gui EMS»):
+    MA_VAN_DON | TEN_SP | TRONG_LUONG | TEN_KH | DIA_CHI_KH | SDT_KH | COD | MA_SP | DON_HANG
+    Mỗi đợt gửi (batch_id) hoặc cả ngày (dispatch_date) đều xuất lại được để lưu / import lại.
+    """
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    if batch_id is not None:
+        batch = db.query(EmsShippingImportBatch).filter(EmsShippingImportBatch.id == batch_id).first()
+        if batch is None:
+            raise EmsDispatchError("Không tìm thấy đợt gửi EMS này")
+        batches = [batch]
+        d_str = (batch.dispatch_date or vn_today()).strftime("%d-%m-%Y")
+        seq = int(batch.dispatch_seq or 1)
+        filename = f"IMPORT_VAN_CHUYEN_{d_str}_DOT_{seq}.xlsx"
+    elif dispatch_date is not None:
+        batches = (
+            db.query(EmsShippingImportBatch)
+            .filter(
+                EmsShippingImportBatch.batch_source == "purchase_dispatch",
+                EmsShippingImportBatch.dispatch_date == dispatch_date,
+            )
+            .order_by(EmsShippingImportBatch.dispatch_seq.asc(), EmsShippingImportBatch.id.asc())
+            .all()
+        )
+        if not batches:
+            raise EmsDispatchError(f"Không có đơn gửi EMS nào trong ngày {dispatch_date.strftime('%d/%m/%Y')}")
+        filename = f"IMPORT_VAN_CHUYEN_{dispatch_date.strftime('%d-%m-%Y')}_CA_NGAY.xlsx"
+    else:
+        raise EmsDispatchError("Chọn ngày gửi hoặc đợt gửi cần xuất")
+
+    batch_ids = [b.id for b in batches]
+    all_rows = (
+        db.query(EmsShippingImportBatchRow)
+        .filter(EmsShippingImportBatchRow.batch_id.in_(batch_ids))
+        .order_by(
+            EmsShippingImportBatchRow.batch_id.asc(),
+            EmsShippingImportBatchRow.excel_row_number.asc(),
+            EmsShippingImportBatchRow.id.asc(),
+        )
+        .all()
+    )
+    rows_by_batch: Dict[int, List[EmsShippingImportBatchRow]] = {bid: [] for bid in batch_ids}
+    rec_ids = set()
+    order_ids = set()
+    for r in all_rows:
+        rows_by_batch.setdefault(r.batch_id, []).append(r)
+        if r.ems_shipping_record_id:
+            rec_ids.add(int(r.ems_shipping_record_id))
+        if r.order_id:
+            order_ids.add(int(r.order_id))
+
+    records_by_id: Dict[int, EmsShippingRecord] = (
+        {
+            rec.id: rec
+            for rec in db.query(EmsShippingRecord).filter(EmsShippingRecord.id.in_(rec_ids)).all()
+        }
+        if rec_ids
+        else {}
+    )
+    orders_by_id: Dict[int, Order] = (
+        {
+            o.id: o
+            for o in db.query(Order)
+            .options(selectinload(Order.items))
+            .filter(Order.id.in_(order_ids))
+            .all()
+        }
+        if order_ids
+        else {}
+    )
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Gui EMS"
+    ws.append(SHIPPING_IMPORT_HEADERS)
+
+    header_fill = PatternFill(start_color="0F766E", end_color="0F766E", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF", size=10)
+    for col_idx in range(1, len(SHIPPING_IMPORT_HEADERS) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 22
+    ws.freeze_panes = "A2"
+
+    row_num = 1
+    for b in batches:
+        for r in rows_by_batch.get(b.id, []):
+            row_num += 1
+            p = r.ems_export_payload if isinstance(r.ems_export_payload, dict) else _fallback_export_payload(db, r)
+            rec = records_by_id.get(int(r.ems_shipping_record_id)) if r.ems_shipping_record_id else None
+            order = orders_by_id.get(int(r.order_id)) if r.order_id else None
+
+            ma_van_don = (
+                ((rec.ems_tracking_code or "").strip() if rec else "")
+                or (r.reference_code or "").strip()
+                or str(p.get("ma_don_hang") or "").strip()
+            )
+            ten_sp_raw = str(p.get("ten_san_pham") or "").strip()
+            ten_sp = re.sub(r"\s*\(đồng\s*kiểm\)\s*$", "", ten_sp_raw, flags=re.IGNORECASE).strip() or ten_sp_raw
+            khoi_luong_g = int(p.get("khoi_luong") or DEFAULT_WEIGHT_PER_ITEM_GRAMS)
+            trong_luong_kg = round(khoi_luong_g / 1000.0, 3)
+
+            ten_kh = (
+                str(p.get("ten_khach") or "").strip()
+                or ((order.customer_name or "").strip() if order else "")
+                or str(p.get("ten_nguoi_nhan") or r.recipient_label or "").strip()
+            )
+            dia_chi = (
+                str(p.get("so_nha_ten_duong") or "").strip()
+                or ((order.customer_address or "").strip() if order else "")
+            )
+            sdt_kh = _format_vn_phone_full(
+                p.get("sdt_day_du")
+                or ((order.customer_phone or "") if order else "")
+                or p.get("dien_thoai")
+            )
+            if rec is not None and rec.cod_amount is not None:
+                cod_val = int(rec.cod_amount)
+            elif p.get("tong_tien_thu_ho") is not None:
+                cod_val = int(p.get("tong_tien_thu_ho") or 0)
+            else:
+                cod_val = int(r.cod_amount or 0)
+
+            ma_sp = (
+                str(p.get("ma_sp") or "").strip()
+                or ((rec.product_code or "").strip() if rec else "")
+                or (_primary_sku_for_orders([order]) if order else "")
+                or ""
+            )
+            merged_codes = [str(c).strip() for c in (p.get("merged_order_codes") or []) if str(c).strip()]
+            don_hang = ", ".join(merged_codes) or (r.order_code or (order.order_code if order else "") or "")
+
+            ws.append([ma_van_don, ten_sp, trong_luong_kg, ten_kh, dia_chi, sdt_kh, cod_val, ma_sp, don_hang])
+            ws.cell(row=row_num, column=6).number_format = "@"
+            ws.cell(row=row_num, column=7).number_format = "#,##0"
+
+    col_widths = [18, 30, 14, 24, 46, 15, 14, 18, 16]
     for idx, width in enumerate(col_widths, start=1):
         ws.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = width
 
