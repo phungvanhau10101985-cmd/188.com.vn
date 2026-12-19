@@ -445,3 +445,138 @@ def test_order_stats_matches_ad_spend_profit_sheet():
 
     finally:
         db.close()
+
+
+def test_external_synced_partner_orders_only_in_purchase_management():
+    """Đơn đồng bộ từ shop đối tác ngoài (Gudo.vn / NanoAI) không hiện ở mục Đơn hàng & Chi phí/lợi nhuận, chỉ hiện ở Quản lý đơn đặt và gửi."""
+    from datetime import timedelta
+
+    from app.crud.order import get_orders_admin_paginated
+    from app.models.ad_spend import AdSpendOrderCost, AdSpendSettings
+    from app.models.category import Category
+    from app.models.product import Product
+    from app.services.ad_spend_profit import load_profit_sheet
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            Category.__table__,
+            Product.__table__,
+            Order.__table__,
+            OrderItem.__table__,
+            EmsShippingRecord.__table__,
+            AdSpendSettings.__table__,
+            AdSpendOrderCost.__table__,
+        ],
+    )
+    TestingSessionLocal = sessionmaker(bind=engine)
+    db = TestingSessionLocal()
+    vn = timezone(timedelta(hours=7))
+    day = "2026-12-19"
+    at = datetime(2026, 12, 19, 10, 0, tzinfo=vn)
+
+    try:
+        own_web = Order(
+            order_code="DH9001",
+            order_channel="web",
+            external_source_id=None,
+            customer_name="Khách 188",
+            customer_phone="0901111111",
+            customer_address="HN",
+            subtotal=Decimal("1000000"),
+            total_amount=Decimal("1000000"),
+            requires_deposit=True,
+            deposit_percentage=30,
+            deposit_amount=Decimal("300000"),
+            deposit_paid=Decimal("300000"),
+            deposit_paid_at=at,
+            status=OrderStatus.PROCESSING.value,
+            payment_status=PaymentStatus.DEPOSIT_PAID.value,
+            fulfillment_source="china",
+            created_at=at,
+        )
+        own_zalo = Order(
+            order_code="DH9002",
+            order_channel="zalo",
+            external_source_id=None,
+            customer_name="Khách Zalo 188",
+            customer_phone="0902222222",
+            customer_address="HN",
+            subtotal=Decimal("600000"),
+            total_amount=Decimal("600000"),
+            requires_deposit=True,
+            deposit_percentage=30,
+            deposit_amount=Decimal("180000"),
+            deposit_paid=Decimal("180000"),
+            deposit_paid_at=at,
+            status=OrderStatus.PROCESSING.value,
+            payment_status=PaymentStatus.DEPOSIT_PAID.value,
+            fulfillment_source="china",
+            created_at=at,
+        )
+        gudo_synced = Order(
+            order_code="DH9003",
+            order_channel="nanoai",
+            external_source_id=1,
+            external_ref="gudo-ext-1",
+            customer_name="Khách Gudo",
+            customer_phone="0903333333",
+            customer_address="HCM",
+            subtotal=Decimal("3600000"),
+            total_amount=Decimal("3600000"),
+            requires_deposit=True,
+            deposit_percentage=30,
+            deposit_amount=Decimal("1080000"),
+            deposit_paid=Decimal("1080000"),
+            deposit_paid_at=at,
+            status=OrderStatus.PROCESSING.value,
+            payment_status=PaymentStatus.DEPOSIT_PAID.value,
+            fulfillment_source="china",
+            created_at=at,
+        )
+        db.add_all([own_web, own_zalo, gudo_synced])
+        db.commit()
+
+        # 1. Mục «Đơn hàng» (/admin/orders): KHÔNG có đơn Gudo
+        items_all, total_all = get_orders_admin_paginated(db)
+        assert {o.order_code for o in items_all} == {"DH9001", "DH9002"}
+        assert total_all == 2
+
+        items_dep, total_dep = get_orders_admin_paginated(db, preset="deposited_no_ems")
+        assert {o.order_code for o in items_dep} == {"DH9001", "DH9002"}
+        assert total_dep == 2
+
+        stats = AdminOrderStats(**get_order_stats(db, on_date=day))
+        assert stats.total_orders == 2
+        assert stats.deposited_orders == 2
+        assert stats.total_revenue == Decimal("1600000")
+        assert stats.deposited_no_ems_orders == 2
+
+        rec_orders = summarize_deposited_without_ems(db, "deposited_no_ems")
+        assert rec_orders["order_count"] == 2
+        assert rec_orders["order_total"] == Decimal("1600000")
+
+        # 2. Mục «Chi phí và lợi nhuận»: KHÔNG cộng đơn Gudo
+        sheet = load_profit_sheet(db, day, day)
+        assert sheet["order_count"] == 2
+        assert Decimal(str(sheet["revenue_vnd"])) == Decimal("1600000")
+
+        # 3. Mục «Quản lý đơn đặt và gửi»: CÓ đủ đơn Gudo + đơn 188
+        items_unshipped, total_unshipped = get_orders_admin_paginated(db, preset="awaiting_ship")
+        assert {o.order_code for o in items_unshipped} == {"DH9001", "DH9002", "DH9003"}
+        assert total_unshipped == 3
+
+        items_flag, total_flag = get_orders_admin_paginated(db, include_external_synced=True)
+        assert {o.order_code for o in items_flag} == {"DH9001", "DH9002", "DH9003"}
+        assert total_flag == 3
+
+        items_stage, total_stage = get_orders_admin_paginated(db, purchase_stage="all_orders")
+        assert {o.order_code for o in items_stage} == {"DH9001", "DH9002", "DH9003"}
+        assert total_stage == 3
+
+        rec_unshipped = summarize_deposited_without_ems(db, "awaiting_ship")
+        assert rec_unshipped["order_count"] == 3
+        assert rec_unshipped["order_total"] == Decimal("5200000")
+    finally:
+        db.close()

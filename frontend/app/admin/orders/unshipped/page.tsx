@@ -427,6 +427,7 @@ export default function UnshippedReceivablePage() {
               shop_name_chinese: shopFilter || undefined,
             }
           : { preset: 'awaiting_ship' as const }),
+        include_external_synced: true,
         date_from: dateFromParam,
         date_to: dateToParam,
         q: appliedSearch || undefined,

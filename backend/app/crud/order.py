@@ -280,6 +280,16 @@ def get_user_orders(
     query = query.order_by(desc(Order.created_at))
     return query.offset(skip).limit(limit).all()
 
+def own_shop_orders_clause():
+    """Đơn của shop 188: loại trừ đơn đồng bộ từ cổng nguồn đối tác ngoài (vd Gudo.vn).
+
+    Đơn đồng bộ từ nguồn ngoài (external_source_id IS NOT NULL) chỉ nằm trong luồng
+    «Quản lý đơn đặt và gửi», không lẫn vào mục «Đơn hàng» (/admin/orders),
+    thống kê doanh thu hay bảng Chi phí & lợi nhuận của 188.
+    """
+    return Order.external_source_id.is_(None)
+
+
 def _admin_orders_filtered_query(
     db: Session,
     *,
@@ -298,9 +308,21 @@ def _admin_orders_filtered_query(
     purchase_stage: Optional[str] = None,
     tag: Optional[str] = None,
     shop_name_chinese: Optional[str] = None,
+    include_external_synced: bool = False,
 ):
     """Query đơn admin sau bộ lọc (chưa order/limit)."""
     query = db.query(Order)
+
+    show_external_synced = (
+        include_external_synced
+        or preset == "awaiting_ship"
+        or bool(purchase_stage)
+        or bool(tag)
+        or bool((shop_name_chinese or "").strip())
+        or order_channel in ("external", "nanoai")
+    )
+    if not show_external_synced:
+        query = query.filter(own_shop_orders_clause())
 
     shop_cn = (shop_name_chinese or "").strip()
     if shop_cn:
@@ -557,9 +579,17 @@ def _receivable_totals(db: Session, deposit_preset: Optional[str] = None, clause
     }
 
 
-def summarize_deposited_without_ems(db: Session, preset: str = "deposited_no_ems") -> Dict[str, Any]:
+def summarize_deposited_without_ems(
+    db: Session,
+    preset: str = "deposited_no_ems",
+    *,
+    include_external_synced: Optional[bool] = None,
+) -> Dict[str, Any]:
     """Tổng tiền còn phải thu của đơn chưa có mã EMS (đã cọc; với awaiting_ship gồm cả đơn không cần cọc)."""
+    show_ext = (preset == "awaiting_ship") if include_external_synced is None else include_external_synced
     clause = awaiting_ship_clause() if preset == "awaiting_ship" else deposited_without_ems_clause()
+    if not show_ext:
+        clause = and_(clause, own_shop_orders_clause())
     overall = _receivable_totals(db, clause=clause)
     periods = []
     for key, label in (
@@ -588,6 +618,7 @@ def get_orders_admin(
     date_from: Optional[datetime] = None,
     date_to: Optional[datetime] = None,
     q: Optional[str] = None,
+    include_external_synced: bool = False,
 ) -> List[Order]:
     """Admin: Get all orders with filters. status có thể là một giá trị hoặc nhiều giá trị cách nhau bởi dấu phẩy."""
     query = _admin_orders_filtered_query(
@@ -603,6 +634,7 @@ def get_orders_admin(
         date_from=date_from,
         date_to=date_to,
         q=q,
+        include_external_synced=include_external_synced,
     )
     return _admin_orders_ordered(query, preset).offset(skip).limit(limit).all()
 
@@ -626,6 +658,7 @@ def get_orders_admin_paginated(
     purchase_stage: Optional[str] = None,
     tag: Optional[str] = None,
     shop_name_chinese: Optional[str] = None,
+    include_external_synced: bool = False,
 ) -> tuple[List[Order], int]:
     """Admin: danh sách đơn + tổng sau lọc (phân trang)."""
     query = _admin_orders_filtered_query(
@@ -645,6 +678,7 @@ def get_orders_admin_paginated(
         purchase_stage=purchase_stage,
         tag=tag,
         shop_name_chinese=shop_name_chinese,
+        include_external_synced=include_external_synced,
     )
     filtered_total = query.count()
     stage_list = [s.strip() for s in str(purchase_stage or "").split(",") if s.strip()]
@@ -1244,7 +1278,7 @@ def get_order_stats(
     )
 
     anchor = func.coalesce(Order.deposit_paid_at, Order.created_at)
-    query = db.query(Order)
+    query = db.query(Order).filter(own_shop_orders_clause())
 
     if start_dt is not None and end_dt is not None:
         query = query.filter(
@@ -1304,7 +1338,7 @@ def get_order_stats(
     )
     deposit_by_percent = deposit_percent_breakdown(deposited_orders_list)
 
-    ems_count_query = db.query(func.count(Order.id))
+    ems_count_query = db.query(func.count(Order.id)).filter(own_shop_orders_clause())
     if start_dt is not None and end_dt is not None:
         ems_count_query = ems_count_query.filter(
             anchor >= start_dt,

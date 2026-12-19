@@ -392,7 +392,10 @@ def _vn_day(moment: Optional[datetime]) -> Optional[str]:
 
 
 def _deposited_clause():
+    from app.crud.order import own_shop_orders_clause
+
     return (
+        own_shop_orders_clause(),
         Order.status.is_(None) | (Order.status != OrderStatus.CANCELLED.value),
         Order.payment_status.is_(None) | (Order.payment_status != PaymentStatus.REFUNDED.value),
         (

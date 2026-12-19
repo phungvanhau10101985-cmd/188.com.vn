@@ -3493,6 +3493,7 @@ export const adminOrderAPI = {
     purchase_stage?: PurchaseStage | string;
     tag?: string;
     shop_name_chinese?: string;
+    include_external_synced?: boolean;
     limit?: number;
     skip?: number;
   }) => {
@@ -3511,6 +3512,7 @@ export const adminOrderAPI = {
     if (params?.date_from) sp.set('date_from', params.date_from);
     if (params?.date_to) sp.set('date_to', params.date_to);
     if (params?.q?.trim()) sp.set('q', params.q.trim());
+    if (params?.include_external_synced) sp.set('include_external_synced', 'true');
     sp.set('limit', String(params?.limit ?? 100));
     sp.set('skip', String(params?.skip ?? 0));
     return fetchAdmin<AdminOrderListResponse>(`/orders/admin/all?${sp.toString()}`);

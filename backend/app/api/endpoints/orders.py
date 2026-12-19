@@ -505,7 +505,7 @@ def admin_get_orders(
     date_to: Optional[datetime] = None,
     q: Optional[str] = Query(None, description="Tra mã vận chuyển (TQ/EMS), mã đơn, mã đơn TQ, tên hoặc SĐT khách"),
     order_channel: Optional[str] = Query(
-        None, pattern="^(web|external|zalo|facebook|other)$", description="Kênh tạo đơn"
+        None, pattern="^(web|external|zalo|facebook|other|nanoai)$", description="Kênh tạo đơn"
     ),
     purchase_stage: Optional[str] = Query(
         None,
@@ -521,6 +521,10 @@ def admin_get_orders(
         None,
         max_length=200,
         description="Lọc toàn bộ đơn có sản phẩm thuộc shop Trung Quốc này",
+    ),
+    include_external_synced: bool = Query(
+        False,
+        description="Có bao gồm đơn đồng bộ từ cổng nguồn đối tác ngoài (vd Gudo.vn / NanoAI) hay không — chỉ bật ở mục Quản lý đơn đặt và gửi.",
     ),
 ):
     """
@@ -548,6 +552,7 @@ def admin_get_orders(
             purchase_stage=purchase_stage,
             tag=tag,
             shop_name_chinese=shop_name_chinese,
+            include_external_synced=include_external_synced,
         )
     except PurchaseFlowError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -563,7 +568,11 @@ def admin_get_orders(
         },
     }
     if preset in ("deposited_no_ems", "awaiting_ship") and not (q or "").strip():
-        payload["receivable"] = crud.order.summarize_deposited_without_ems(db, preset)
+        payload["receivable"] = crud.order.summarize_deposited_without_ems(
+            db,
+            preset,
+            include_external_synced=(include_external_synced or preset == "awaiting_ship"),
+        )
     return payload
 
 @router.get("/admin/stats", response_model=schemas.AdminOrderStats)
@@ -642,6 +651,7 @@ def admin_purchase_export_excel(
             tag=tag,
             shop_name_chinese=shop_name_chinese,
             q=q,
+            include_external_synced=True,
         )
     except purchase_flow.PurchaseFlowError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
