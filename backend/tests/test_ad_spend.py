@@ -381,3 +381,109 @@ def test_profit_uses_stored_import_and_collected_sale_price():
     )
     assert vietnam == Decimal("200000")
     assert summarize_stored_import([(1, None, None, False)]) is None
+
+
+def test_meta_error_message_explains_business_mismatch():
+    msg = svc.meta_error_message(
+        {
+            "error": {
+                "message": "Error validating access token: The application does not belong to system user's business or its aggregators's business",
+                "code": 190,
+                "error_subcode": 465,
+            }
+        }
+    )
+    assert "System User" in msg and "ads_read" in msg
+
+
+def test_load_profit_sheet_excludes_out_of_stock_items_from_cost():
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.base import Base
+    from app.models.ad_spend import AdSpendOrderCost, AdSpendSettings
+    from app.models.category import Category
+    from app.models.order import Order, OrderItem
+    from app.models.product import Product
+    from app.services.ad_spend_profit import load_profit_sheet
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            Category.__table__,
+            Product.__table__,
+            Order.__table__,
+            OrderItem.__table__,
+            AdSpendSettings.__table__,
+            AdSpendOrderCost.__table__,
+        ],
+    )
+    db = sessionmaker(bind=engine)()
+    try:
+        db.add(
+            AdSpendSettings(
+                id=1,
+                vnd_per_cny=Decimal("3880"),
+                ship_china_domestic_cny=Decimal("8"),
+                ship_border_to_hanoi_cny=Decimal("8"),
+                ship_hanoi_to_customer_vnd=Decimal("30000"),
+            )
+        )
+        p = Product(
+            product_id="A1a188W8059",
+            code="W8059",
+            name="Áo măng tô",
+            slug="ao-mang-to-test-adspend",
+            price=1_665_000,
+            cost_cny=180,
+        )
+        db.add(p)
+        db.flush()
+        vn_tz = timezone(timedelta(hours=7))
+        dep_at = datetime(2026, 12, 19, 10, 0, tzinfo=vn_tz)
+
+        # Đơn toàn bộ sản phẩm hết hàng → giá thu 0đ, giá vốn & lãi gộp đều phải = 0đ (không âm)
+        o_oos = Order(
+            order_code="DH2463",
+            customer_name="Khách A",
+            customer_phone="0900000001",
+            customer_address="HN",
+            subtotal=Decimal("0"),
+            total_amount=Decimal("0"),
+            deposit_paid=Decimal("1575000"),
+            deposit_paid_at=dep_at,
+            created_at=dep_at,
+            status="processing",
+            payment_status="deposit_paid",
+            fulfillment_source="china",
+        )
+        db.add(o_oos)
+        db.flush()
+        db.add(
+            OrderItem(
+                order_id=o_oos.id,
+                product_id=p.id,
+                product_name=p.name,
+                unit_price=Decimal("1665000"),
+                quantity=3,
+                total_price=Decimal("4995000"),
+                purchase_status="out_of_stock",
+                fulfillment_source="china",
+            )
+        )
+        db.commit()
+
+        sheet = load_profit_sheet(db, "2026-12-19", "2026-12-19")
+        assert sheet["order_count"] == 1
+        row = sheet["orders"][0]
+        assert row["order_code"] == "DH2463"
+        assert row["all_items_inactive"] is True
+        assert row["revenue_vnd"] == 0
+        assert row["cost_vnd"] == 0
+        assert row["gross_profit_vnd"] == 0
+    finally:
+        db.close()
+

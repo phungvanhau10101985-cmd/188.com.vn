@@ -444,6 +444,7 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
 
     lines_by_order: Dict[int, List[dict]] = {order_id: [] for order_id in raw_order_ids}
     dedupe_items_by_order: Dict[int, list] = {order_id: [] for order_id in raw_order_ids}
+    had_items_by_order: set[int] = set()
     if raw_order_ids:
         item_rows = (
             db.query(
@@ -455,6 +456,7 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
                 OrderItem.price,
                 OrderItem.total_price,
                 OrderItem.is_warehouse_item,
+                OrderItem.purchase_status,
                 OrderItem.selected_color,
                 OrderItem.selected_size,
                 Product.pro_lower_price,
@@ -476,6 +478,7 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
             legacy_price,
             line_total,
             is_warehouse,
+            purchase_status,
             selected_color,
             selected_size,
             raw_price,
@@ -485,18 +488,8 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
             product_info,
         ) in item_rows:
             unit = unit_price if unit_price not in (None, 0) else legacy_price
-            line_cost_cny = (
-                cost_cny
-                if is_warehouse
-                else _variant_cost_cny(
-                    colors,
-                    product_info,
-                    selected_color,
-                    selected_size,
-                    cost_cny,
-                )
-            )
             oid = int(order_id)
+            had_items_by_order.add(oid)
             dedupe_items_by_order.setdefault(oid, []).append(
                 SimpleNamespace(
                     product_id=product_id,
@@ -506,6 +499,20 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
                     selected_color=selected_color,
                     unit_price=unit_price,
                     price=legacy_price,
+                )
+            )
+            # Bỏ các dòng đã đánh dấu Hết hàng / Khách huỷ khỏi giá vốn (không mua/không gửi).
+            if str(purchase_status or "").strip().lower() in ("out_of_stock", "cancelled"):
+                continue
+            line_cost_cny = (
+                cost_cny
+                if is_warehouse
+                else _variant_cost_cny(
+                    colors,
+                    product_info,
+                    selected_color,
+                    selected_size,
+                    cost_cny,
                 )
             )
             lines_by_order.setdefault(oid, []).append(
@@ -553,24 +560,31 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
         revenue = recognized_goods_vnd(merchandise, order.deposit_paid, returned=returned)
         revenue_total += revenue
         order_lines = lines_by_order.get(order.id) or []
-        stored = summarize_stored_import(
-            [
-                (line["quantity"], line["cost_cny"], line["cost_vnd"], line["is_warehouse"])
-                for line in order_lines
-            ]
-        )
-        if stored is not None:
-            catalog = stored["goods_cny"]
-            direct_vnd = stored["goods_vnd"]
-            uses_china_ship = bool(stored["uses_china_ship"])
-        else:
+        all_items_inactive = (order.id in had_items_by_order) and len(order_lines) == 0
+        if all_items_inactive:
+            stored = {"goods_cny": Decimal("0"), "goods_vnd": Decimal("0"), "uses_china_ship": False}
+            catalog: Optional[Decimal] = Decimal("0")
             direct_vnd = Decimal("0")
-            uses_china_ship = True
-            catalog = goods_cny_matching_listing(
-                [(line["quantity"], line["unit"], line["raw"], line["line_total"]) for line in order_lines],
-                rate,
-                merchandise,
+            uses_china_ship = False
+        else:
+            stored = summarize_stored_import(
+                [
+                    (line["quantity"], line["cost_cny"], line["cost_vnd"], line["is_warehouse"])
+                    for line in order_lines
+                ]
             )
+            if stored is not None:
+                catalog = stored["goods_cny"]
+                direct_vnd = stored["goods_vnd"]
+                uses_china_ship = bool(stored["uses_china_ship"])
+            else:
+                direct_vnd = Decimal("0")
+                uses_china_ship = True
+                catalog = goods_cny_matching_listing(
+                    [(line["quantity"], line["unit"], line["raw"], line["line_total"]) for line in order_lines],
+                    rate,
+                    merchandise,
+                )
         override = overrides.get(order.id)
         goods_override = _dec(override.goods_cny) if override is not None else None
         ship_china_override = _dec(override.ship_china_domestic_cny) if override is not None else None
@@ -579,7 +593,11 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
         goods = goods_override if goods_override is not None else catalog
         ship_china = ship_china_override if ship_china_override is not None else ship_china_default
         ship_border = ship_border_override if ship_border_override is not None else ship_border_default
-        ship_hanoi = ship_hanoi_override if ship_hanoi_override is not None else ship_hanoi_default
+        ship_hanoi = (
+            ship_hanoi_override
+            if ship_hanoi_override is not None
+            else (Decimal("0") if all_items_inactive else ship_hanoi_default)
+        )
         if not uses_china_ship:
             ship_china = ship_china_override if ship_china_override is not None else Decimal("0")
             ship_border = ship_border_override if ship_border_override is not None else Decimal("0")
@@ -615,6 +633,7 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
                 "goods_vnd": _money(direct_vnd) or 0,
                 "uses_china_ship": uses_china_ship,
                 "import_stored": stored is not None,
+                "all_items_inactive": all_items_inactive,
                 "lines": [
                     _profit_line_payload(line) for line in order_lines
                 ],

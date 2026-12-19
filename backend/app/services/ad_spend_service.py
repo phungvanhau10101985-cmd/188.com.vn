@@ -249,6 +249,19 @@ def meta_error_message(payload: Any) -> str:
     err = payload.get("error")
     if isinstance(err, dict):
         msg = str(err.get("message") or "").strip()
+        code = err.get("code")
+        subcode = err.get("error_subcode")
+        if subcode == 465 or "does not belong to system user's business" in msg.lower():
+            return (
+                "Token Meta (System User) không còn khớp với App/Doanh nghiệp trên Meta Business. "
+                "Cần vào Meta Business Settings → Người dùng hệ thống → tạo lại Token mới có quyền ads_read "
+                "cho tài khoản quảng cáo rồi dán vào mục «Khóa kết nối» bên dưới."
+            )
+        if code == 190:
+            return (
+                f"Token Meta đã hết hạn hoặc bị thu hồi ({msg}). "
+                "Vào Meta Business Settings tạo lại System User token có quyền ads_read rồi dán vào «Khóa kết nối»."
+            )
         if msg:
             return msg
     return "Facebook từ chối yêu cầu."

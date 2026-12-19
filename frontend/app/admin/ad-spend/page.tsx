@@ -501,6 +501,8 @@ export default function AdminAdSpendPage() {
     let total: number | null = null;
     let currency: string | null = null;
     let status: AdSpendReport['total_status'] = 'incomplete';
+    let partialOnlyLabel: string | null = null;
+    let missingPlatformLabel: string | null = null;
     if (full) {
       total = periodReport.total_status === 'ok' ? periodReport.total_spend : null;
       currency = periodReport.total_currency;
@@ -522,13 +524,32 @@ export default function AdminAdSpendPage() {
       currency = facebook.currency;
       status = 'ok';
     }
-    return { google, facebook, total, currency, status };
+    // Khi 1 kênh đọc được còn 1 kênh lỗi token: vẫn tính tổng & lợi nhuận tạm tính thay vì hiện trống «—»
+    if (status === 'incomplete' && total == null) {
+      if (google.ok && google.amount != null && !facebook.ok) {
+        total = google.amount;
+        currency = google.currency;
+        partialOnlyLabel = 'Google Ads';
+        missingPlatformLabel = 'Facebook Ads';
+      } else if (facebook.ok && facebook.amount != null && !google.ok) {
+        total = facebook.amount;
+        currency = facebook.currency;
+        partialOnlyLabel = 'Facebook Ads';
+        missingPlatformLabel = 'Google Ads';
+      }
+    }
+    return { google, facebook, total, currency, status, partialOnlyLabel, missingPlatformLabel };
   }, [periodReport, focusFrom, focusTo]);
   const profitForFocus =
     profitSummary && profitSummary.dateFrom === focusFrom && profitSummary.dateTo === focusTo ? profitSummary : null;
   const profitLoading = !profitForFocus || profitForFocus.loading;
   const focusTotalVnd =
-    focusSpend && focusSpend.status === 'ok' && (focusSpend.currency || '').toUpperCase() === 'VND' ? focusSpend.total : null;
+    focusSpend &&
+    focusSpend.total != null &&
+    (focusSpend.status === 'ok' || Boolean(focusSpend.partialOnlyLabel)) &&
+    (focusSpend.currency || '').toUpperCase() === 'VND'
+      ? focusSpend.total
+      : null;
   const adSpendState: 'loading' | 'ready' | 'unavailable' =
     !settings || loadingSettings ? 'loading' : !adsConfigured ? 'unavailable' : spendLoading ? 'loading' : focusTotalVnd != null ? 'ready' : 'unavailable';
   const presetLabel = PRESETS.find((item) => item.key === activePreset)?.label ?? null;
@@ -540,7 +561,7 @@ export default function AdminAdSpendPage() {
       ? '—'
       : focusSpend.status === 'mixed_currency'
         ? 'Khác tiền tệ'
-        : focusSpend.status === 'ok' && focusSpend.total != null
+        : focusSpend.total != null
           ? formatMoney(focusSpend.total, focusSpend.currency)
           : '—';
   const profitText = profitLoading
@@ -549,13 +570,16 @@ export default function AdminAdSpendPage() {
       ? '—'
       : formatMoney(profitForFocus.profit, 'VND');
   const profitNegative = !profitLoading && (profitForFocus?.profit ?? 0) < 0 && profitForFocus?.profit != null;
+  const partialPrefix = focusSpend?.missingPlatformLabel
+    ? `Tạm tính (chưa trừ ${focusSpend.missingPlatformLabel}) · `
+    : '';
   const profitHint = profitLoading
     ? 'Đơn đã cọc trong kỳ đang chọn'
     : profitForFocus?.missing
-      ? `${profitForFocus.missing} đơn còn thiếu giá nhập`
+      ? `${partialPrefix}${profitForFocus.missing} đơn còn thiếu giá nhập`
       : profitForFocus?.gross != null
-        ? `${profitForFocus.orderCount} đơn · lãi trước quảng cáo ${formatMoney(profitForFocus.gross, 'VND')}`
-        : `${profitForFocus?.orderCount ?? 0} đơn`;
+        ? `${partialPrefix}${profitForFocus.orderCount} đơn · lãi trước quảng cáo ${formatMoney(profitForFocus.gross, 'VND')}`
+        : `${partialPrefix}${profitForFocus?.orderCount ?? 0} đơn`;
 
   useEffect(() => {
     selectedChipRef.current?.scrollIntoView({ inline: 'center', block: 'nearest' });
@@ -697,7 +721,9 @@ export default function AdminAdSpendPage() {
             hint={
               focusSpend?.status === 'mixed_currency'
                 ? 'Google và Facebook không cùng đơn vị tiền'
-                : 'Google + Facebook'
+                : focusSpend?.partialOnlyLabel
+                  ? `Tạm tính (chỉ ${focusSpend.partialOnlyLabel} · thiếu ${focusSpend.missingPlatformLabel})`
+                  : 'Google + Facebook'
             }
           />
           <HeroStat label="Lợi nhuận" value={profitText} hint={profitHint} negative={profitNegative} />

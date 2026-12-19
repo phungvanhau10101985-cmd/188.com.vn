@@ -164,7 +164,10 @@ function rowsFromSheet(sheet: AdSpendProfitSheet): ProfitRow[] {
       order.ship_border_to_hanoi_cny_override ??
         (order.uses_china_ship === false ? 0 : sheet.ship_border_to_hanoi_cny),
     ),
-    shipHanoi: numText(order.ship_hanoi_to_customer_vnd_override ?? sheet.ship_hanoi_to_customer_vnd),
+    shipHanoi: numText(
+      order.ship_hanoi_to_customer_vnd_override ??
+        (order.all_items_inactive ? 0 : sheet.ship_hanoi_to_customer_vnd),
+    ),
     hadGoodsOverride: order.goods_cny_override != null,
     hadShipChina: order.ship_china_domestic_cny_override != null,
     hadShipBorder: order.ship_border_to_hanoi_cny_override != null,

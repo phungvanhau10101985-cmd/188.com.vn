@@ -3296,6 +3296,7 @@ export type AdSpendProfitOrder = {
   goods_vnd?: number;
   uses_china_ship?: boolean;
   import_stored?: boolean;
+  all_items_inactive?: boolean;
   lines: AdSpendProfitLine[];
   goods_cny_override: number | null;
   ship_china_domestic_cny_override: number | null;
