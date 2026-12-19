@@ -315,14 +315,23 @@ def read_category_by_slug(slug: str, db: Session = Depends(get_db)):
 
 @router.post("", response_model=Category, include_in_schema=False)
 @router.post("/", response_model=Category)
-def create_category(category: CategoryCreate, db: Session = Depends(get_db)):
+def create_category(
+    category: CategoryCreate,
+    db: Session = Depends(get_db),
+    _: AdminUser = Depends(require_module_permission("taxonomy")),
+):
     """
     Tạo danh mục mới
     """
     return crud_category.create_category(db=db, category=category)
 
 @router.put("/{category_id}", response_model=Category)
-def update_category(category_id: int, category: CategoryUpdate, db: Session = Depends(get_db)):
+def update_category(
+    category_id: int,
+    category: CategoryUpdate,
+    db: Session = Depends(get_db),
+    _: AdminUser = Depends(require_module_permission("taxonomy")),
+):
     """
     Cập nhật thông tin danh mục
     """

@@ -156,9 +156,9 @@ def test_build_matrix_includes_full_dates_details_and_no_double_count(db):
         fulfillment_source="china",
         status="processing",
         payment_status="deposit_paid",
-        total_amount=Decimal("1500000"),
+        total_amount=Decimal("1350000"),
         deposit_paid=Decimal("450000"),
-        remaining_amount=Decimal("900000"),  # đã sửa COD khác (total - deposit)
+        remaining_amount=Decimal("900000"),  # sau khi sửa COD = 900.000 → total = dep + cod = 1.350.000
         shipping_weight_grams=800,
         created_at=created_utc,
         deposit_paid_at=deposit_utc,
@@ -255,9 +255,9 @@ def test_build_matrix_includes_full_dates_details_and_no_double_count(db):
     assert r1[hdr["Mã VC TQ"]] == "'YT9876543210123"
     assert r1[hdr["Trạng thái dòng"]] == "Đang đóng hàng"
     assert r1[hdr["KL (g)"]] == 800
-    assert r1[hdr["Tổng tiền đơn"]] == 1500000
+    assert r1[hdr["Tổng tiền đơn"]] == 1350000
     assert r1[hdr["Đã cọc"]] == 450000
-    assert r1[hdr["Cần thu (COD)"]] == 900000  # ưu tiên remaining_amount đã sửa COD
+    assert r1[hdr["Cần thu (COD)"]] == 900000
 
     # Dòng thứ 2 cùng đơn DH2501 KHÔNG lặp tiền cấp đơn để SUM không bị gấp đôi
     assert r2[hdr["Mã đơn"]] == "DH2501"

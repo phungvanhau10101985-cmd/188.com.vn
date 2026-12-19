@@ -550,7 +550,10 @@ def _write_import_job_report_safe(job_id: str, result: dict) -> bool:
 
 
 @router.get("/import/excel/job/{job_id}")
-def get_import_excel_job(job_id: str):
+def get_import_excel_job(
+    job_id: str,
+    _: AdminUser = Depends(require_module_permission("products", need="view")),
+):
     """Trạng thái import async (tiến trình + kết quả khi xong). Đọc từ RAM hoặc file (sau khi restart API)."""
     with _import_job_lock:
         job = _import_job_get_locked(job_id)
@@ -807,7 +810,8 @@ async def export_excel(
         description="Chỉ export các product_id đã chọn; bỏ trống để export toàn bộ",
     ),
     download: bool = Query(False, description="Set to true to download file directly"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: AdminUser = Depends(require_module_permission("products", need="view")),
 ):
     """
     Export products to Excel file (37 columns A-AK)
@@ -926,17 +930,19 @@ async def export_excel(
         
     except HTTPException:
         raise
-    except Exception as e:
-        print(f"❌ LỖI EXPORT: {str(e)}")
+    except Exception:
+        logger.exception("export_excel failed")
         raise HTTPException(
             status_code=500,
-            detail=f"Export thất bại: {str(e)}"
+            detail="Export Excel thất bại. Vui lòng xem log máy chủ.",
         )
 
 # ========== SAMPLE TEMPLATE ==========
 
 @router.get("/export/sample")
-async def export_sample_excel():
+async def export_sample_excel(
+    _: AdminUser = Depends(require_module_permission("products", need="view")),
+):
     """
     Download sample Excel template for import (36 columns A-AJ)
     
@@ -983,7 +989,9 @@ async def export_sample_excel():
 # ========== DOWNLOAD ENDPOINTS ==========
 
 @router.get("/download/sample")
-async def download_sample_template():
+async def download_sample_template(
+    _: AdminUser = Depends(require_module_permission("products", need="view")),
+):
     """
     Tải file Excel mẫu để import sản phẩm (36 cột A-AJ).
     Tạo file mẫu nếu chưa có, sau đó trả về file để tải xuống.
@@ -1009,42 +1017,59 @@ async def download_sample_template():
 
 
 @router.get("/download/export/{filename}")
-async def download_export_file(filename: str):
+async def download_export_file(
+    filename: str,
+    _: AdminUser = Depends(require_module_permission("products", need="view")),
+):
     """
-    Download specific exported Excel file
-    
-    Parameters:
-    - filename: Name of the exported file (e.g., export_products_20260125_xxxxxx.xlsx)
+    Download specific exported Excel file (chỉ cho phép tên file .xlsx hợp lệ trong uploads, chặn path traversal).
     """
-    filepath = os.path.join("app", "static", "uploads", filename)
-    
-    if not os.path.exists(filepath):
-        # Try to find the file case-insensitive
-        uploads_dir = os.path.join("app", "static", "uploads")
-        if os.path.exists(uploads_dir):
-            # List all Excel files
-            all_files = os.listdir(uploads_dir)
-            matching_files = [f for f in all_files if f.lower() == filename.lower()]
-            
-            if matching_files:
-                filepath = os.path.join(uploads_dir, matching_files[0])
-                filename = matching_files[0]
-            else:
-                raise HTTPException(status_code=404, detail=f"File '{filename}' not found")
+    from pathlib import Path
+
+    raw_name = (filename or "").strip()
+    if (
+        not raw_name
+        or "/" in raw_name
+        or "\\" in raw_name
+        or "\x00" in raw_name
+        or raw_name in (".", "..")
+        or Path(raw_name).name != raw_name
+        or not raw_name.lower().endswith(".xlsx")
+    ):
+        raise HTTPException(status_code=400, detail="Tên file export không hợp lệ")
+
+    uploads_root = Path("app", "static", "uploads").resolve()
+    if not uploads_root.is_dir():
+        raise HTTPException(status_code=404, detail="Uploads directory not found")
+
+    candidate = (uploads_root / raw_name).resolve()
+    if not candidate.is_relative_to(uploads_root):
+        raise HTTPException(status_code=400, detail="Đường dẫn file không hợp lệ")
+
+    resolved_name = raw_name
+    if not candidate.is_file():
+        matching = [
+            p for p in uploads_root.iterdir()
+            if p.is_file() and p.name.lower() == raw_name.lower()
+        ]
+        if matching:
+            candidate = matching[0].resolve()
+            if not candidate.is_relative_to(uploads_root):
+                raise HTTPException(status_code=400, detail="Đường dẫn file không hợp lệ")
+            resolved_name = candidate.name
         else:
-            raise HTTPException(status_code=404, detail="Uploads directory not found")
-    
-    if not os.path.exists(filepath):
-        raise HTTPException(status_code=404, detail="File not found")
-    
+            raise HTTPException(status_code=404, detail="Không tìm thấy file export")
+
     return FileResponse(
-        path=filepath,
-        filename=filename,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        path=str(candidate),
+        filename=resolved_name,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
 @router.get("/download/latest-export")
-async def download_latest_export():
+async def download_latest_export(
+    _: AdminUser = Depends(require_module_permission("products", need="view")),
+):
     """
     Download the latest exported Excel file
     
@@ -1195,7 +1220,9 @@ def export_tiktok_catalog_feed_tsv():
 # ========== UTILITY ENDPOINTS ==========
 
 @router.get("/import/status")
-async def get_import_status():
+async def get_import_status(
+    _: AdminUser = Depends(require_module_permission("products", need="view")),
+):
     """
     Get import/export system status
     
@@ -1290,7 +1317,10 @@ def cron_sync_google_sheet_product_catalog(
 
 
 @router.post("/fix/slugs")
-async def fix_all_slugs(db: Session = Depends(get_db)):
+async def fix_all_slugs(
+    db: Session = Depends(get_db),
+    _: AdminUser = Depends(require_module_permission("products")),
+):
     """
     Fix all slugs in database (utility endpoint)
     
@@ -1306,11 +1336,15 @@ async def fix_all_slugs(db: Session = Depends(get_db)):
             "message": "Đã sửa tất cả slug",
             "data": result
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Lỗi sửa slug: {str(e)}")
+    except Exception:
+        logger.exception("fix_all_slugs failed")
+        raise HTTPException(status_code=500, detail="Lỗi sửa slug. Vui lòng xem log máy chủ.")
 
 @router.get("/test-connection")
-async def test_connection(db: Session = Depends(get_db)):
+async def test_connection(
+    db: Session = Depends(get_db),
+    _: AdminUser = Depends(require_module_permission("products", need="view")),
+):
     """
     Test database connection and product count
     
@@ -1332,9 +1366,9 @@ async def test_connection(db: Session = Depends(get_db)):
                 "note": f"Hệ thống có {product_count} sản phẩm để export"
             }
         }
-    except Exception as e:
+    except Exception:
+        logger.exception("import_export test_connection failed")
         return {
             "success": False,
-            "error": str(e),
             "message": "Database connection error"
         }

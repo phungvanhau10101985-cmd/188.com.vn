@@ -752,7 +752,100 @@ def _fmt_dt(dt: Optional[datetime]) -> str:
         return dt.strftime("%d/%m/%Y %H:%M")
 
 
-def export_purchase_orders_excel(orders: Sequence[Order]) -> bytes:
+_ITEM_LEVEL_EXPORT_STAGES = {
+    "need_purchase",
+    "purchased",
+    "has_tq_order",
+    "no_tq_order",
+    "no_tracking",
+    "has_tracking",
+    "waiting_arrival",
+    "out_of_stock",
+}
+
+
+def _export_item_matches_stage(it: OrderItem, stage: str) -> bool:
+    inactive = (it.purchase_status or "") in INACTIVE_PURCHASE_STATUSES
+    has_tq_order = bool((it.tq_order_no or "").strip())
+    is_purchased = it.purchased_at is not None or has_tq_order
+    has_tracking = bool((it.tq_tracking_no or "").strip())
+    if stage == "need_purchase":
+        return not inactive and not is_purchased
+    if stage == "purchased":
+        return not inactive and is_purchased
+    if stage == "has_tq_order":
+        return not inactive and has_tq_order
+    if stage == "no_tq_order":
+        return not inactive and not has_tq_order
+    if stage == "no_tracking":
+        return not inactive and is_purchased and it.received_at is None and not has_tracking
+    if stage == "has_tracking":
+        return not inactive and has_tracking
+    if stage == "waiting_arrival":
+        return not inactive and is_purchased and it.received_at is None
+    if stage == "out_of_stock":
+        return (it.purchase_status or "") == "out_of_stock"
+    return True
+
+
+def _filter_export_items_for_order(
+    order: Order,
+    *,
+    purchase_stage: Optional[str] = None,
+    tag: Optional[str] = None,
+    shop_name_chinese: Optional[str] = None,
+) -> List[OrderItem]:
+    all_items = list(order.items or [])
+    if not all_items:
+        return []
+    stages = [
+        s.strip().lower()
+        for s in str(purchase_stage or "").split(",")
+        if s.strip().lower() in _ITEM_LEVEL_EXPORT_STAGES
+    ]
+    tag_keys = {t.strip().lower() for t in str(tag or "").split(",") if t.strip()}
+    filter_packing = PACKING_TAG_KEY in tag_keys and any(
+        getattr(x, "packing_at", None) is not None for x in all_items
+    )
+    shop_key = (shop_name_chinese or "").strip().lower()
+    if not stages and not filter_packing and not shop_key:
+        return all_items
+
+    matched = all_items
+    if stages:
+        strict = [it for it in matched if all(_export_item_matches_stage(it, st) for st in stages)]
+        matched = (
+            strict
+            if (strict or len(stages) == 1)
+            else [it for it in matched if any(_export_item_matches_stage(it, st) for st in stages)]
+        )
+    if filter_packing:
+        matched = [it for it in matched if getattr(it, "packing_at", None) is not None]
+    if shop_key:
+        shop_matched = [
+            it for it in matched if (it.shop_name_chinese or "").strip().lower() == shop_key
+        ]
+        if shop_matched:
+            matched = shop_matched
+    return matched
+
+
+def _safe_excel_cell(val: Any) -> Any:
+    """Chặn Excel Formula Injection (=, +, -, @, tab, CR/LF ở đầu ô văn bản)."""
+    if not isinstance(val, str) or not val:
+        return val
+    if val[0] in ("=", "+", "-", "@", "\t", "\r", "\n"):
+        return "'" + val
+    return val
+
+
+def export_purchase_orders_excel(
+    orders: Sequence[Order],
+    *,
+    purchase_stage: Optional[str] = None,
+    tag: Optional[str] = None,
+    shop_name_chinese: Optional[str] = None,
+) -> bytes:
     """Xuất danh sách đơn đặt & gửi ra file Excel (.xlsx), mỗi dòng 1 sản phẩm."""
     from io import BytesIO
     import openpyxl
@@ -800,10 +893,27 @@ def export_purchase_orders_excel(orders: Sequence[Order]) -> bytes:
     ws.row_dimensions[1].height = 24
     ws.freeze_panes = "A2"
 
+    has_item_filter = bool(
+        any(
+            s.strip().lower() in _ITEM_LEVEL_EXPORT_STAGES
+            for s in str(purchase_stage or "").split(",")
+            if s.strip()
+        )
+        or (shop_name_chinese or "").strip()
+        or PACKING_TAG_KEY in {t.strip().lower() for t in str(tag or "").split(",") if t.strip()}
+    )
+
     row_num = 1
     stt = 0
     for order in orders:
-        items = list(order.items or [])
+        items = _filter_export_items_for_order(
+            order,
+            purchase_stage=purchase_stage,
+            tag=tag,
+            shop_name_chinese=shop_name_chinese,
+        )
+        if has_item_filter and order.items and not items:
+            continue
         channel = (
             (getattr(order, "external_source_name", None) or "").strip()
             or _EXPORT_CHANNEL_LABELS.get((order.order_channel or "web").strip().lower(), "Web")
@@ -821,31 +931,38 @@ def export_purchase_orders_excel(orders: Sequence[Order]) -> bytes:
             stt += 1
             row_num += 1
             is_first = idx == 0
+            status_label = _export_item_status_label(order, it)
+            if (
+                it is not None
+                and getattr(it, "packing_at", None) is not None
+                and status_label not in ("Đã gửi", "Đơn hoàn", "Hết hàng", "Hàng lỗi", "Khách huỷ")
+            ):
+                status_label = "Đang đóng hàng"
             row_values = [
                 stt,
-                order.order_code or "",
-                channel,
+                _safe_excel_cell(order.order_code or ""),
+                _safe_excel_cell(channel),
                 route,
                 dt_str,
-                order.customer_name or "",
-                phone_str,
-                order.customer_address or "",
-                (it.product_sku or "") if it else "",
-                (it.product_name or "") if it else "",
-                ((it.selected_color_name or it.selected_color or "") if it else ""),
-                (it.selected_size or "") if it else "",
+                _safe_excel_cell(order.customer_name or ""),
+                _safe_excel_cell(phone_str),
+                _safe_excel_cell(order.customer_address or ""),
+                _safe_excel_cell((it.product_sku or "") if it else ""),
+                _safe_excel_cell((it.product_name or "") if it else ""),
+                _safe_excel_cell((it.selected_color_name or it.selected_color or "") if it else ""),
+                _safe_excel_cell((it.selected_size or "") if it else ""),
                 int(it.quantity or 0) if it else 0,
-                (it.product_url or "") if it else "",
-                (it.shop_name_chinese or "") if it else "",
-                (it.tq_order_no or "") if it else "",
-                (it.tq_tracking_no or "") if it else "",
-                _export_item_status_label(order, it),
-                tags_str if is_first else "",
+                _safe_excel_cell((it.product_url or "") if it else ""),
+                _safe_excel_cell((it.shop_name_chinese or "") if it else ""),
+                _safe_excel_cell((it.tq_order_no or "") if it else ""),
+                _safe_excel_cell((it.tq_tracking_no or "") if it else ""),
+                status_label,
+                _safe_excel_cell(tags_str) if is_first else "",
                 total_amt if is_first else None,
                 dep_amt if is_first else None,
                 cod_amt if is_first else None,
-                (order.customer_note or "") if is_first else "",
-                (order.admin_notes or "") if is_first else "",
+                _safe_excel_cell(order.customer_note or "") if is_first else "",
+                _safe_excel_cell(order.admin_notes or "") if is_first else "",
             ]
             ws.append(row_values)
 

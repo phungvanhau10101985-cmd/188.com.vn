@@ -94,7 +94,11 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
     setClearingCache(true);
     setCacheMessage(null);
     try {
-      const res = await fetch('/admin/clear-cache', { method: 'POST' });
+      const token = typeof window !== 'undefined' ? localStorage.getItem('admin_token') : null;
+      const res = await fetch('/admin/clear-cache', {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.ok) {
         setCacheMessage('Đã xóa cache.');

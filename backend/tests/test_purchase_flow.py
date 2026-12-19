@@ -554,4 +554,15 @@ def test_partial_purchased_multi_item_order_appears_in_purchased_and_need_purcha
     assert _codes(db, "need_purchase") == []
     assert _codes(db, "out_of_stock") == ["DH2463"]
 
+    # Xuất Excel theo bộ lọc «purchased» chỉ xuất đúng 1 dòng SP đã đặt (ẩn 2 dòng hết hàng)
+    from io import BytesIO
+    import openpyxl
+
+    db.refresh(o)
+    raw = pf.export_purchase_orders_excel([o], purchase_stage="purchased")
+    ws = openpyxl.load_workbook(BytesIO(raw)).active
+    assert ws.max_row == 2  # 1 header + 1 dòng SP đã đặt
+    assert ws.cell(row=2, column=18).value == "Đã đặt"
+
+
 

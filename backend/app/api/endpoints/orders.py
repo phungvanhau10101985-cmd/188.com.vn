@@ -666,7 +666,12 @@ def admin_purchase_export_excel(
     from app.services.order_sla import enrich_admin_orders_external_source
 
     enrich_admin_orders_external_source(db, items)
-    xlsx_bytes = purchase_flow.export_purchase_orders_excel(items)
+    xlsx_bytes = purchase_flow.export_purchase_orders_excel(
+        items,
+        purchase_stage=purchase_stage,
+        tag=tag,
+        shop_name_chinese=shop_name_chinese,
+    )
     raw_slug = purchase_stage or preset or ("tag" if tag else "tat_ca")
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(raw_slug)).strip("_")[:40] or "don_hang"
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
@@ -840,8 +845,13 @@ def admin_purchase_google_sheet_sync_now(
     del current_admin
     try:
         res = sync_purchase_orders_to_google_sheet(db, force=True, reason="manual_admin")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Đồng bộ Google Sheet thất bại: {exc}") from exc
+        raise HTTPException(
+            status_code=502,
+            detail="Không thể đồng bộ Google Sheet lúc này. Vui lòng kiểm tra cấu hình quyền truy cập hoặc log máy chủ.",
+        ) from exc
     return {**res, "status": get_purchase_orders_sheet_sync_status()}
 
 

@@ -17,11 +17,19 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from zoneinfo import ZoneInfo
+
+try:
+    import fcntl  # type: ignore[attr-defined]
+except ImportError:  # Windows
+    fcntl = None
 
 from sqlalchemy.orm import Session, selectinload
 
@@ -143,6 +151,63 @@ _status_state: Dict[str, Any] = {
     "sheet_title": None,
 }
 
+_RUNTIME_DIR = Path(__file__).resolve().parents[2] / "runtime"
+_STATE_FILE = _RUNTIME_DIR / "purchase_sheet_sync_state.json"
+_LOCK_FILE = _RUNTIME_DIR / "purchase_sheet_sync.lock"
+
+
+def _read_shared_state() -> Dict[str, Any]:
+    try:
+        if not _STATE_FILE.exists():
+            return {}
+        raw = json.loads(_STATE_FILE.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_shared_state(payload: Dict[str, Any]) -> None:
+    try:
+        _RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = _STATE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, _STATE_FILE)
+    except Exception:
+        pass
+
+
+@contextmanager
+def _cross_worker_lock(*, blocking: bool = True) -> Iterator[bool]:
+    """Khóa dùng chung giữa các worker uvicorn (fcntl.flock trên Linux) để tránh 2 worker ghi trùng Google Sheet."""
+    if fcntl is None:
+        yield True
+        return
+    fp = None
+    acquired = False
+    try:
+        _RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        fp = open(_LOCK_FILE, "a+", encoding="utf-8")
+        flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fp.fileno(), flags)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    except Exception:
+        yield True
+    finally:
+        if fp is not None:
+            if acquired:
+                try:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+            try:
+                fp.close()
+            except Exception:
+                pass
+
 
 def is_purchase_orders_sheet_sync_enabled() -> bool:
     return bool(getattr(settings, "GOOGLE_SHEETS_PURCHASE_ORDERS_SYNC_ENABLED", False))
@@ -163,13 +228,31 @@ def get_purchase_orders_sheet_url() -> str:
 
 def get_purchase_orders_sheet_sync_status() -> Dict[str, Any]:
     sid, gid = get_purchase_orders_sheet_config()
+    merged = dict(_status_state)
+    shared = _read_shared_state()
+    # Ưu tiên trạng thái mới hơn từ file dùng chung giữa các worker uvicorn
+    shared_ts = shared.get("last_attempt_at") or shared.get("last_synced_at") or ""
+    local_ts = merged.get("last_attempt_at") or merged.get("last_synced_at") or ""
+    if shared and (not local_ts or str(shared_ts) >= str(local_ts)):
+        for k in (
+            "last_synced_at",
+            "last_attempt_at",
+            "last_row_count",
+            "last_order_count",
+            "last_duration_ms",
+            "last_error",
+            "last_reason",
+            "sheet_title",
+        ):
+            if k in shared:
+                merged[k] = shared[k]
     return {
         "enabled": is_purchase_orders_sheet_sync_enabled(),
         "spreadsheet_id": sid,
         "sheet_gid": gid,
         "sheet_url": get_purchase_orders_sheet_url(),
         "debounce_seconds": float(getattr(settings, "GOOGLE_SHEETS_PURCHASE_ORDERS_DEBOUNCE_SECONDS", 3.0)),
-        **dict(_status_state),
+        **merged,
     }
 
 
@@ -279,10 +362,7 @@ def build_purchase_orders_sheet_matrix(
         weight_g = order_effective_weight_grams(order)
         total_amt = int(round(float(order.total_amount or 0)))
         dep_amt = int(round(float(order.deposit_paid or 0)))
-        if order.remaining_amount is not None:
-            cod_amt = max(0, int(round(float(order.remaining_amount))))
-        else:
-            cod_amt = max(0, total_amt - dep_amt)
+        cod_amt = max(0, total_amt - dep_amt)
         cust_note = _safe_text(order.customer_note)
         adm_note = _safe_text(order.admin_notes)
 
@@ -484,6 +564,8 @@ def sync_purchase_orders_to_google_sheet(
     force: bool = False,
     reason: str = "manual",
     service_factory: Any = None,
+    close_db_after_read: bool = False,
+    non_blocking_lock: bool = False,
 ) -> Dict[str, Any]:
     """Đồng bộ toàn bộ bảng Quản lý đơn đặt và gửi lên Google Sheet."""
     global _styled_sheet_key, _last_payload_hash
@@ -492,109 +574,155 @@ def sync_purchase_orders_to_google_sheet(
     if not sid:
         raise ValueError("Chưa cấu hình GOOGLE_SHEETS_PURCHASE_ORDERS_SPREADSHEET_ID")
 
+    use_shared_state = service_factory is None
     t0 = time.monotonic()
     with _sync_lock:
-        _status_state["syncing"] = True
-        _status_state["last_attempt_at"] = datetime.now(timezone.utc).isoformat()
-        _status_state["last_reason"] = reason
-        try:
-            matrix, orders_count, item_rows_count = build_purchase_orders_sheet_matrix(db)
-            payload_hash = _matrix_hash(matrix)
-            if not force and _last_payload_hash == payload_hash:
-                dur_ms = int((time.monotonic() - t0) * 1000)
-                _status_state["last_duration_ms"] = dur_ms
-                _status_state["last_error"] = None
+        with _cross_worker_lock(blocking=not non_blocking_lock) as locked:
+            if not locked:
+                if close_db_after_read:
+                    try:
+                        db.close()
+                    except Exception:
+                        pass
                 return {
                     "ok": True,
                     "synced": False,
                     "skipped_unchanged": True,
-                    "orders_count": orders_count,
-                    "rows_count": item_rows_count,
+                    "skipped_busy": True,
+                    "orders_count": _status_state.get("last_order_count", 0),
+                    "rows_count": _status_state.get("last_row_count", 0),
                     "sheet_title": _status_state.get("sheet_title"),
                     "sheet_url": get_purchase_orders_sheet_url(),
                     "synced_at": _status_state.get("last_synced_at"),
+                    "duration_ms": 0,
+                }
+            if use_shared_state:
+                shared = _read_shared_state()
+                if shared.get("last_payload_hash"):
+                    _last_payload_hash = str(shared["last_payload_hash"])
+                if isinstance(shared.get("styled_sheet_key"), list) and len(shared["styled_sheet_key"]) == 2:
+                    _styled_sheet_key = (str(shared["styled_sheet_key"][0]), int(shared["styled_sheet_key"][1]))
+                for k in ("last_synced_at", "sheet_title", "last_order_count", "last_row_count"):
+                    if shared.get(k) is not None:
+                        _status_state[k] = shared[k]
+
+            _status_state["syncing"] = True
+            _status_state["last_attempt_at"] = datetime.now(timezone.utc).isoformat()
+            _status_state["last_reason"] = reason
+            try:
+                matrix, orders_count, item_rows_count = build_purchase_orders_sheet_matrix(db)
+                if close_db_after_read:
+                    try:
+                        db.close()
+                    except Exception:
+                        pass
+                payload_hash = _matrix_hash(matrix)
+                if not force and _last_payload_hash == payload_hash:
+                    dur_ms = int((time.monotonic() - t0) * 1000)
+                    _status_state["last_duration_ms"] = dur_ms
+                    _status_state["last_error"] = None
+                    return {
+                        "ok": True,
+                        "synced": False,
+                        "skipped_unchanged": True,
+                        "orders_count": orders_count,
+                        "rows_count": item_rows_count,
+                        "sheet_title": _status_state.get("sheet_title"),
+                        "sheet_url": get_purchase_orders_sheet_url(),
+                        "synced_at": _status_state.get("last_synced_at"),
+                        "duration_ms": dur_ms,
+                    }
+
+                svc = service_factory() if service_factory else _get_sheets_service()
+                title = _sheet_title_for_gid(svc, sid, gid)
+                escaped = _escape_sheet_title(title)
+                num_cols = len(PURCHASE_SHEET_HEADERS)
+                end_col = _column_letters_one_based(num_cols)
+                total_rows = len(matrix)
+
+                style_key = (sid, gid)
+                need_style = _styled_sheet_key != style_key or force
+                grid_rows = _ensure_grid_and_style(
+                    svc,
+                    sid,
+                    gid,
+                    min_rows=max(total_rows + 50, 200),
+                    min_cols=num_cols,
+                    apply_style=need_style,
+                )
+                _styled_sheet_key = style_key
+
+                # Ghi từng khối 500 dòng (USER_ENTERED để link tự bấm được và số tính SUM được)
+                for start_idx in range(0, total_rows, _ROWS_PER_REQUEST):
+                    chunk = matrix[start_idx : start_idx + _ROWS_PER_REQUEST]
+                    r_start = start_idx + 1
+                    r_end = start_idx + len(chunk)
+                    rng = f"{escaped}!A{r_start}:{end_col}{r_end}"
+                    svc.spreadsheets().values().update(
+                        spreadsheetId=sid,
+                        range=rng,
+                        valueInputOption="USER_ENTERED",
+                        body={"values": chunk},
+                    ).execute()
+
+                # Xoá các dòng thừa bên dưới nếu số đơn giảm
+                if grid_rows > total_rows:
+                    clear_rng = f"{escaped}!A{total_rows + 1}:{end_col}{grid_rows}"
+                    svc.spreadsheets().values().clear(
+                        spreadsheetId=sid,
+                        range=clear_rng,
+                        body={},
+                    ).execute()
+
+                now_iso = datetime.now(timezone.utc).isoformat()
+                dur_ms = int((time.monotonic() - t0) * 1000)
+                _last_payload_hash = payload_hash
+                _status_state.update(
+                    {
+                        "last_synced_at": now_iso,
+                        "last_row_count": item_rows_count,
+                        "last_order_count": orders_count,
+                        "last_duration_ms": dur_ms,
+                        "last_error": None,
+                        "sheet_title": title,
+                    }
+                )
+                if use_shared_state:
+                    _write_shared_state(
+                        {
+                            **_status_state,
+                            "syncing": False,
+                            "last_payload_hash": payload_hash,
+                            "styled_sheet_key": [sid, gid],
+                        }
+                    )
+                logger.info(
+                    "[PURCHASE_SHEET_SYNC] OK (%s): %s đơn / %s dòng → «%s» trong %sms",
+                    reason,
+                    orders_count,
+                    item_rows_count,
+                    title,
+                    dur_ms,
+                )
+                return {
+                    "ok": True,
+                    "synced": True,
+                    "skipped_unchanged": False,
+                    "orders_count": orders_count,
+                    "rows_count": item_rows_count,
+                    "sheet_title": title,
+                    "sheet_url": get_purchase_orders_sheet_url(),
+                    "synced_at": now_iso,
                     "duration_ms": dur_ms,
                 }
-
-            svc = service_factory() if service_factory else _get_sheets_service()
-            title = _sheet_title_for_gid(svc, sid, gid)
-            escaped = _escape_sheet_title(title)
-            num_cols = len(PURCHASE_SHEET_HEADERS)
-            end_col = _column_letters_one_based(num_cols)
-            total_rows = len(matrix)
-
-            style_key = (sid, gid)
-            need_style = _styled_sheet_key != style_key or force
-            grid_rows = _ensure_grid_and_style(
-                svc,
-                sid,
-                gid,
-                min_rows=max(total_rows + 50, 200),
-                min_cols=num_cols,
-                apply_style=need_style,
-            )
-            _styled_sheet_key = style_key
-
-            # Ghi từng khối 500 dòng (USER_ENTERED để link tự bấm được và số tính SUM được)
-            for start_idx in range(0, total_rows, _ROWS_PER_REQUEST):
-                chunk = matrix[start_idx : start_idx + _ROWS_PER_REQUEST]
-                r_start = start_idx + 1
-                r_end = start_idx + len(chunk)
-                rng = f"{escaped}!A{r_start}:{end_col}{r_end}"
-                svc.spreadsheets().values().update(
-                    spreadsheetId=sid,
-                    range=rng,
-                    valueInputOption="USER_ENTERED",
-                    body={"values": chunk},
-                ).execute()
-
-            # Xoá các dòng thừa bên dưới nếu số đơn giảm
-            if grid_rows > total_rows:
-                clear_rng = f"{escaped}!A{total_rows + 1}:{end_col}{grid_rows}"
-                svc.spreadsheets().values().clear(
-                    spreadsheetId=sid,
-                    range=clear_rng,
-                    body={},
-                ).execute()
-
-            now_iso = datetime.now(timezone.utc).isoformat()
-            dur_ms = int((time.monotonic() - t0) * 1000)
-            _last_payload_hash = payload_hash
-            _status_state.update(
-                {
-                    "last_synced_at": now_iso,
-                    "last_row_count": item_rows_count,
-                    "last_order_count": orders_count,
-                    "last_duration_ms": dur_ms,
-                    "last_error": None,
-                    "sheet_title": title,
-                }
-            )
-            logger.info(
-                "[PURCHASE_SHEET_SYNC] OK (%s): %s đơn / %s dòng → «%s» trong %sms",
-                reason,
-                orders_count,
-                item_rows_count,
-                title,
-                dur_ms,
-            )
-            return {
-                "ok": True,
-                "synced": True,
-                "skipped_unchanged": False,
-                "orders_count": orders_count,
-                "rows_count": item_rows_count,
-                "sheet_title": title,
-                "sheet_url": get_purchase_orders_sheet_url(),
-                "synced_at": now_iso,
-                "duration_ms": dur_ms,
-            }
-        except Exception as exc:
-            _status_state["last_error"] = str(exc)[:500]
-            logger.warning("[PURCHASE_SHEET_SYNC] Lỗi (%s): %s", reason, exc)
-            raise
-        finally:
-            _status_state["syncing"] = False
+            except Exception as exc:
+                _status_state["last_error"] = str(exc)[:500]
+                if use_shared_state:
+                    _write_shared_state({**_read_shared_state(), "last_error": _status_state["last_error"], "last_attempt_at": _status_state["last_attempt_at"]})
+                logger.warning("[PURCHASE_SHEET_SYNC] Lỗi (%s): %s", reason, exc)
+                raise
+            finally:
+                _status_state["syncing"] = False
 
 
 def _run_scheduled_sync(reason: str) -> None:
@@ -611,11 +739,16 @@ def _run_scheduled_sync(reason: str) -> None:
             _pending_resync = False
         db = SessionLocal()
         try:
-            sync_purchase_orders_to_google_sheet(db, force=False, reason=reason)
+            sync_purchase_orders_to_google_sheet(
+                db, force=False, reason=reason, close_db_after_read=True
+            )
         except Exception:
             pass
         finally:
-            db.close()
+            try:
+                db.close()
+            except Exception:
+                pass
 
         with _sched_lock:
             if not _pending_resync:
@@ -653,11 +786,20 @@ def _periodic_safety_loop() -> None:
 
             db = SessionLocal()
             try:
-                sync_purchase_orders_to_google_sheet(db, force=False, reason="periodic")
+                sync_purchase_orders_to_google_sheet(
+                    db,
+                    force=False,
+                    reason="periodic",
+                    close_db_after_read=True,
+                    non_blocking_lock=True,
+                )
             except Exception:
                 pass
             finally:
-                db.close()
+                try:
+                    db.close()
+                except Exception:
+                    pass
         interval = max(
             30.0,
             float(getattr(settings, "GOOGLE_SHEETS_PURCHASE_ORDERS_POLL_SECONDS", 180.0) or 180.0),

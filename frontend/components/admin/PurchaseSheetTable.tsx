@@ -195,6 +195,10 @@ function isInactive(it: AdminOrderItem) {
   return ['out_of_stock', 'cancelled'].includes(it.purchase_status || '');
 }
 
+function orderCodDue(order: AdminOrder): number {
+  return Math.max(0, Math.round(Number(order.total_amount || 0) - Number(order.deposit_paid || 0)));
+}
+
 const ITEM_LEVEL_STAGES: ReadonlySet<PurchaseStage> = new Set<PurchaseStage>([
   'need_purchase',
   'purchased',
@@ -327,6 +331,7 @@ export default function PurchaseSheetTable({
     above: boolean;
   } | null>(null);
   const hideCustomerTimerRef = useRef<number | null>(null);
+  const inFlightCodeKeysRef = useRef<Set<number>>(new Set());
 
   const codeMap = new Map<number, QuickStatusCode>();
   const stageCodeMap = new Map<PurchaseStage, number>();
@@ -371,7 +376,7 @@ export default function PurchaseSheetTable({
     const nextCod: Record<number, string> = {};
     for (const o of orders) {
       nextWeight[o.id] = o.shipping_weight_grams ? String(o.shipping_weight_grams) : '';
-      const due = Math.max(0, Math.round(Number(o.total_amount || 0) - Number(o.deposit_paid || 0)));
+      const due = orderCodDue(o);
       nextCod[o.id] = formatVnd(due);
       for (const it of o.items) {
         next[it.id] = {
@@ -439,7 +444,7 @@ export default function PurchaseSheetTable({
   };
 
   const saveCod = async (order: AdminOrder) => {
-    const due = Math.max(0, Math.round(Number(order.total_amount || 0) - Number(order.deposit_paid || 0)));
+    const due = orderCodDue(order);
     const raw = (codDraft[order.id] ?? '').trim();
     const parsed = parseMoneyInput(raw);
     if (parsed === null || parsed === due) {
@@ -500,6 +505,12 @@ export default function PurchaseSheetTable({
   const onCellKey = (e: KeyboardEvent<HTMLInputElement>, col: SheetCol, row: number) => {
     if (e.key !== 'Enter') return;
     e.preventDefault();
+    // Ô nhập mã số trạng thái (vd 4 = Hết hàng, 1 = Đã đặt): chỉ lưu dòng đang nhập rồi rời ô,
+    // KHÔNG tự nhảy con trỏ sang dòng dưới để tránh bấm nhầm sang SP tiếp theo khi dòng vừa đổi trạng thái bị ẩn theo bộ lọc.
+    if (col === 'status_code') {
+      (e.target as HTMLInputElement).blur();
+      return;
+    }
     const nextEl = document.querySelector<HTMLInputElement>(
       `input[data-sheet-col="${col}"][data-sheet-row="${row + (e.shiftKey ? -1 : 1)}"]`,
     );
@@ -550,7 +561,8 @@ export default function PurchaseSheetTable({
   const applyQuickCodes = async (order: AdminOrder, it: AdminOrderItem | null) => {
     const key = it ? it.id : -order.id;
     const raw = (codeDraft[key] || '').trim();
-    if (!raw) return;
+    if (!raw || inFlightCodeKeysRef.current.has(key)) return;
+    inFlightCodeKeysRef.current.add(key);
     setCodeDraft((d) => ({ ...d, [key]: '' }));
 
     const tokens = raw.split(/[\s,;/]+/).filter(Boolean);
@@ -564,6 +576,7 @@ export default function PurchaseSheetTable({
       const num = /^\d+$/.test(tok) ? Number(tok) : NaN;
       const entry = Number.isFinite(num) ? codeMap.get(num) : undefined;
       if (!entry) {
+        inFlightCodeKeysRef.current.delete(key);
         onError(maxCode > 0 ? `Không có mã «${tok}» (nhập 0 hoặc 1–${maxCode})` : `Không có mã «${tok}»`);
         return;
       }
@@ -584,6 +597,7 @@ export default function PurchaseSheetTable({
 
     if (resetToUnpurchased) {
       if (it?.tq_order_no) {
+        inFlightCodeKeysRef.current.delete(key);
         onError('Dòng đã có mã đơn TQ — xoá mã đơn TQ trước khi chuyển về «Chưa đặt»');
         return;
       }
@@ -597,6 +611,7 @@ export default function PurchaseSheetTable({
         switch (entry.stage) {
           case 'need_purchase':
             if (it?.tq_order_no) {
+              inFlightCodeKeysRef.current.delete(key);
               onError('Dòng đã có mã đơn TQ — xoá mã đơn TQ trước khi chuyển về «Chưa đặt»');
               return;
             }
@@ -678,10 +693,25 @@ export default function PurchaseSheetTable({
         latest = await adminOrderAPI.setOrderTags(order.id, nextTags);
         onTagsChanged();
       }
-      if (latest) onChanged(latest);
+      if (latest) {
+        onChanged(latest);
+        const appliedLabels = [
+          ...(resetToUnpurchased ? ['Chưa đặt'] : []),
+          ...matched.map((m) => m.label),
+        ];
+        if (appliedLabels.length > 0) {
+          const variantHint = it
+            ? [it.selected_color_name || it.selected_color, it.selected_size].filter(Boolean).join(' · ')
+            : '';
+          onCopied?.(
+            `Đã cập nhật ${order.order_code}${variantHint ? ` (${variantHint})` : ''} → ${appliedLabels.join(', ')}`,
+          );
+        }
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Không cập nhật được trạng thái');
     } finally {
+      inFlightCodeKeysRef.current.delete(key);
       setBusy([key], false);
     }
   };
@@ -731,7 +761,27 @@ export default function PurchaseSheetTable({
 
   if (orders.length === 0) return null;
 
-  const visibleOrderIds = orders.map((o) => o.id);
+  const renderedEntries = orders
+    .map((order) => {
+      const { items, filtered } = selectVisibleOrderItems(
+        order,
+        activeStages,
+        activeTags,
+        activeShopFilter,
+      );
+      return { order, items, filtered };
+    })
+    .filter((entry) => !entry.filtered || entry.items.length > 0);
+
+  if (renderedEntries.length === 0) {
+    return (
+      <div className="rounded-lg border border-dashed border-gray-300 bg-white px-4 py-8 text-center text-sm text-gray-500">
+        Không còn sản phẩm nào khớp bộ lọc đang chọn trên trang này.
+      </div>
+    );
+  }
+
+  const visibleOrderIds = renderedEntries.map((e) => e.order.id);
   const allSelected =
     !!selectedOrderIds && visibleOrderIds.length > 0 && visibleOrderIds.every((id) => selectedOrderIds.has(id));
 
@@ -805,19 +855,12 @@ export default function PurchaseSheetTable({
           </tr>
         </thead>
         <tbody>
-          {orders.map((order, oi) => {
-            const { items, filtered: isItemFiltered } = selectVisibleOrderItems(
-              order,
-              activeStages,
-              activeTags,
-              activeShopFilter,
-            );
-            if (isItemFiltered && items.length === 0) return null;
+          {renderedEntries.map(({ order, items }, oi) => {
             const totalOrderItems = order.items.length;
             const hiddenItemCount = Math.max(0, totalOrderItems - items.length);
             const span = Math.max(1, items.length);
             const days = daysSince(order.deposit_paid_at || order.created_at);
-            const due = Math.max(0, Number(order.total_amount || 0) - Number(order.deposit_paid || 0));
+            const due = orderCodDue(order);
             const channel =
               (order.external_source_name || '').trim() ||
               (order.order_channel ? channelLabel[order.order_channel] : '');

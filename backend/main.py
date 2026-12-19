@@ -91,10 +91,16 @@ try:
 except Exception as _site_err_exc:
     print(f"⚠️  Không bật ghi log lỗi site: {_site_err_exc}")
 
-# Production: tắt Swagger/ReDoc nếu cần (đặt DISABLE_DOCS=true trong .env)
-_docs_url = None if os.getenv("DISABLE_DOCS", "").lower() == "true" else "/docs"
-_redoc_url = None if os.getenv("DISABLE_DOCS", "").lower() == "true" else "/redoc"
-_openapi_url = None if os.getenv("DISABLE_DOCS", "").lower() == "true" else "/openapi.json"
+# Production: mặc định tắt Swagger/ReDoc/OpenAPI để tránh lộ danh sách endpoint nội bộ
+# (chỉ mở lại khi đặt ENABLE_DOCS=true; ở dev có thể tắt bằng DISABLE_DOCS=true).
+_is_prod_env = (getattr(_settings, "ENVIRONMENT", "") or os.getenv("ENVIRONMENT", "")).strip().lower() == "production"
+_disable_docs = (
+    os.getenv("DISABLE_DOCS", "").strip().lower() == "true"
+    or (_is_prod_env and os.getenv("ENABLE_DOCS", "").strip().lower() != "true")
+)
+_docs_url = None if _disable_docs else "/docs"
+_redoc_url = None if _disable_docs else "/redoc"
+_openapi_url = None if _disable_docs else "/openapi.json"
 
 app = FastAPI(
     title="188.com.vn API",
@@ -111,10 +117,12 @@ app = FastAPI(
 # cùng các router được load lại trong load_api_routes() → trùng route, Starlette/ redirect 308, proxy Next 502.
 # Mọi route API qua load_api_routes() + block products riêng bên dưới.
 
-# THÊM PHẦN NÀY: Serve static files
+# Chỉ mount /static/templates (file Excel mẫu) — KHÔNG mount /static/uploads công khai
+# để tránh lộ file export_products_*.xlsx (chứa giá nhập cost_cny, link 1688, tên shop TQ).
 import os
-static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app", "static")
-app.mount("/static", StaticFiles(directory=static_dir), name="static")
+_templates_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app", "static", "templates")
+os.makedirs(_templates_dir, exist_ok=True)
+app.mount("/static/templates", StaticFiles(directory=_templates_dir), name="static-templates")
 
 # CORS: dùng BACKEND_CORS_ORIGINS từ .env khi deploy (không dùng allow_origins=["*"])
 _cors_kwargs = dict(

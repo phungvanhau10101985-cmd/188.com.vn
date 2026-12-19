@@ -1,10 +1,11 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from urllib.parse import unquote
+from app.core.security import require_privileged_admin
 from app.db.session import get_db
 from app.models.product import Product as ProductModel
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_privileged_admin)])
 
 @router.get("/debug/slug-test/{slug:path}")
 def debug_slug(slug: str, db: Session = Depends(get_db)):

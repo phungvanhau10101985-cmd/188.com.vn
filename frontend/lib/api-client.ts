@@ -258,6 +258,48 @@ class ApiClient {
     return raw.length > 500 ? `${raw.slice(0, 500)}...` : raw;
   }
 
+  private async fetchAdmin<T>(endpoint: string, options: ApiFetchOptions = {}): Promise<T> {
+    const { quiet, ...restInit } = options;
+    const url = endpoint.startsWith('http') ? endpoint : `${getApiBaseUrl()}${endpoint}`;
+    const adminToken = typeof window !== 'undefined' ? localStorage.getItem('admin_token') : null;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...ngrokFetchHeaders(),
+      ...((restInit.headers as Record<string, string>) || {}),
+    };
+    if (adminToken) {
+      headers['Authorization'] = `Bearer ${adminToken}`;
+    }
+    const response = await fetch(url, {
+      ...restInit,
+      headers,
+      credentials: 'include',
+    });
+    if (response.status === 401 || response.status === 403) {
+      const errorText = await response.text().catch(() => '');
+      throw new ApiRequestError(
+        this.compactErrorText(errorText, response.status) || 'Cần đăng nhập quản trị để thao tác',
+        response.status,
+      );
+    }
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => '');
+      const compactErrorText = this.compactErrorText(errorText, response.status);
+      if (!quiet) {
+        console.error(`❌ Admin API Error ${response.status}:`, compactErrorText);
+      }
+      let errorData: { detail?: unknown } = {};
+      try {
+        errorData = JSON.parse(errorText);
+      } catch {
+        errorData = { detail: compactErrorText };
+      }
+      const message = formatApiErrorDetail(errorData.detail) || `API Error: ${response.status}`;
+      throw new ApiRequestError(message, response.status);
+    }
+    return (await response.json()) as T;
+  }
+
   private async fetch<T>(endpoint: string, options: ApiFetchOptions = {}): Promise<T> {
     const { quiet, ...restInit } = options;
     const url = endpoint.startsWith('http') ? endpoint : `${getApiBaseUrl()}${endpoint}`;
@@ -1656,14 +1698,7 @@ class ApiClient {
     auto_approved?: number;
     details?: Array<{ category: string; path: string; is_duplicate: boolean; canonical?: string; status: string }>;
   }> {
-    try {
-      const url = `${getApiBaseUrl()}/category-seo/scan${forceRescan ? '?force_rescan=true' : ''}`;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(await res.text());
-      return await res.json();
-    } catch (e) {
-      throw e;
-    }
+    return this.fetchAdmin(`/category-seo/scan${forceRescan ? '?force_rescan=true' : ''}`);
   }
 
   /** Gộp sản phẩm từ danh mục không SEO (redirect/noindex) vào danh mục canonical. Cần gọi sau khi đã approve mappings. */
@@ -1674,10 +1709,7 @@ class ApiClient {
     products_updated: number;
     details?: Array<{ source_path: string; canonical_path: string; products_updated: number }>;
   }> {
-      const url = `${getApiBaseUrl()}/category-seo/merge-non-seo`;
-    const res = await fetch(url, { method: 'POST' });
-    if (!res.ok) throw new Error(await res.text());
-    return await res.json();
+    return this.fetchAdmin(`/category-seo/merge-non-seo`, { method: 'POST' });
   }
 
   /** Lấy tổng quan SEO danh mục */
@@ -1691,10 +1723,7 @@ class ApiClient {
     coverage: string;
   }> {
     try {
-      const url = `${getApiBaseUrl()}/category-seo/summary`;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error('Failed to get SEO summary');
-      return await res.json();
+      return await this.fetchAdmin(`/category-seo/summary`);
     } catch {
       return {
         total_categories: 0,
@@ -1731,7 +1760,7 @@ class ApiClient {
       query.append('new_sub_subcategory_name', params.new_sub_subcategory_name);
     }
     
-    return this.fetch(`/category-seo/move-level2-to-level3?${query.toString()}`, {
+    return this.fetchAdmin(`/category-seo/move-level2-to-level3?${query.toString()}`, {
       method: 'POST'
     });
   }
@@ -1757,7 +1786,7 @@ class ApiClient {
       query.append('new_subcategory_name', params.new_subcategory_name);
     }
     
-    return this.fetch(`/category-seo/move-level3-to-level2?${query.toString()}`, {
+    return this.fetchAdmin(`/category-seo/move-level3-to-level2?${query.toString()}`, {
       method: 'POST'
     });
   }
@@ -1779,7 +1808,7 @@ class ApiClient {
     query.append('subcategory', params.subcategory);
     query.append('sub_subcategory', params.sub_subcategory);
 
-    return this.fetch(`/category-seo/swap-level2-level3?${query.toString()}`, {
+    return this.fetchAdmin(`/category-seo/swap-level2-level3?${query.toString()}`, {
       method: 'POST'
     });
   }
@@ -1803,7 +1832,7 @@ class ApiClient {
     if (params.sub_subcategory) query.append('sub_subcategory', params.sub_subcategory);
     query.append('new_name', params.new_name);
 
-    return this.fetch(`/category-seo/rename-category?${query.toString()}`, {
+    return this.fetchAdmin(`/category-seo/rename-category?${query.toString()}`, {
       method: 'POST'
     });
   }
@@ -1821,14 +1850,14 @@ class ApiClient {
     if (params?.path) query.append('path', params.path);
     if (params?.delay !== undefined) query.append('delay', String(params.delay));
 
-    return this.fetch(`/category-seo/seo-bodies/generate?${query.toString()}`, {
+    return this.fetchAdmin(`/category-seo/seo-bodies/generate?${query.toString()}`, {
       method: 'POST'
     });
   }
 
   /** Lấy trạng thái chạy SEO body */
   async getSeoBodiesStatus(): Promise<any> {
-    return this.fetch(`/category-seo/seo-bodies/status`);
+    return this.fetchAdmin(`/category-seo/seo-bodies/status`);
   }
 
   /** Cài đặt chế độ tự động / tay (Gemini danh mục sau import API) — lưu DB */
@@ -1838,11 +1867,11 @@ class ApiClient {
     gemini_auto_effective: boolean;
     gemini_whitelist_only_env: boolean;
   }> {
-    return this.fetch(`/category-seo/app-settings`);
+    return this.fetchAdmin(`/category-seo/app-settings`);
   }
 
   async putCategorySeoAppSettings(payload: { gemini_auto_enabled: boolean }): Promise<any> {
-    return this.fetch(`/category-seo/app-settings`, {
+    return this.fetchAdmin(`/category-seo/app-settings`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
@@ -1850,12 +1879,12 @@ class ApiClient {
 
   /** Catalog danh mục + thống kê Gemini đích */
   async getGeminiTargetsCatalog(): Promise<any> {
-    return this.fetch(`/category-seo/gemini-targets/catalog`);
+    return this.fetchAdmin(`/category-seo/gemini-targets/catalog`);
   }
 
   /** Bật/tắt danh mục trong whitelist Gemini SEO */
   async setGeminiTargets(payload: { paths: string[]; enabled: boolean }): Promise<{ status: string; affected: number }> {
-    return this.fetch(`/category-seo/gemini-targets`, {
+    return this.fetchAdmin(`/category-seo/gemini-targets`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
@@ -1868,19 +1897,19 @@ class ApiClient {
     force_body?: boolean;
     delay?: number;
   }): Promise<any> {
-    return this.fetch(`/category-seo/gemini-targets/run`, {
+    return this.fetchAdmin(`/category-seo/gemini-targets/run`, {
       method: 'POST',
       body: JSON.stringify(payload || {}),
     });
   }
 
   async getGeminiTargetsJobStatus(): Promise<any> {
-    return this.fetch(`/category-seo/gemini-targets/status`);
+    return this.fetchAdmin(`/category-seo/gemini-targets/status`);
   }
 
   /** Lấy danh sách rules */
   async getCategoryRules(): Promise<{ total: number; rules: any[] }> {
-    return this.fetch(`/category-seo/rules`);
+    return this.fetchAdmin(`/category-seo/rules`);
   }
 
   /** Tạo rule mới */
@@ -1903,12 +1932,12 @@ class ApiClient {
       query.append('source_subcategories', params.source_subcategories.join(','));
     }
     if (params.target_name) query.append('target_name', params.target_name);
-    return this.fetch(`/category-seo/rules?${query.toString()}`, { method: 'POST' });
+    return this.fetchAdmin(`/category-seo/rules?${query.toString()}`, { method: 'POST' });
   }
 
   /** Cập nhật rule */
   async updateCategoryRule(ruleId: number, payload: any): Promise<{ status: string; rule_id: number }> {
-    return this.fetch(`/category-seo/rules/${ruleId}`, {
+    return this.fetchAdmin(`/category-seo/rules/${ruleId}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
@@ -1916,24 +1945,24 @@ class ApiClient {
 
   /** Xóa rule */
   async deleteCategoryRule(ruleId: number): Promise<{ status: string }> {
-    return this.fetch(`/category-seo/rules/${ruleId}`, { method: 'DELETE' });
+    return this.fetchAdmin(`/category-seo/rules/${ruleId}`, { method: 'DELETE' });
   }
 
   /** Áp dụng rule cho sản phẩm cũ */
   async applyCategoryRules(): Promise<{ status: string; updated: number }> {
-    return this.fetch(`/category-seo/rules/apply`, { method: 'POST' });
+    return this.fetchAdmin(`/category-seo/rules/apply`, { method: 'POST' });
   }
 
   /** Export rules */
   async exportCategoryRules(): Promise<{ rules: any[] }> {
-    return this.fetch(`/category-seo/rules/export`);
+    return this.fetchAdmin(`/category-seo/rules/export`);
   }
 
   /** Import rules */
   async importCategoryRules(payload: { rules: any[]; replace?: boolean }): Promise<{ status: string; created: number; replaced: boolean }> {
     const query = new URLSearchParams();
     if (payload.replace) query.append('replace', 'true');
-    return this.fetch(`/category-seo/rules/import?${query.toString()}`, {
+    return this.fetchAdmin(`/category-seo/rules/import?${query.toString()}`, {
       method: 'POST',
       body: JSON.stringify({ rules: payload.rules }),
     });
@@ -1941,12 +1970,12 @@ class ApiClient {
 
   /** Lấy mapping đầu→cuối */
   async getFinalMappings(): Promise<{ total: number; mappings: any[] }> {
-    return this.fetch(`/category-seo/mappings-final`);
+    return this.fetchAdmin(`/category-seo/mappings-final`);
   }
 
   /** Tạo mapping */
   async createFinalMapping(payload: any): Promise<{ status: string; mapping_id: number; products_updated?: number }> {
-    return this.fetch(`/category-seo/mappings-final`, {
+    return this.fetchAdmin(`/category-seo/mappings-final`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -1954,7 +1983,7 @@ class ApiClient {
 
   /** Cập nhật mapping */
   async updateFinalMapping(id: number, payload: any): Promise<{ status: string; mapping_id: number; products_updated?: number }> {
-    return this.fetch(`/category-seo/mappings-final/${id}`, {
+    return this.fetchAdmin(`/category-seo/mappings-final/${id}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
@@ -1962,7 +1991,7 @@ class ApiClient {
 
   /** Xóa mapping */
   async deleteFinalMapping(id: number): Promise<{ status: string }> {
-    return this.fetch(`/category-seo/mappings-final/${id}`, { method: 'DELETE' });
+    return this.fetchAdmin(`/category-seo/mappings-final/${id}`, { method: 'DELETE' });
   }
 
   /** Áp dụng mapping cho sản phẩm cũ */
@@ -1971,7 +2000,7 @@ class ApiClient {
     updated: number;
     category_ids_resynced?: number;
   }> {
-    return this.fetch(`/category-seo/mappings-final/apply`, { method: 'POST' });
+    return this.fetchAdmin(`/category-seo/mappings-final/apply`, { method: 'POST' });
   }
 
   /** Gán lại category_id (FK cat3) từ 3 cột tên — cluster `/c/<slug>` đếm SP theo FK */
@@ -1982,14 +2011,14 @@ class ApiClient {
     const sp = new URLSearchParams();
     if (!isActiveOnly) sp.set('is_active_only', 'false');
     const q = sp.toString();
-    return this.fetch(`/category-seo/mappings-final/resync-product-category-ids${q ? `?${q}` : ''}`, {
+    return this.fetchAdmin(`/category-seo/mappings-final/resync-product-category-ids${q ? `?${q}` : ''}`, {
       method: 'POST',
     });
   }
 
   /** Export mapping */
   async exportFinalMappings(): Promise<{ mappings: any[] }> {
-    return this.fetch(`/category-seo/mappings-final/export`);
+    return this.fetchAdmin(`/category-seo/mappings-final/export`);
   }
 
   /** Import mapping */
@@ -2002,7 +2031,7 @@ class ApiClient {
   }> {
     const query = new URLSearchParams();
     if (payload.replace) query.append('replace', 'true');
-    return this.fetch(`/category-seo/mappings-final/import?${query.toString()}`, {
+    return this.fetchAdmin(`/category-seo/mappings-final/import?${query.toString()}`, {
       method: 'POST',
       body: JSON.stringify({ mappings: payload.mappings }),
     });
@@ -2033,7 +2062,7 @@ class ApiClient {
       query.append('new_target_name', params.new_target_name);
     }
     
-    return this.fetch(`/category-seo/merge-level2?${query.toString()}`, {
+    return this.fetchAdmin(`/category-seo/merge-level2?${query.toString()}`, {
       method: 'POST'
     });
   }
@@ -2065,7 +2094,7 @@ class ApiClient {
       query.append('new_target_name', params.new_target_name);
     }
     
-    return this.fetch(`/category-seo/merge-level3?${query.toString()}`, {
+    return this.fetchAdmin(`/category-seo/merge-level3?${query.toString()}`, {
       method: 'POST'
     });
   }

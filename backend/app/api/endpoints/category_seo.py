@@ -26,6 +26,7 @@ from app.models.product import Product
 from app.crud import product as crud_product
 from app.crud.product import category_field_equals_ci
 from app.core.config import settings
+from app.core.security import require_module_permission
 from app.services.category_seo_service import generate_category_seo_body
 from app.utils.taxonomy_mapping_path import (
     validate_final_mapping_row_paths,
@@ -47,6 +48,7 @@ except Exception:
         return (text or "").strip().lower().replace(" ", "-")
 
 router = APIRouter()
+admin_router = APIRouter(dependencies=[Depends(require_module_permission("taxonomy"))])
 
 SEO_BODY_JOB_STATUS = {
     "running": False,
@@ -411,7 +413,7 @@ def _apply_rules_to_product_model(product, rules: List[CategoryTransformRule]) -
     return False
 
 
-@router.get("/scan")
+@admin_router.get("/scan")
 def scan_categories(
     force_rescan: bool = Query(False, description="Rescan cả danh mục đã có mapping"),
     db: Session = Depends(get_db),
@@ -428,7 +430,7 @@ def scan_categories(
     }
 
 
-@router.get("/mappings")
+@admin_router.get("/mappings")
 def get_mappings(
     status: Optional[str] = Query(None, description="Filter by status: pending, approved, rejected"),
     action: Optional[str] = Query(None, description="Filter by action: none, redirect, noindex"),
@@ -473,7 +475,7 @@ def get_mappings(
     }
 
 
-@router.get("/mappings/pending")
+@admin_router.get("/mappings/pending")
 def get_pending_mappings(db: Session = Depends(get_db)):
     """
     Lấy danh sách mappings cần admin review (status=pending).
@@ -500,7 +502,7 @@ def get_pending_mappings(db: Session = Depends(get_db)):
     }
 
 
-@router.post("/mappings/{mapping_id}/approve")
+@admin_router.post("/mappings/{mapping_id}/approve")
 def approve_mapping(
     mapping_id: int,
     admin_name: str = Query("admin", description="Tên admin approve"),
@@ -526,7 +528,7 @@ def approve_mapping(
     }
 
 
-@router.post("/mappings/{mapping_id}/reject")
+@admin_router.post("/mappings/{mapping_id}/reject")
 def reject_mapping(
     mapping_id: int,
     admin_name: str = Query("admin", description="Tên admin reject"),
@@ -553,7 +555,7 @@ def reject_mapping(
     }
 
 
-@router.put("/mappings/{mapping_id}")
+@admin_router.put("/mappings/{mapping_id}")
 def update_mapping(
     mapping_id: int,
     action: Optional[str] = Query(None, description="none, redirect, noindex, canonical_tag"),
@@ -617,7 +619,7 @@ def check_redirect(
     return get_category_seo_status(db, path)
 
 
-@router.post("/merge-non-seo")
+@admin_router.post("/merge-non-seo")
 def merge_non_seo_categories(db: Session = Depends(get_db)):
     """
     [ĐÃ TẮT] Trước đây gộp danh mục không được SEO vào danh mục canonical (chuẩn SEO)
@@ -637,7 +639,7 @@ def merge_non_seo_categories(db: Session = Depends(get_db)):
     }
 
 
-@router.get("/categories")
+@admin_router.get("/categories")
 def get_all_categories(db: Session = Depends(get_db)):
     """
     Lấy danh sách tất cả danh mục từ sản phẩm.
@@ -649,7 +651,7 @@ def get_all_categories(db: Session = Depends(get_db)):
     }
 
 
-@router.get("/summary")
+@admin_router.get("/summary")
 def get_seo_summary(db: Session = Depends(get_db)):
     """
     Lấy tổng quan tình trạng SEO danh mục.
@@ -679,7 +681,7 @@ def get_seo_summary(db: Session = Depends(get_db)):
 
 # ========== DICTIONARY ENDPOINTS ==========
 
-@router.get("/dictionary")
+@admin_router.get("/dictionary")
 def get_dictionary(db: Session = Depends(get_db)):
     """
     Lấy từ điển đồng nghĩa.
@@ -703,7 +705,7 @@ def get_dictionary(db: Session = Depends(get_db)):
     }
 
 
-@router.post("/dictionary")
+@admin_router.post("/dictionary")
 def add_dictionary_entry(
     term: str = Query(..., description="Từ/cụm từ gốc"),
     synonyms: str = Query(..., description="Các từ đồng nghĩa (comma-separated)"),
@@ -741,7 +743,7 @@ def add_dictionary_entry(
 
 # ========== CATEGORY MANAGEMENT ENDPOINTS ==========
 
-@router.post("/move-level2-to-level3")
+@admin_router.post("/move-level2-to-level3")
 def move_level2_to_level3(
     category: str = Query(..., description="Tên danh mục cấp 1"),
     subcategory: str = Query(..., description="Tên danh mục cấp 2 cần chuyển xuống cấp 3"),
@@ -791,7 +793,7 @@ def move_level2_to_level3(
     }
 
 
-@router.post("/move-level3-to-level2")
+@admin_router.post("/move-level3-to-level2")
 def move_level3_to_level2(
     category: str = Query(..., description="Tên danh mục cấp 1"),
     subcategory: str = Query(..., description="Tên danh mục cấp 2 hiện tại"),
@@ -843,7 +845,7 @@ def move_level3_to_level2(
     }
 
 
-@router.post("/swap-level2-level3")
+@admin_router.post("/swap-level2-level3")
 def swap_level2_level3(
     category: str = Query(..., description="Tên danh mục cấp 1"),
     subcategory: str = Query(..., description="Tên danh mục cấp 2"),
@@ -946,7 +948,7 @@ def swap_level2_level3(
     }
 
 
-@router.post("/rename-category")
+@admin_router.post("/rename-category")
 def rename_category(
     level: int = Query(..., description="Cấp danh mục cần đổi tên (2 hoặc 3)"),
     category: str = Query(..., description="Tên danh mục cấp 1"),
@@ -1059,7 +1061,7 @@ def rename_category(
     }
 
 
-@router.get("/app-settings")
+@admin_router.get("/app-settings")
 def get_category_seo_app_settings(db: Session = Depends(get_db)):
     """
     Trạng thái Gemini SEO danh mục: admin bật / .env VPS cho phép / hiệu lực cuối cùng.
@@ -1067,7 +1069,7 @@ def get_category_seo_app_settings(db: Session = Depends(get_db)):
     return crud_product.get_category_gemini_auto_settings_snapshot(db)
 
 
-@router.put("/app-settings")
+@admin_router.put("/app-settings")
 def put_category_seo_app_settings(payload: dict = Body(...), db: Session = Depends(get_db)):
     """Bật/tắt chạy tự động sau import và khi tạo-sửa SP (chỉ khi máy chủ đã cho phép qua .env)."""
     val = bool(payload.get("gemini_auto_enabled"))
@@ -1090,7 +1092,7 @@ def put_category_seo_app_settings(payload: dict = Body(...), db: Session = Depen
     return {"status": "success", **crud_product.get_category_gemini_auto_settings_snapshot(db)}
 
 
-@router.get("/gemini-targets/catalog")
+@admin_router.get("/gemini-targets/catalog")
 def gemini_targets_catalog(db: Session = Depends(get_db)):
     """
     Danh sách danh mục từ SP + trạng thái meta/body + đã đánh dấu Gemini đích hay chưa (lưu DB).
@@ -1160,7 +1162,7 @@ def gemini_targets_catalog(db: Session = Depends(get_db)):
     }
 
 
-@router.put("/gemini-targets")
+@admin_router.put("/gemini-targets")
 def gemini_targets_toggle(payload: dict = Body(...), db: Session = Depends(get_db)):
     """Bật/tắt danh mục trong whitelist Gemini (category_path slug chữ thường)."""
     raw = payload.get("paths")
@@ -1184,7 +1186,7 @@ def gemini_targets_toggle(payload: dict = Body(...), db: Session = Depends(get_d
     return {"status": "success", "affected": affected}
 
 
-@router.post("/gemini-targets/run")
+@admin_router.post("/gemini-targets/run")
 def gemini_targets_run(background_tasks: BackgroundTasks, payload: dict = Body(default_factory=dict)):
     """
     Sinh meta description + seo_body (Gemini) cho danh sách path.
@@ -1234,12 +1236,12 @@ def gemini_targets_run(background_tasks: BackgroundTasks, payload: dict = Body(d
     }
 
 
-@router.get("/gemini-targets/status")
+@admin_router.get("/gemini-targets/status")
 def gemini_targets_run_status():
     return GEMINI_TARGETS_JOB_STATUS
 
 
-@router.post("/seo-bodies/generate")
+@admin_router.post("/seo-bodies/generate")
 def generate_seo_bodies(
     background_tasks: BackgroundTasks,
     force: bool = Query(False, description="Ghi đè cả khi đã có seo_body"),
@@ -1281,14 +1283,14 @@ def generate_seo_bodies(
     }
 
 
-@router.get("/seo-bodies/status")
+@admin_router.get("/seo-bodies/status")
 def get_seo_bodies_status():
     return SEO_BODY_JOB_STATUS
 
 
 # ========== CATEGORY TRANSFORM RULES ==========
 
-@router.get("/rules")
+@admin_router.get("/rules")
 def get_transform_rules(db: Session = Depends(get_db)):
     rules = db.query(CategoryTransformRule).order_by(CategoryTransformRule.created_at.desc()).all()
     return {
@@ -1310,7 +1312,7 @@ def get_transform_rules(db: Session = Depends(get_db)):
     }
 
 
-@router.post("/rules")
+@admin_router.post("/rules")
 def create_transform_rule(
     rule_type: str = Query(..., description="Loại rule"),
     level: Optional[int] = Query(None, description="Cấp danh mục"),
@@ -1336,7 +1338,7 @@ def create_transform_rule(
     return {"status": "success", "rule_id": rule.id}
 
 
-@router.put("/rules/{rule_id}")
+@admin_router.put("/rules/{rule_id}")
 def update_transform_rule(
     rule_id: int,
     payload: dict = Body(...),
@@ -1353,7 +1355,7 @@ def update_transform_rule(
     return {"status": "success", "rule_id": rule.id}
 
 
-@router.delete("/rules/{rule_id}")
+@admin_router.delete("/rules/{rule_id}")
 def delete_transform_rule(rule_id: int, db: Session = Depends(get_db)):
     rule = db.query(CategoryTransformRule).filter(CategoryTransformRule.id == rule_id).first()
     if not rule:
@@ -1363,7 +1365,7 @@ def delete_transform_rule(rule_id: int, db: Session = Depends(get_db)):
     return {"status": "success"}
 
 
-@router.post("/rules/apply")
+@admin_router.post("/rules/apply")
 def apply_rules_to_existing_products(db: Session = Depends(get_db)):
     rules = db.query(CategoryTransformRule).order_by(CategoryTransformRule.created_at.asc()).all()
     if not rules:
@@ -1377,7 +1379,7 @@ def apply_rules_to_existing_products(db: Session = Depends(get_db)):
     return {"status": "success", "updated": updated}
 
 
-@router.get("/rules/export")
+@admin_router.get("/rules/export")
 def export_rules(db: Session = Depends(get_db)):
     rules = db.query(CategoryTransformRule).order_by(CategoryTransformRule.created_at.asc()).all()
     return {
@@ -1396,7 +1398,7 @@ def export_rules(db: Session = Depends(get_db)):
     }
 
 
-@router.post("/rules/import")
+@admin_router.post("/rules/import")
 def import_rules(
     replace: bool = Query(False, description="Xóa rule cũ trước khi import"),
     payload: dict = Body(...),
@@ -1425,7 +1427,7 @@ def import_rules(
 
 # ========== FINAL CATEGORY MAPPINGS ==========
 
-@router.get("/mappings-final")
+@admin_router.get("/mappings-final")
 def get_final_mappings(db: Session = Depends(get_db)):
     mappings = db.query(CategoryFinalMapping).order_by(CategoryFinalMapping.created_at.desc()).all()
     return {
@@ -1450,7 +1452,7 @@ def get_final_mappings(db: Session = Depends(get_db)):
     }
 
 
-@router.post("/mappings-final")
+@admin_router.post("/mappings-final")
 def create_final_mapping(
     payload: dict = Body(...),
     db: Session = Depends(get_db),
@@ -1508,7 +1510,7 @@ def create_final_mapping(
     return {"status": "success", "mapping_id": rule.id, "products_updated": products_updated}
 
 
-@router.put("/mappings-final/{mapping_id}")
+@admin_router.put("/mappings-final/{mapping_id}")
 def update_final_mapping(
     mapping_id: int,
     payload: dict = Body(...),
@@ -1564,7 +1566,7 @@ def update_final_mapping(
     return {"status": "success", "mapping_id": mapping.id, "products_updated": products_updated}
 
 
-@router.delete("/mappings-final/{mapping_id}")
+@admin_router.delete("/mappings-final/{mapping_id}")
 def delete_final_mapping(mapping_id: int, db: Session = Depends(get_db)):
     mapping = db.query(CategoryFinalMapping).filter(CategoryFinalMapping.id == mapping_id).first()
     if not mapping:
@@ -1574,7 +1576,7 @@ def delete_final_mapping(mapping_id: int, db: Session = Depends(get_db)):
     return {"status": "success"}
 
 
-@router.post("/mappings-final/apply")
+@admin_router.post("/mappings-final/apply")
 def apply_final_mappings(db: Session = Depends(get_db)):
     """
     Đồng bộ lại sản phẩm theo các mapping đã lưu — **không** reset raw_* hay áp wildcard L2 lên toàn bộ SP.
@@ -1596,7 +1598,7 @@ def apply_final_mappings(db: Session = Depends(get_db)):
     }
 
 
-@router.post("/mappings-final/resync-product-category-ids")
+@admin_router.post("/mappings-final/resync-product-category-ids")
 def resync_product_category_ids_for_clusters(
     is_active_only: bool = Query(True),
     db: Session = Depends(get_db),
@@ -1611,7 +1613,7 @@ def resync_product_category_ids_for_clusters(
     return {"status": "success", "products_updated": n}
 
 
-@router.get("/mappings-final/export")
+@admin_router.get("/mappings-final/export")
 def export_final_mappings(db: Session = Depends(get_db)):
     mappings = db.query(CategoryFinalMapping).order_by(CategoryFinalMapping.created_at.asc()).all()
     return {
@@ -1633,7 +1635,7 @@ def export_final_mappings(db: Session = Depends(get_db)):
     }
 
 
-@router.post("/mappings-final/import")
+@admin_router.post("/mappings-final/import")
 def import_final_mappings(
     replace: bool = Query(False, description="Xóa mapping cũ trước khi import"),
     payload: dict = Body(...),
@@ -1674,7 +1676,7 @@ def import_final_mappings(
     }
 
 
-@router.post("/merge-level2")
+@admin_router.post("/merge-level2")
 def merge_level2_categories(
     category: str = Query(..., description="Tên danh mục cấp 1"),
     source_subcategories: List[str] = Query(..., description="Danh sách danh mục cấp 2 nguồn cần gộp"),
@@ -1746,7 +1748,7 @@ def merge_level2_categories(
     }
 
 
-@router.post("/merge-level3")
+@admin_router.post("/merge-level3")
 def merge_level3_categories(
     category: str = Query(..., description="Tên danh mục cấp 1"),
     subcategory: str = Query(..., description="Tên danh mục cấp 2"),
@@ -1818,3 +1820,5 @@ def merge_level3_categories(
         "merged_categories": source_sub_subcategories,
         "target_category": f"{category} > {subcategory} > {final_target}"
     }
+
+router.include_router(admin_router)

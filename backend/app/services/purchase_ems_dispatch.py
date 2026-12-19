@@ -104,11 +104,14 @@ def parse_weight_to_grams(raw: Optional[str]) -> Optional[int]:
     return max(1, int(round(val)))
 
 
+_DISPATCH_SKIP_STATUSES = ("out_of_stock", "defect", "cancelled")
+
+
 def _active_items(order: Order) -> List[OrderItem]:
     return [
         it
         for it in (order.items or [])
-        if (it.purchase_status or "") not in INACTIVE_PURCHASE_STATUSES
+        if (it.purchase_status or "") not in _DISPATCH_SKIP_STATUSES
     ]
 
 
@@ -774,6 +777,14 @@ def _fallback_export_payload(db: Session, row: EmsShippingImportBatchRow) -> Dic
     }
 
 
+def _safe_excel_str(val: Any) -> str:
+    """Chặn Excel Formula Injection cho các ô chuỗi do khách/người dùng nhập."""
+    s = "" if val is None else str(val)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r", "\n"):
+        return "'" + s
+    return s
+
+
 def export_ems_dispatch_excel(
     db: Session,
     *,
@@ -839,20 +850,20 @@ def export_ems_dispatch_excel(
             ws.append(
                 [
                     stt,
-                    p.get("dich_vu") or DEFAULT_SERVICE_NAME,
-                    p.get("dich_vu_cong_them") or "",
-                    p.get("ma_don_hang") or r.reference_code or "",
-                    p.get("ten_san_pham") or "",
+                    _safe_excel_str(p.get("dich_vu") or DEFAULT_SERVICE_NAME),
+                    _safe_excel_str(p.get("dich_vu_cong_them") or ""),
+                    _safe_excel_str(p.get("ma_don_hang") or r.reference_code or ""),
+                    _safe_excel_str(p.get("ten_san_pham") or ""),
                     int(p.get("khoi_luong") or DEFAULT_WEIGHT_PER_ITEM_GRAMS),
                     int(p.get("so_luong") or 1),
                     int(p.get("tong_tien_hang") or 0),
-                    p.get("ghi_chu") or "",
-                    p.get("ten_nguoi_nhan") or r.recipient_label or "",
+                    _safe_excel_str(p.get("ghi_chu") or ""),
+                    _safe_excel_str(p.get("ten_nguoi_nhan") or r.recipient_label or ""),
                     phone_val,
-                    p.get("tinh_thanh") or "",
-                    p.get("quan_huyen") or "",
-                    p.get("buu_chinh") or "",
-                    p.get("so_nha_ten_duong") or "",
+                    _safe_excel_str(p.get("tinh_thanh") or ""),
+                    _safe_excel_str(p.get("quan_huyen") or ""),
+                    _safe_excel_str(p.get("buu_chinh") or ""),
+                    _safe_excel_str(p.get("so_nha_ten_duong") or ""),
                     int(p.get("tong_tien_thu_ho") or 0),
                 ]
             )
@@ -1020,7 +1031,19 @@ def export_ems_shipping_import_excel(
             merged_codes = [str(c).strip() for c in (p.get("merged_order_codes") or []) if str(c).strip()]
             don_hang = ", ".join(merged_codes) or (r.order_code or (order.order_code if order else "") or "")
 
-            ws.append([ma_van_don, ten_sp, trong_luong_kg, ten_kh, dia_chi, sdt_kh, cod_val, ma_sp, don_hang])
+            ws.append(
+                [
+                    _safe_excel_str(ma_van_don),
+                    _safe_excel_str(ten_sp),
+                    trong_luong_kg,
+                    _safe_excel_str(ten_kh),
+                    _safe_excel_str(dia_chi),
+                    _safe_excel_str(sdt_kh),
+                    cod_val,
+                    _safe_excel_str(ma_sp),
+                    _safe_excel_str(don_hang),
+                ]
+            )
             ws.cell(row=row_num, column=6).number_format = "@"
             ws.cell(row=row_num, column=7).number_format = "#,##0"
 
