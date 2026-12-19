@@ -1560,6 +1560,18 @@ def bulk_confirm_shop_returns(
 
     if confirmed:
         db.commit()
+        try:
+            from app.services import partner_fulfillment_export as partner_sync_svc
+
+            ret_order_ids = [
+                int(r["order_id"])
+                for r in rows_out
+                if r.get("status") == "confirmed" and r.get("order_id") is not None
+            ]
+            if ret_order_ids:
+                partner_sync_svc.enqueue_partner_fulfillment_push(ret_order_ids)
+        except Exception:
+            pass
     else:
         db.rollback()
 
@@ -1605,4 +1617,11 @@ def admin_approve_return_received(
     apply_shop_return_received_on_order(db, order, admin_id=admin_id, note=note)
     db.commit()
     db.refresh(order)
+    if order.external_source_id and order.external_ref:
+        try:
+            from app.services import partner_fulfillment_export as partner_sync_svc
+
+            partner_sync_svc.enqueue_partner_fulfillment_push([order.id])
+        except Exception:
+            pass
     return order

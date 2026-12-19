@@ -389,13 +389,17 @@ export function AdSpendProfitSection({
     }
     const orders = rows
       .filter((row) => rowNeedsSave(row, chinaDefault, borderDefault, hanoiDefault))
-      .map((row) => ({
-        order_id: row.orderId,
-        goods_cny: goodsOverridden(row.goods, row.catalogGoodsCny) ? amountOrNull(row.goods) : null,
-        ship_china_domestic_cny: sameAmount(row.shipChina, chinaDefault) ? null : amountOrNull(row.shipChina),
-        ship_border_to_hanoi_cny: sameAmount(row.shipBorder, borderDefault) ? null : amountOrNull(row.shipBorder),
-        ship_hanoi_to_customer_vnd: sameAmount(row.shipHanoi, hanoiDefault) ? null : amountOrNull(row.shipHanoi),
-      }));
+      .map((row) => {
+        const defaultChina = row.usesChinaShip ? chinaDefault : 0;
+        const defaultBorder = row.usesChinaShip ? borderDefault : 0;
+        return {
+          order_id: row.orderId,
+          goods_cny: goodsOverridden(row.goods, row.catalogGoodsCny) ? amountOrNull(row.goods) : null,
+          ship_china_domestic_cny: sameAmount(row.shipChina, defaultChina) ? null : amountOrNull(row.shipChina),
+          ship_border_to_hanoi_cny: sameAmount(row.shipBorder, defaultBorder) ? null : amountOrNull(row.shipBorder),
+          ship_hanoi_to_customer_vnd: sameAmount(row.shipHanoi, hanoiDefault) ? null : amountOrNull(row.shipHanoi),
+        };
+      });
     setSaving(true);
     setError(null);
     try {
@@ -508,7 +512,7 @@ export function AdSpendProfitSection({
           ) : null}
           {truncated ? (
             <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-              Kỳ này nhiều hơn 400 đơn đã cọc. Rút ngắn khoảng ngày để hạch toán đủ.
+              Kỳ này nhiều hơn 2.000 đơn đã cọc. Rút ngắn khoảng ngày để hạch toán đủ.
             </div>
           ) : null}
 
@@ -632,10 +636,12 @@ export function AdSpendProfitSection({
 }
 
 function rowNeedsSave(row: ProfitRow, china: number, border: number, hanoi: number): boolean {
+  const defaultChina = row.usesChinaShip ? china : 0;
+  const defaultBorder = row.usesChinaShip ? border : 0;
   return (
     goodsOverridden(row.goods, row.catalogGoodsCny) ||
-    !sameAmount(row.shipChina, china) ||
-    !sameAmount(row.shipBorder, border) ||
+    !sameAmount(row.shipChina, defaultChina) ||
+    !sameAmount(row.shipBorder, defaultBorder) ||
     !sameAmount(row.shipHanoi, hanoi) ||
     row.hadGoodsOverride ||
     row.hadShipChina ||

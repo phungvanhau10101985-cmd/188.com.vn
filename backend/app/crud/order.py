@@ -304,11 +304,18 @@ def _admin_orders_filtered_query(
 
     shop_cn = (shop_name_chinese or "").strip()
     if shop_cn:
+        shop_lower = shop_cn.lower()
         query = query.filter(
-            exists().where(
-                OrderItem.order_id == Order.id,
-                OrderItem.product_id == Product.id,
-                func.lower(func.trim(func.coalesce(Product.shop_name_chinese, ""))) == shop_cn.lower(),
+            or_(
+                exists().where(
+                    OrderItem.order_id == Order.id,
+                    OrderItem.product_id == Product.id,
+                    func.lower(func.trim(func.coalesce(Product.shop_name_chinese, ""))) == shop_lower,
+                ),
+                exists().where(
+                    OrderItem.order_id == Order.id,
+                    func.lower(func.trim(func.coalesce(OrderItem.shop_name_chinese_snapshot, ""))) == shop_lower,
+                ),
             )
         )
 
@@ -349,7 +356,11 @@ def _admin_orders_filtered_query(
             query = query.filter(Order.status.in_(status_list))
 
     if payment_status:
-        query = query.filter(Order.payment_status == payment_status)
+        payment_list = [p.strip() for p in payment_status.split(",") if p.strip()]
+        if len(payment_list) == 1:
+            query = query.filter(Order.payment_status == payment_list[0])
+        elif payment_list:
+            query = query.filter(Order.payment_status.in_(payment_list))
 
     if requires_deposit is not None:
         query = query.filter(Order.requires_deposit == requires_deposit)
@@ -888,11 +899,11 @@ def _month_bounds(year: int, month: int) -> tuple[date, date]:
 
 
 def _datetime_start(day: date) -> datetime:
-    return datetime.combine(day, datetime.min.time())
+    return datetime.combine(day, datetime.min.time(), tzinfo=_VN_TZ)
 
 
 def _datetime_end(day: date) -> datetime:
-    return datetime.combine(day, datetime.max.time())
+    return datetime.combine(day, datetime.max.time(), tzinfo=_VN_TZ)
 
 
 def resolve_order_stats_range(
@@ -1050,9 +1061,16 @@ def _items_signature(items: Any) -> tuple:
     parts = []
     for item in items or []:
         unit = item.unit_price if item.unit_price is not None else item.price
+        pid = int(item.product_id or 0)
+        name_key = (
+            ""
+            if pid > 0
+            else (getattr(item, "product_name", None) or "").strip().lower()
+        )
         parts.append(
             (
-                int(item.product_id or 0),
+                pid,
+                name_key,
                 int(item.quantity or 0),
                 (item.selected_size or "").strip().lower(),
                 (item.selected_color or "").strip().lower(),
@@ -1165,6 +1183,22 @@ def deposit_percent_of_order(order: Order) -> int:
     return 0
 
 
+def recognized_order_revenue(order: Order) -> Decimal:
+    """Doanh thu ghi nhận: tiền hàng sau giảm giá (không gồm phí ship); đơn hủy/hoàn = 0."""
+    status_val = _enum_value(order.status)
+    if status_val in (OrderStatus.CANCELLED.value, OrderStatus.RETURNED.value):
+        return Decimal("0")
+    from app.services.ad_spend_profit import collected_goods_vnd
+
+    return collected_goods_vnd(
+        getattr(order, "subtotal", None),
+        getattr(order, "discount_amount", None),
+        getattr(order, "total_amount", None),
+        getattr(order, "shipping_fee", None),
+        getattr(order, "wallet_amount_used", None),
+    )
+
+
 def deposit_percent_breakdown(orders: List[Order]) -> List[Dict[str, Any]]:
     buckets: Dict[int, Dict[str, Any]] = {}
     for order in orders:
@@ -1179,7 +1213,7 @@ def deposit_percent_breakdown(orders: List[Order]) -> List[Dict[str, Any]]:
             }
             buckets[percent] = bucket
         bucket["orders"] += 1
-        bucket["revenue"] += Decimal(order.total_amount or 0)
+        bucket["revenue"] += recognized_order_revenue(order)
         bucket["amount"] += _collected_deposit(order)
     return sorted(buckets.values(), key=lambda row: (row["percent"] == 0, row["percent"]))
 
@@ -1194,7 +1228,12 @@ def get_order_stats(
     date_from: str | None = None,
     date_to: str | None = None,
 ) -> Dict[str, Any]:
-    """Thống kê đơn hàng + doanh thu theo khoảng thời gian."""
+    """Thống kê đơn hàng + doanh thu theo khoảng thời gian.
+
+    Mốc ngày thống nhất với bảng Chi phí & lợi nhuận và Đơn chờ gửi:
+    đơn đã cọc tính theo ngày đặt cọc (deposit_paid_at), đơn chưa cọc tính theo ngày tạo (created_at).
+    Doanh thu tính tiền hàng sau giảm giá (không gồm phí ship), không tính đơn hủy và đơn hoàn.
+    """
     start_dt, end_dt, period_label, iso_from, iso_to = resolve_order_stats_range(
         period=period,
         preset=preset,
@@ -1204,12 +1243,13 @@ def get_order_stats(
         date_to=date_to,
     )
 
+    anchor = func.coalesce(Order.deposit_paid_at, Order.created_at)
     query = db.query(Order)
 
     if start_dt is not None and end_dt is not None:
         query = query.filter(
-            Order.created_at >= start_dt,
-            Order.created_at <= end_dt,
+            anchor >= start_dt,
+            anchor <= end_dt,
         )
 
     cancelled_orders = query.filter(Order.status == OrderStatus.CANCELLED.value).count()
@@ -1225,6 +1265,7 @@ def get_order_stats(
             db.query(
                 OrderItem.order_id,
                 OrderItem.product_id,
+                OrderItem.product_name,
                 OrderItem.quantity,
                 OrderItem.selected_size,
                 OrderItem.selected_color,
@@ -1239,7 +1280,7 @@ def get_order_stats(
     representatives = dedupe_orders_for_revenue(active_orders, items_by_order)
     total_orders = len(representatives)
     total_revenue = sum(
-        (Decimal(order.total_amount or 0) for order in representatives),
+        (recognized_order_revenue(order) for order in representatives),
         Decimal("0"),
     )
     orders_including_cancelled = total_orders + cancelled_orders
@@ -1254,7 +1295,7 @@ def get_order_stats(
     deposited_orders_list = [order for order in representatives if order_counts_as_deposited(order)]
     deposited_orders = len(deposited_orders_list)
     deposited_revenue = sum(
-        (Decimal(order.total_amount or 0) for order in deposited_orders_list),
+        (recognized_order_revenue(order) for order in deposited_orders_list),
         Decimal("0"),
     )
     deposited_amount = sum(
@@ -1266,8 +1307,8 @@ def get_order_stats(
     ems_count_query = db.query(func.count(Order.id))
     if start_dt is not None and end_dt is not None:
         ems_count_query = ems_count_query.filter(
-            Order.created_at >= start_dt,
-            Order.created_at <= end_dt,
+            anchor >= start_dt,
+            anchor <= end_dt,
         )
     deposited_no_ems_orders = (
         ems_count_query.filter(deposited_without_ems_clause()).scalar() or 0

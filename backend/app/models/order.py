@@ -172,6 +172,10 @@ class OrderItem(Base):
     source_platform = Column(String(20), nullable=True)
     source_url = Column(Text, nullable=True)
     product_sku_snapshot = Column(String(100), nullable=True)
+    # Snapshot phục vụ đơn ngoài / đơn đồng bộ từ shop đối tác (vd gudo.vn — product_id = NULL)
+    shop_name_chinese_snapshot = Column(String(255), nullable=True)
+    short_ems_name_snapshot = Column(String(200), nullable=True)
+    weight_grams_snapshot = Column(Integer, nullable=True)
 
     # Mua hàng TQ (1688/Taobao) cho dòng này — admin nhập; dùng để ghép hàng về đúng khách.
     tq_order_no = Column(String(64), nullable=True, index=True)  # Mã đơn 1688/Taobao
@@ -213,28 +217,38 @@ class OrderItem(Base):
 
     @property
     def shop_name_chinese(self):
-        """Tên shop Trung Quốc của sản phẩm (cột `shop_name_chinese`)."""
+        """Tên shop Trung Quốc của sản phẩm (ưu tiên DB 188, fallback snapshot từ nguồn ngoài)."""
         val = (self.product.shop_name_chinese or "").strip() if self.product else ""
-        return val or None
+        if val:
+            return val
+        snap = (self.shop_name_chinese_snapshot or "").strip()
+        return snap or None
 
     @property
     def short_ems_name(self):
-        """Tên tóm tắt cho file gửi EMS: danh mục cấp 3 nếu có trên web, ngược lại tên SP lúc tạo đơn."""
+        """Tên tóm tắt cho file gửi EMS: danh mục cấp 3 trên web, hoặc snapshot từ nguồn ngoài, fallback tên SP."""
         if self.product:
             for attr in ("sub_subcategory", "subcategory", "category"):
                 v = (getattr(self.product, attr, None) or "").strip()
                 if v:
                     return v
+        snap = (self.short_ems_name_snapshot or "").strip()
+        if snap:
+            return snap
         return (self.product_name or "").strip() or None
 
     @property
     def product_weight_grams(self):
-        """Trọng lượng 1 sản phẩm đổi ra gram từ Product.weight (nếu có)."""
-        if not self.product:
-            return None
-        from app.services.purchase_ems_dispatch import parse_weight_to_grams
+        """Trọng lượng 1 sản phẩm đổi ra gram từ Product.weight hoặc snapshot nguồn ngoài (nếu có)."""
+        if self.product:
+            from app.services.purchase_ems_dispatch import parse_weight_to_grams
 
-        return parse_weight_to_grams(self.product.weight)
+            w = parse_weight_to_grams(self.product.weight)
+            if w:
+                return w
+        if self.weight_grams_snapshot and int(self.weight_grams_snapshot) > 0:
+            return int(self.weight_grams_snapshot)
+        return None
 
 class Payment(Base):
     __tablename__ = "payments"

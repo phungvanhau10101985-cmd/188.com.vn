@@ -332,9 +332,13 @@ class PaymentConfirm(BaseModel):
 
 class ExternalOrderItemIn(BaseModel):
     """Dòng hàng đơn ngoài: có mã SKU web (tuỳ chọn) hoặc chỉ link TQ."""
-    sku: Optional[str] = Field(None, max_length=100, description="Mã đặt, vd C0156/XL/2")
+    sku: Optional[str] = Field(None, max_length=100, description="Mã đặt, vd C0156/XL/2 hoặc Cl3009/38")
     product_name: Optional[str] = Field(None, max_length=500)
+    image: Optional[str] = Field(None, max_length=500)
     source_url: Optional[str] = Field(None, max_length=2000)
+    shop_name_chinese: Optional[str] = Field(None, max_length=255)
+    short_ems_name: Optional[str] = Field(None, max_length=200)
+    weight_grams: Optional[int] = Field(None, ge=1, le=100_000)
     color: Optional[str] = Field(None, max_length=200)
     size: Optional[str] = Field(None, max_length=100)
     quantity: int = Field(1, ge=1, le=999)
@@ -354,6 +358,7 @@ class OrderSourceUpdate(BaseModel):
     name: Optional[str] = Field(None, max_length=120)
     url: Optional[str] = Field(None, max_length=2000)
     enabled: Optional[bool] = None
+    outbound_enabled: Optional[bool] = None
 
 
 class ExternalOrderCreate(BaseModel):
@@ -424,13 +429,16 @@ class EmsDispatchIn(BaseModel):
 
 
 class ExternalProductLookupOut(BaseModel):
-    product_id: int
+    product_id: Optional[int] = None
     code: str
     name: str
     price: float
     image: Optional[str] = None
     source_url: Optional[str] = None
     shop_name_chinese: Optional[str] = None
+    short_ems_name: Optional[str] = None
+    weight_grams: Optional[int] = None
+    source_site: str = "188"
 
 
 class ManualDepositConfirm(BaseModel):

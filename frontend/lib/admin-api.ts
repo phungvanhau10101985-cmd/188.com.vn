@@ -591,12 +591,23 @@ export interface ExternalOrderSource {
   last_ok: boolean | null;
   last_error: string | null;
   last_stats: OrderSyncStats | null;
+  outbound_token?: string | null;
+  outbound_enabled?: boolean;
+  outbound_rotated_at?: string | null;
+  outbound_last_access_at?: string | null;
+  last_push_at?: string | null;
+  last_push_ok?: boolean | null;
+  last_push_error?: string | null;
 }
 
 export interface ExternalOrderItemInput {
   sku?: string;
   product_name?: string;
+  image?: string;
   source_url?: string;
+  shop_name_chinese?: string;
+  short_ems_name?: string;
+  weight_grams?: number;
   color?: string;
   size?: string;
   quantity: number;
@@ -617,13 +628,16 @@ export interface ExternalOrderCreateInput {
 }
 
 export interface ExternalProductLookup {
-  product_id: number;
+  product_id: number | null;
   code: string;
   name: string;
   price: number;
   image?: string | null;
   source_url?: string | null;
   shop_name_chinese?: string | null;
+  short_ems_name?: string | null;
+  weight_grams?: number | null;
+  source_site?: '188' | 'gudo' | string;
 }
 
 export interface AdminOrderListPagination {
@@ -3557,7 +3571,10 @@ export const adminOrderAPI = {
       { method: 'POST', body: JSON.stringify(data) },
     ),
 
-  updateOrderSource: (id: number, data: { name?: string; url?: string; enabled?: boolean }) =>
+  updateOrderSource: (
+    id: number,
+    data: { name?: string; url?: string; enabled?: boolean; outbound_enabled?: boolean },
+  ) =>
     fetchAdmin<ExternalOrderSource>(`/orders/admin/order-sources/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
@@ -3571,6 +3588,19 @@ export const adminOrderAPI = {
       `/orders/admin/order-sources/${id}/sync${full ? '?full=true' : ''}`,
       { method: 'POST' },
     ),
+
+  rotateOrderSourceOutboundToken: (id: number) =>
+    fetchAdmin<ExternalOrderSource>(`/orders/admin/order-sources/${id}/outbound-rotate`, {
+      method: 'POST',
+    }),
+
+  pushOrderSourceFulfillment: (id: number, onlyShipped = false) =>
+    fetchAdmin<{
+      source: ExternalOrderSource;
+      result: { pushed: number; sources: number; errors: string[] };
+    }>(`/orders/admin/order-sources/${id}/push-all${onlyShipped ? '?only_shipped=true' : ''}`, {
+      method: 'POST',
+    }),
 
   getPurchaseCounts: () =>
     fetchAdmin<Record<PurchaseStage, number>>('/orders/admin/purchase/counts'),

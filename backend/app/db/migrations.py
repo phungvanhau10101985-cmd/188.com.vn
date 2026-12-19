@@ -530,6 +530,26 @@ class MigrationManager:
             logger.warning("  migrate_orders_external_ref_unique: %s", e)
             return False
 
+    def migrate_external_order_sources_sync(self) -> bool:
+        """Tạo/đồng bộ bảng external_order_sources kèm cột cổng xuất ngược outbound_token."""
+        try:
+            from app.models.external_order_source import ExternalOrderSource
+
+            self._create_table_if_not_exists("external_order_sources", ExternalOrderSource)
+            self._sync_table_columns("external_order_sources", ExternalOrderSource)
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_external_order_sources_outbound_token "
+                        "ON external_order_sources (outbound_token) "
+                        "WHERE outbound_token IS NOT NULL"
+                    )
+                )
+            return True
+        except Exception as e:
+            logger.warning("  migrate_external_order_sources_sync: %s", e)
+            return False
+
     def migrate_order_items_sync_columns(self) -> bool:
         """Thêm mọi cột thiếu của bảng order_items theo model OrderItem."""
         return self._sync_table_columns("order_items", OrderItem)
@@ -1822,6 +1842,7 @@ class MigrationManager:
         )
         results['orders_affiliate_sync'] = self._sync_table_columns("orders", Order)
         results['orders_external_ref_unique'] = self.migrate_orders_external_ref_unique()
+        results['external_order_sources_sync'] = self.migrate_external_order_sources_sync()
         results['affiliate_commission_repair'] = self._repair_premature_commission_confirmations()
         results['order_shipment_events_create'] = self._create_table_if_not_exists(
             "order_shipment_events", OrderShipmentEvent

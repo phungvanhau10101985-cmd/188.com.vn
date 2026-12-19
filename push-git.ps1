@@ -70,6 +70,7 @@ try {
     $paths = @(
         "backend",
         "frontend",
+        "contracts",
         "deploy",
         "dev-clear-start.ps1",
         "deploy-vps.cmd",

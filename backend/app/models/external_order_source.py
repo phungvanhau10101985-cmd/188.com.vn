@@ -25,5 +25,14 @@ class ExternalOrderSource(Base):
     last_ok = Column(Boolean, nullable=True)
     last_error = Column(Text, nullable=True)
     last_stats = Column(Text, nullable=True)  # JSON
+    # Cổng xuất ngược đơn đã gửi & trạng thái xử lý cho đối tác (contracts/partner-fulfillment-sync-v1.md).
+    outbound_token = Column(String(80), nullable=True, unique=True, index=True)
+    outbound_enabled = Column(Boolean, nullable=False, default=True)
+    outbound_rotated_at = Column(DateTime(timezone=True), nullable=True)
+    outbound_last_access_at = Column(DateTime(timezone=True), nullable=True)
+    # Trạng thái lần đẩy tức thời gần nhất (POST <url>/fulfillment-sync).
+    last_push_at = Column(DateTime(timezone=True), nullable=True)
+    last_push_ok = Column(Boolean, nullable=True)
+    last_push_error = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

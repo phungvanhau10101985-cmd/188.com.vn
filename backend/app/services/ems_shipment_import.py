@@ -1917,6 +1917,20 @@ def import_ems_shipment_excel(
 
     db.commit()
 
+    # Đẩy ngay các đơn thuộc shop đối tác (vd gudo.vn / NanoAI) vừa import EMS sang cổng nhận fulfillment-sync
+    try:
+        from app.services import partner_fulfillment_export as partner_sync_svc
+
+        imported_order_ids = [
+            int(r["order_id"])
+            for r in import_report_rows
+            if r.get("order_id") is not None
+        ]
+        if imported_order_ids:
+            partner_sync_svc.enqueue_partner_fulfillment_push(imported_order_ids)
+    except Exception:
+        pass
+
     tracking_refresh_job_id = None
     try:
         from app.services import ems_tracking_refresh as ems_refresh_svc

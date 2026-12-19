@@ -25,53 +25,66 @@ const PRESETS: { key: RangeKey; label: string }[] = [
 
 const WEEKDAYS = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
 
-function isoDate(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+const VN_TZ = 'Asia/Ho_Chi_Minh';
+
+function todayIsoVn(): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: VN_TZ,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
 }
 
-function startOfWeek(d: Date): Date {
-  const copy = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  const weekday = copy.getDay();
+function parseIsoUtc(iso: string): Date {
+  const [y, m, d] = iso.split('-').map(Number);
+  return new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+}
+
+function isoUtc(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+
+function addDaysIso(iso: string, delta: number): string {
+  const d = parseIsoUtc(iso);
+  d.setUTCDate(d.getUTCDate() + delta);
+  return isoUtc(d);
+}
+
+function startOfWeekIso(iso: string): string {
+  const d = parseIsoUtc(iso);
+  const weekday = d.getUTCDay();
   const diff = weekday === 0 ? 6 : weekday - 1;
-  copy.setDate(copy.getDate() - diff);
-  return copy;
+  d.setUTCDate(d.getUTCDate() - diff);
+  return isoUtc(d);
 }
 
 function rangeFor(key: RangeKey): { from: string; to: string } {
-  const today = new Date();
-  const to = isoDate(today);
+  const to = todayIsoVn();
   if (key === 'today') return { from: to, to };
   if (key === 'yesterday') {
-    const day = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
-    const yesterday = isoDate(day);
+    const yesterday = addDaysIso(to, -1);
     return { from: yesterday, to: yesterday };
   }
-  if (key === 'week') return { from: isoDate(startOfWeek(today)), to };
+  if (key === 'week') return { from: startOfWeekIso(to), to };
   if (key === 'prevWeek') {
-    const start = startOfWeek(today);
-    start.setDate(start.getDate() - 7);
-    const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 6);
-    return { from: isoDate(start), to: isoDate(end) };
+    const start = addDaysIso(startOfWeekIso(to), -7);
+    const end = addDaysIso(start, 6);
+    return { from: start, to: end };
   }
   if (key === '7') {
-    const start = new Date(today);
-    start.setDate(start.getDate() - 6);
-    return { from: isoDate(start), to };
+    return { from: addDaysIso(to, -6), to };
   }
   if (key === '30') {
-    const start = new Date(today);
-    start.setDate(start.getDate() - 29);
-    return { from: isoDate(start), to };
+    return { from: addDaysIso(to, -29), to };
   }
+  const [y, m] = to.split('-').map(Number);
   if (key === 'prev') {
-    const start = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-    const end = new Date(today.getFullYear(), today.getMonth(), 0);
-    return { from: isoDate(start), to: isoDate(end) };
+    const start = isoUtc(new Date(Date.UTC(y, m - 2, 1)));
+    const end = isoUtc(new Date(Date.UTC(y, m - 1, 0)));
+    return { from: start, to: end };
   }
-  return { from: isoDate(new Date(today.getFullYear(), today.getMonth(), 1)), to };
+  return { from: isoUtc(new Date(Date.UTC(y, m - 1, 1))), to };
 }
 
 function matchPreset(from: string, to: string): RangeKey | null {
@@ -91,21 +104,21 @@ function formatViDate(iso: string): string {
 function eachDate(from: string, to: string): string[] {
   if (!from || !to || from > to) return [];
   const out: string[] = [];
-  const cursor = new Date(`${from}T00:00:00`);
-  const end = new Date(`${to}T00:00:00`);
+  const cursor = parseIsoUtc(from);
+  const end = parseIsoUtc(to);
   while (cursor <= end && out.length < 62) {
-    out.push(isoDate(cursor));
-    cursor.setDate(cursor.getDate() + 1);
+    out.push(isoUtc(cursor));
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
   return out;
 }
 
 function dayParts(iso: string): { week: string; day: string; short: string } {
-  const date = new Date(`${iso}T00:00:00`);
+  const date = parseIsoUtc(iso);
   return {
-    week: WEEKDAYS[date.getDay()] || '',
-    day: String(date.getDate()),
-    short: `${date.getDate()}/${date.getMonth() + 1}`,
+    week: WEEKDAYS[date.getUTCDay()] || '',
+    day: String(date.getUTCDate()),
+    short: `${date.getUTCDate()}/${date.getUTCMonth() + 1}`,
   };
 }
 

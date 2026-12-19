@@ -303,6 +303,11 @@ def update_items(
             it.purchase_status = purchase_status or None
         if received is not None:
             it.received_at = (it.received_at or now) if received else None
+    affected_order_ids = sorted({it.order_id for it in items if it.order_id is not None})
+    if affected_order_ids:
+        db.query(Order).filter(Order.id.in_(affected_order_ids)).update(
+            {Order.updated_at: now}, synchronize_session=False
+        )
     db.flush()
     return items
 
@@ -311,6 +316,8 @@ def set_tracking_for_tq_orders(db: Session, pairs: Sequence[Dict[str, str]]) -> 
     """Dán danh sách «mã đơn TQ → mã VC»: gán mã VC cho mọi dòng thuộc mã đơn TQ đó."""
     updated = 0
     not_found: List[str] = []
+    affected_order_ids = set()
+    now = _now()
     for p in pairs:
         order_no = normalize_code(p.get("tq_order_no"))
         tracking = normalize_code(p.get("tq_tracking_no"))
@@ -322,9 +329,15 @@ def set_tracking_for_tq_orders(db: Session, pairs: Sequence[Dict[str, str]]) -> 
             continue
         for it in rows:
             it.tq_tracking_no = tracking
+            if it.order_id is not None:
+                affected_order_ids.add(int(it.order_id))
             updated += 1
+    if affected_order_ids:
+        db.query(Order).filter(Order.id.in_(sorted(affected_order_ids))).update(
+            {Order.updated_at: now}, synchronize_session=False
+        )
     db.flush()
-    return {"updated_items": updated, "not_found": not_found}
+    return {"updated_items": updated, "not_found": not_found, "affected_order_ids": sorted(affected_order_ids)}
 
 
 def parse_tracking_pairs(text: str) -> List[Dict[str, str]]:

@@ -129,7 +129,11 @@ def test_tracking_bulk_scan_and_receive(db):
     pairs = pf.parse_tracking_pairs("TQ-A\tYT111\nTQ-B, YT222\n\nTQ-X YT000\nrác")
     assert [p["tq_order_no"] for p in pairs] == ["TQ-A", "TQ-B", "TQ-X"]
     out = pf.set_tracking_for_tq_orders(db, pairs)
-    assert out == {"updated_items": 3, "not_found": ["TQ-X"]}
+    assert out == {
+        "updated_items": 3,
+        "not_found": ["TQ-X"],
+        "affected_order_ids": sorted([a.id, c.id]),
+    }
 
     scan = pf.scan_tracking(db, " yt111 ")
     assert sorted(i["order_code"] for i in scan["items"]) == ["DH1", "DH3"]

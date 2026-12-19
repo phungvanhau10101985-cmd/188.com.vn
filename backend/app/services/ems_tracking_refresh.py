@@ -292,6 +292,17 @@ def refresh_ems_record_by_id(db: Session, record_id: int, *, admin_id: Optional[
             logger.warning("EMS customer notify skipped record_id=%s: %s", record_id, exc)
 
     db.commit()
+    if after.get("order_id") and (
+        before.get("ems_phase") != after.get("ems_phase")
+        or before.get("ems_tracking_code") != after.get("ems_tracking_code")
+        or before.get("order_status") != after.get("order_status")
+    ):
+        try:
+            from app.services import partner_fulfillment_export as partner_sync_svc
+
+            partner_sync_svc.enqueue_partner_fulfillment_push([int(after["order_id"])])
+        except Exception:
+            pass
     return {
         "ok": True,
         "record_id": record_id,

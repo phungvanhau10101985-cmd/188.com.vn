@@ -26,9 +26,17 @@ function statsLine(s: OrderSyncStats | null) {
   return parts.join(' · ');
 }
 
+function buildOutboundPortalUrl(token?: string | null): string {
+  const t = (token || '').trim();
+  if (!t) return '';
+  const origin = typeof window !== 'undefined' ? window.location.origin.replace(/\/+$/, '') : '';
+  return `${origin}/api/v1/orders/partner-fulfillment/export/${t}`;
+}
+
 /**
- * Kết nối nguồn đơn: dán link cổng xuất đơn đã cọc (shop NanoAI) → 188 tự kéo đơn vào trang này.
- * Hợp đồng: contracts/deposited-orders-export-v1.md
+ * Kết nối nguồn đơn 2 chiều:
+ * - Chiều kéo về 188: dán link cổng xuất đơn đã cọc của shop NanoAI (contracts/deposited-orders-export-v1.md)
+ * - Chiều gửi ngược về shop: 188 tự đẩy tức thời khi gửi EMS / đổi trạng thái + mở cổng API đơn đã gửi (contracts/partner-fulfillment-sync-v1.md)
  */
 export default function OrderSourcesModal({ open, onClose, onSynced }: Props) {
   const [items, setItems] = useState<ExternalOrderSource[]>([]);
@@ -104,6 +112,46 @@ export default function OrderSourcesModal({ open, onClose, onSynced }: Props) {
       await adminOrderAPI.updateOrderSource(src.id, { enabled: !src.enabled });
       await load();
     });
+
+  const toggleOutbound = (src: ExternalOrderSource) =>
+    run(`toggle-out-${src.id}`, async () => {
+      await adminOrderAPI.updateOrderSource(src.id, { outbound_enabled: !(src.outbound_enabled ?? true) });
+      await load();
+    });
+
+  const rotateOutbound = (src: ExternalOrderSource) => {
+    if (!window.confirm(`Tạo link cổng đơn đã gửi mới cho «${src.name}»? Link cũ sẽ ngừng hoạt động ngay.`)) return;
+    void run(`rotate-out-${src.id}`, async () => {
+      await adminOrderAPI.rotateOrderSourceOutboundToken(src.id);
+      await load();
+      setMsg({ type: 'ok', text: `Đã tạo link cổng đơn đã gửi mới cho ${src.name}.` });
+    });
+  };
+
+  const pushFulfillment = (src: ExternalOrderSource) =>
+    run(`push-${src.id}`, async () => {
+      const res = await adminOrderAPI.pushOrderSourceFulfillment(src.id, false);
+      await load();
+      if (res.result.errors?.length) {
+        setMsg({ type: 'err', text: `Đẩy trạng thái sang ${src.name} lỗi: ${res.result.errors[0]}` });
+      } else {
+        setMsg({
+          type: 'ok',
+          text: `Đã đẩy trạng thái & vận đơn EMS của ${res.result.pushed} đơn sang ${src.name}.`,
+        });
+      }
+    });
+
+  const copyOutboundLink = async (src: ExternalOrderSource) => {
+    const link = buildOutboundPortalUrl(src.outbound_token);
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link);
+      setMsg({ type: 'ok', text: `Đã copy link cổng đơn đã gửi của ${src.name} — dán vào NanoAI → Tích hợp API.` });
+    } catch {
+      setMsg({ type: 'err', text: 'Trình duyệt chặn copy tự động, hãy bôi đen link để copy.' });
+    }
+  };
 
   const replaceUrl = (src: ExternalOrderSource) => {
     const next = window.prompt(`Dán link mới cho «${src.name}» (khi shop đã tạo link mới):`);
@@ -277,6 +325,81 @@ export default function OrderSourcesModal({ open, onClose, onSynced }: Props) {
                       Gỡ
                     </button>
                   </div>
+                </div>
+
+                {/* Chiều đồng bộ ngược: 188 → Shop đối tác (đơn đã gửi EMS + mọi trạng thái) */}
+                <div className="mt-3 rounded-lg border border-blue-100 bg-blue-50/50 p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-blue-950">
+                      Cổng API đơn đã gửi &amp; trạng thái (188 → {src.shop_name || src.name})
+                      <span
+                        className={`ml-2 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                          src.outbound_enabled !== false
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-gray-200 text-gray-600'
+                        }`}
+                      >
+                        {src.outbound_enabled !== false ? 'Đang mở' : 'Đang tắt'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void pushFulfillment(src)}
+                        disabled={Boolean(busy)}
+                        className="rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                        title="Đẩy ngay trạng thái & mã vận đơn EMS của các đơn nguồn này sang NanoAI"
+                      >
+                        {busy === `push-${src.id}` ? 'Đang đẩy…' : 'Đẩy trạng thái ngay'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void toggleOutbound(src)}
+                        disabled={Boolean(busy)}
+                        className="rounded-md border border-blue-200 bg-white px-2.5 py-1 text-[11px] text-blue-900 hover:bg-blue-50 disabled:opacity-50"
+                      >
+                        {src.outbound_enabled !== false ? 'Tắt cổng' : 'Mở cổng'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => rotateOutbound(src)}
+                        disabled={Boolean(busy)}
+                        className="rounded-md border border-blue-200 bg-white px-2.5 py-1 text-[11px] text-blue-900 hover:bg-blue-50 disabled:opacity-50"
+                      >
+                        Tạo link mới
+                      </button>
+                    </div>
+                  </div>
+                  {src.outbound_token ? (
+                    <div className="mt-1.5 flex items-center gap-1.5">
+                      <input
+                        readOnly
+                        value={buildOutboundPortalUrl(src.outbound_token)}
+                        onFocus={(e) => e.currentTarget.select()}
+                        className="min-w-0 flex-1 rounded border border-blue-200 bg-white px-2 py-1 font-mono text-[11px] text-gray-700"
+                        aria-label={`Link cổng API đơn đã gửi cho ${src.name}`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void copyOutboundLink(src)}
+                        className="shrink-0 rounded border border-blue-300 bg-white px-2.5 py-1 text-[11px] font-medium text-blue-800 hover:bg-blue-100"
+                      >
+                        Copy link
+                      </button>
+                    </div>
+                  ) : null}
+                  <p className="mt-1 text-[11px] text-blue-900/80">
+                    Khi bấm <b>Gửi hàng EMS</b> hoặc đổi trạng thái trên 188, hệ thống tự đẩy ngay sang shop. Hoặc dán
+                    link trên vào <b>NanoAI → Tích hợp API → Cổng nhận đơn đã gửi</b> để tự động kéo đối soát.
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-gray-600">
+                    Đẩy tức thời gần nhất: {fmtTime(src.last_push_at ?? null)}
+                    {src.last_push_ok === true ? ' (Thành công)' : ''}
+                    {src.last_push_ok === false && src.last_push_error ? (
+                      <span className="text-red-600"> — Lỗi: {src.last_push_error}</span>
+                    ) : null}
+                    {' · '}Đối tác kéo gần nhất: {fmtTime(src.outbound_last_access_at ?? null)}
+                  </p>
                 </div>
               </li>
             ))}

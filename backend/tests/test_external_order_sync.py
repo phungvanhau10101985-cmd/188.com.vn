@@ -114,6 +114,7 @@ def test_creates_order_once_and_moves_cursor(db):
 
     o = db.query(Order).filter(Order.external_ref == "u-1").one()
     assert o.order_channel == "nanoai" and o.external_source_id == src.id
+    assert o.created_at is not None and o.created_at.strftime("%Y-%m-%dT%H:%M:%S") == "2026-12-16T03:10:00"
     assert o.total_amount == Decimal("1210000.00") and o.deposit_paid == Decimal("300000")
     assert o.remaining_amount == Decimal("910000.00")
     assert o.payment_status == PaymentStatus.DEPOSIT_PAID
@@ -249,3 +250,19 @@ def test_awaiting_ship_excludes_unpaid_deposit_orders(db):
     db.commit()
     codes = sorted(o.order_code for o in db.query(Order).filter(awaiting_ship_clause()))
     assert codes == ["DH902"]
+
+
+def test_resync_repairs_legacy_created_at_stamped_after_deposit(db):
+    from datetime import datetime, timezone
+
+    src = _source(db)
+    sync.sync_source(db, src, fetch=FakePortal([[_row("u-1")]]))
+    o = db.query(Order).filter(Order.external_ref == "u-1").one()
+    # Giả lập lỗi đồng bộ cũ: created_at bị gắn theo ngày sync (sau cả deposit_paid_at).
+    o.created_at = datetime(2026, 12, 19, 0, 34, 31, tzinfo=timezone.utc)
+    db.commit()
+
+    stats = sync.sync_source(db, src, full=True, fetch=FakePortal([[_row("u-1")]]))
+    assert stats["updated"] == 1
+    db.refresh(o)
+    assert o.created_at.strftime("%Y-%m-%dT%H:%M:%S") == "2026-12-16T03:10:00"

@@ -227,6 +227,12 @@ export default function PurchaseSheetTable({
     top: number;
     left: number;
   } | null>(null);
+  const [hoveredSize, setHoveredSize] = useState<{
+    text: string;
+    top: number;
+    left: number;
+    above: boolean;
+  } | null>(null);
   const hideCustomerTimerRef = useRef<number | null>(null);
 
   const codeMap = new Map<number, QuickStatusCode>();
@@ -285,7 +291,17 @@ export default function PurchaseSheetTable({
     setDraft(next);
     setWeightDraft(nextWeight);
     setCodDraft(nextCod);
+    setHoveredSize(null);
   }, [orders]);
+
+  useEffect(() => {
+    if (!hoveredSize) return;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setHoveredSize(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [hoveredSize]);
 
   const setOrderBusy = (orderId: number, on: boolean) => {
     setBusyOrderIds((s) => {
@@ -560,6 +576,15 @@ export default function PurchaseSheetTable({
     setHoveredCustomer({ order, top, left });
   };
 
+  const showSizeTooltip = (text: string, el: HTMLElement) => {
+    const rect = el.getBoundingClientRect();
+    const halfMax = Math.min(140, Math.floor(window.innerWidth / 2) - 8);
+    const left = Math.max(halfMax + 8, Math.min(rect.left + rect.width / 2, window.innerWidth - halfMax - 8));
+    const above = rect.top > 90;
+    const top = above ? rect.top - 6 : rect.bottom + 6;
+    setHoveredSize({ text, top, left, above });
+  };
+
   if (orders.length === 0) return null;
 
   const visibleOrderIds = orders.map((o) => o.id);
@@ -574,6 +599,9 @@ export default function PurchaseSheetTable({
         if (hoveredCustomer) {
           cancelHideCustomer();
           setHoveredCustomer(null);
+        }
+        if (hoveredSize) {
+          setHoveredSize(null);
         }
       }}
     >
@@ -597,7 +625,7 @@ export default function PurchaseSheetTable({
             <th className={`${th} whitespace-nowrap`}>Mã đơn</th>
             <th className={th}>Sản phẩm</th>
             <th className={th}>Màu</th>
-            <th className={`${th} text-center`}>Size</th>
+            <th className={`${th} w-[2.7rem] min-w-[2.7rem] max-w-[2.7rem] px-1 text-center`}>Size</th>
             <th className={`${th} px-1 text-center`}>SL</th>
             <th className={`${th} whitespace-nowrap`}>Mã SP</th>
             <th className={`${th} whitespace-nowrap`}>Link</th>
@@ -808,6 +836,7 @@ export default function PurchaseSheetTable({
                   const inactive = isInactive(it);
                   const inactiveCls = inactive ? 'text-gray-400 line-through decoration-gray-300' : '';
                   const color = it.selected_color_name || it.selected_color || '';
+                  const sizeText = (it.selected_size || '').trim();
                   const waitDays = it.tq_order_no && !it.received_at ? daysSince(it.purchased_at) : null;
                   const typedOrderNo = (draft[it.id]?.tq_order_no || '').trim();
                   const siblingsToFill = typedOrderNo
@@ -844,7 +873,29 @@ export default function PurchaseSheetTable({
                         </div>
                       </td>
                       <td className={`${td} max-w-[4.5rem] text-[11px] ${inactiveCls}`}>{color || '—'}</td>
-                      <td className={`${td} whitespace-nowrap text-center text-[11px] ${inactiveCls}`}>{it.selected_size || '—'}</td>
+                      <td
+                        className={`${td} w-[2.7rem] min-w-[2.7rem] max-w-[2.7rem] px-1 text-center text-[11px] ${inactiveCls}`}
+                        onMouseEnter={sizeText ? (e) => showSizeTooltip(sizeText, e.currentTarget) : undefined}
+                        onMouseLeave={sizeText ? () => setHoveredSize(null) : undefined}
+                      >
+                        {sizeText ? (
+                          <span
+                            tabIndex={0}
+                            onFocus={(e) => showSizeTooltip(sizeText, e.currentTarget)}
+                            onBlur={() => setHoveredSize(null)}
+                            aria-label={`Size: ${sizeText}`}
+                            className={`mx-auto block w-[2.05rem] truncate rounded focus:outline-none focus:ring-1 focus:ring-[#ea580c] ${
+                              sizeText.length > 3
+                                ? 'cursor-help underline decoration-dotted decoration-gray-400 underline-offset-2'
+                                : ''
+                            }`}
+                          >
+                            {sizeText}
+                          </span>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
                       <td className={`${td} px-1 text-center tabular-nums ${inactiveCls}`}>{it.quantity}</td>
                       <td className={`${td} w-[5.8rem] max-w-[6.5rem] p-0`}>
                         <input
@@ -1113,6 +1164,19 @@ export default function PurchaseSheetTable({
               {copiedCustomerField === `all-${hoveredCustomer.order.id}` ? '✓ Đã copy hết' : 'Copy tất cả'}
             </button>
           </div>
+        </div>
+      ) : null}
+      {hoveredSize ? (
+        <div
+          role="tooltip"
+          style={{
+            top: hoveredSize.top,
+            left: hoveredSize.left,
+            transform: hoveredSize.above ? 'translate(-50%, -100%)' : 'translate(-50%, 0)',
+          }}
+          className="pointer-events-none fixed z-50 max-w-[280px] break-words rounded-md border border-gray-700 bg-gray-900 px-2.5 py-1.5 text-xs leading-snug text-white shadow-lg"
+        >
+          {hoveredSize.text}
         </div>
       ) : null}
     </div>

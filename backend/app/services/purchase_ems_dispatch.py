@@ -100,11 +100,11 @@ def _active_items(order: Order) -> List[OrderItem]:
 
 
 def order_auto_weight_grams(order: Order) -> Optional[int]:
-    """Tổng gram ước tính từ Product.weight của các dòng còn hiệu lực trong đơn."""
+    """Tổng gram ước tính từ Product.weight (hoặc weight_grams_snapshot) của các dòng còn hiệu lực."""
     total = 0
     found_any = False
     for it in _active_items(order):
-        w = parse_weight_to_grams(it.product.weight) if it.product else None
+        w = it.product_weight_grams
         if w:
             found_any = True
             total += w * max(1, int(it.quantity or 1))
@@ -558,6 +558,18 @@ def dispatch_orders_to_ems(
         )
 
     db.commit()
+
+    # Đẩy ngay các đơn đến từ shop đối tác (vd gudo.vn / NanoAI) sang cổng nhận fulfillment-sync
+    try:
+        from app.services import partner_fulfillment_export as partner_sync_svc
+
+        dispatched_external_ids = [
+            o.id for _, p_orders in valid_parcels for o in p_orders if o.external_source_id and o.external_ref
+        ]
+        if dispatched_external_ids:
+            partner_sync_svc.enqueue_partner_fulfillment_push(dispatched_external_ids)
+    except Exception:
+        pass
 
     # Xếp hàng job tra cứu EMS nền y hệt import file Excel
     tracking_refresh_job_id = None

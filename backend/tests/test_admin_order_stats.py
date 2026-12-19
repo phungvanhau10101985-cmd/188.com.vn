@@ -244,3 +244,204 @@ def test_get_order_stats_counts_duplicate_orders_once():
 
     finally:
         db.close()
+
+
+def test_order_stats_matches_ad_spend_profit_sheet():
+    """Hai trang Đơn hàng và Chi phí & lợi nhuận phải khớp nhau hoàn toàn về số đơn & doanh thu đã cọc."""
+    from datetime import timedelta
+    from app.models.ad_spend import AdSpendOrderCost, AdSpendSettings
+    from app.models.category import Category
+    from app.models.product import Product
+    from app.services.ad_spend_profit import load_profit_sheet
+
+    vn_tz = timezone(timedelta(hours=7))
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            Category.__table__,
+            Product.__table__,
+            Order.__table__,
+            OrderItem.__table__,
+            EmsShippingRecord.__table__,
+            AdSpendSettings.__table__,
+            AdSpendOrderCost.__table__,
+        ],
+    )
+    db = sessionmaker(bind=engine)()
+
+    try:
+        day = "2026-12-19"
+        # 1. Đơn đặt tối 18/12 nhưng cọc sáng 19/12, có phí ship 30k → tính vào 19/12, doanh thu = 370.500 (trừ ship)
+        o_cross = Order(
+            order_code="DH301",
+            customer_name="Khach A",
+            customer_phone="0901000001",
+            customer_address="HN",
+            subtotal=Decimal("370500"),
+            shipping_fee=Decimal("30000"),
+            discount_amount=Decimal("0"),
+            total_amount=Decimal("400500"),
+            requires_deposit=True,
+            deposit_percentage=30,
+            deposit_amount=Decimal("111150"),
+            deposit_paid=Decimal("111150"),
+            created_at=datetime(2026, 12, 18, 22, 30, 0, tzinfo=vn_tz),
+            deposit_paid_at=datetime(2026, 12, 19, 8, 5, 0, tzinfo=vn_tz),
+            status=OrderStatus.PROCESSING.value,
+            payment_status=PaymentStatus.DEPOSIT_PAID.value,
+        )
+        # 2. Hai đơn trùng đã cọc cùng ngày 19/12 → chỉ tính 1 lần ở CẢ HAI trang
+        o_dup1 = Order(
+            order_code="DH302",
+            customer_name="Khach B",
+            customer_phone="0901000002",
+            customer_address="HN",
+            subtotal=Decimal("2000000"),
+            shipping_fee=Decimal("0"),
+            total_amount=Decimal("2000000"),
+            requires_deposit=True,
+            deposit_percentage=30,
+            deposit_amount=Decimal("600000"),
+            deposit_paid=Decimal("600000"),
+            created_at=datetime(2026, 12, 19, 9, 0, 0, tzinfo=vn_tz),
+            deposit_paid_at=datetime(2026, 12, 19, 9, 5, 0, tzinfo=vn_tz),
+            status=OrderStatus.PROCESSING.value,
+            payment_status=PaymentStatus.DEPOSIT_PAID.value,
+        )
+        o_dup2 = Order(
+            order_code="DH303",
+            customer_name="Khach B",
+            customer_phone="0901000002",
+            customer_address="HN",
+            subtotal=Decimal("2000000"),
+            shipping_fee=Decimal("0"),
+            total_amount=Decimal("2000000"),
+            requires_deposit=True,
+            deposit_percentage=30,
+            deposit_amount=Decimal("600000"),
+            deposit_paid=Decimal("600000"),
+            created_at=datetime(2026, 12, 19, 9, 1, 0, tzinfo=vn_tz),
+            deposit_paid_at=datetime(2026, 12, 19, 9, 6, 0, tzinfo=vn_tz),
+            status=OrderStatus.PROCESSING.value,
+            payment_status=PaymentStatus.DEPOSIT_PAID.value,
+        )
+        # 3. Đơn hoàn hàng đã cọc ngày 19/12 → vẫn đếm vào số đơn đã cọc, doanh thu = 0đ ở CẢ HAI trang
+        o_ret = Order(
+            order_code="DH304",
+            customer_name="Khach C",
+            customer_phone="0901000003",
+            customer_address="HN",
+            subtotal=Decimal("1000000"),
+            shipping_fee=Decimal("0"),
+            total_amount=Decimal("1000000"),
+            requires_deposit=True,
+            deposit_percentage=30,
+            deposit_amount=Decimal("300000"),
+            deposit_paid=Decimal("300000"),
+            created_at=datetime(2026, 12, 19, 10, 0, 0, tzinfo=vn_tz),
+            deposit_paid_at=datetime(2026, 12, 19, 10, 5, 0, tzinfo=vn_tz),
+            status=OrderStatus.RETURNED.value,
+            payment_status=PaymentStatus.DEPOSIT_PAID.value,
+        )
+        # 4. Hai đơn ngoài (product_id=None) cùng SĐT và tổng tiền nhưng KHÁC tên SP → không gộp nhầm
+        o_ext1 = Order(
+            order_code="DH305",
+            customer_name="Khach D",
+            customer_phone="0901000004",
+            customer_address="HN",
+            subtotal=Decimal("500000"),
+            shipping_fee=Decimal("0"),
+            total_amount=Decimal("500000"),
+            requires_deposit=True,
+            deposit_percentage=20,
+            deposit_amount=Decimal("100000"),
+            deposit_paid=Decimal("100000"),
+            order_channel="nanoai",
+            created_at=datetime(2026, 12, 19, 11, 0, 0, tzinfo=vn_tz),
+            deposit_paid_at=datetime(2026, 12, 19, 11, 5, 0, tzinfo=vn_tz),
+            status=OrderStatus.PROCESSING.value,
+            payment_status=PaymentStatus.DEPOSIT_PAID.value,
+        )
+        o_ext2 = Order(
+            order_code="DH306",
+            customer_name="Khach D",
+            customer_phone="0901000004",
+            customer_address="HN",
+            subtotal=Decimal("500000"),
+            shipping_fee=Decimal("0"),
+            total_amount=Decimal("500000"),
+            requires_deposit=True,
+            deposit_percentage=20,
+            deposit_amount=Decimal("100000"),
+            deposit_paid=Decimal("100000"),
+            order_channel="nanoai",
+            created_at=datetime(2026, 12, 19, 11, 10, 0, tzinfo=vn_tz),
+            deposit_paid_at=datetime(2026, 12, 19, 11, 15, 0, tzinfo=vn_tz),
+            status=OrderStatus.PROCESSING.value,
+            payment_status=PaymentStatus.DEPOSIT_PAID.value,
+        )
+        # 5. Đơn chờ đặt cọc tạo ngày 19/12 → tính vào total_orders/total_revenue, không vào deposited
+        o_wait = Order(
+            order_code="DH307",
+            customer_name="Khach E",
+            customer_phone="0901000005",
+            customer_address="HN",
+            subtotal=Decimal("800000"),
+            shipping_fee=Decimal("30000"),
+            total_amount=Decimal("830000"),
+            requires_deposit=True,
+            deposit_amount=Decimal("240000"),
+            deposit_paid=Decimal("0"),
+            created_at=datetime(2026, 12, 19, 12, 0, 0, tzinfo=vn_tz),
+            deposit_paid_at=None,
+            status=OrderStatus.WAITING_DEPOSIT.value,
+            payment_status=PaymentStatus.PENDING.value,
+        )
+
+        db.add_all([o_cross, o_dup1, o_dup2, o_ret, o_ext1, o_ext2, o_wait])
+        db.commit()
+
+        db.add_all(
+            [
+                _item(o_cross, product_id=101, unit="370500"),
+                _item(o_dup1, product_id=102, unit="2000000"),
+                _item(o_dup2, product_id=102, unit="2000000"),
+                _item(o_ret, product_id=103, unit="1000000"),
+                OrderItem(
+                    order_id=o_ext1.id,
+                    product_id=None,
+                    product_name="Áo sơ mi trắng",
+                    unit_price=Decimal("500000"),
+                    quantity=1,
+                    total_price=Decimal("500000"),
+                ),
+                OrderItem(
+                    order_id=o_ext2.id,
+                    product_id=None,
+                    product_name="Quần tây đen",
+                    unit_price=Decimal("500000"),
+                    quantity=1,
+                    total_price=Decimal("500000"),
+                ),
+                _item(o_wait, product_id=104, unit="800000"),
+            ]
+        )
+        db.commit()
+
+        stats = AdminOrderStats(**get_order_stats(db, on_date=day))
+        sheet = load_profit_sheet(db, day, day)
+
+        # Đơn đã cọc: o_cross + 1*(o_dup1/2) + o_ret + o_ext1 + o_ext2 = 5 đơn
+        # Doanh thu đã cọc: 370.500 + 2.000.000 + 0 + 500.000 + 500.000 = 3.370.500 đ
+        assert stats.deposited_orders == 5
+        assert sheet["order_count"] == 5
+        assert stats.deposited_revenue == Decimal("3370500")
+        assert Decimal(str(sheet["revenue_vnd"])) == Decimal("3370500")
+        assert sum(row.revenue for row in stats.deposit_percent_breakdown) == stats.deposited_revenue
+        assert stats.total_orders == 6
+        assert stats.total_revenue == Decimal("4170500")
+        assert stats.returned_orders == 1
+
+    finally:
+        db.close()

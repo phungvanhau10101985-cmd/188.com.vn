@@ -17,7 +17,7 @@ import os
 import socket
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -175,6 +175,14 @@ def _parse_dt(v: Any) -> Optional[datetime]:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def _aware_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _s(v: Any, n: int) -> str:
     return ("" if v is None else str(v)).strip()[:n]
 
@@ -198,6 +206,9 @@ def _remote_items(row: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "quantity": max(1, qty),
                 "unit_price": unit,
                 "source_url": _s(it.get("source_url"), 1000),
+                "shop_name_chinese": _s(it.get("shop_name_chinese"), 255),
+                "short_ems_name": _s(it.get("short_name") or it.get("category_l3"), 200),
+                "weight_grams": it.get("weight_grams") if it.get("weight_grams") is not None else _s(it.get("weight"), 60),
             }
         )
     return out
@@ -262,6 +273,8 @@ def upsert_remote_order(db: Session, source: ExternalOrderSource, row: Dict[str,
     address = _s(cust.get("address"), 2000) or f"Chưa có địa chỉ — xem đơn {code} bên shop"
     note = _s(cust.get("note"), 2000) or None
     paid = _money(row.get("deposit_paid"))
+    remote_paid_at = _parse_dt(row.get("deposit_paid_at"))
+    remote_created_at = _parse_dt(row.get("created_at")) or remote_paid_at
     items = _remote_items(row)
 
     existing = (
@@ -298,7 +311,8 @@ def upsert_remote_order(db: Session, source: ExternalOrderSource, row: Dict[str,
             admin_note=None,
             admin_id=None,
             discount_amount=discount,
-            paid_at=_parse_dt(row.get("deposit_paid_at")),
+            paid_at=remote_paid_at,
+            created_at=remote_created_at,
             note_header=header,
             external_source_id=source.id,
             external_ref=ext_id,
@@ -322,6 +336,20 @@ def upsert_remote_order(db: Session, source: ExternalOrderSource, row: Dict[str,
         return "unchanged"  # 188 đã huỷ tay — giữ nguyên.
 
     changed = False
+    if remote_created_at is not None and order.created_at is not None:
+        cur_cr = _aware_utc(order.created_at)
+        cur_dep = _aware_utc(order.deposit_paid_at)
+        rem_cr = _aware_utc(remote_created_at)
+        # Sửa các đơn đồng bộ cũ từng bị gắn created_at theo giờ sync (sau cả giờ đặt cọc).
+        if (
+            cur_cr is not None
+            and rem_cr is not None
+            and cur_dep is not None
+            and cur_cr > cur_dep + timedelta(minutes=5)
+            and rem_cr < cur_cr - timedelta(minutes=5)
+        ):
+            order.created_at = remote_created_at
+            changed = True
     for attr, val in (
         ("customer_name", name),
         ("customer_phone", (phone or order.customer_phone)[:20]),
@@ -363,6 +391,9 @@ def upsert_remote_order(db: Session, source: ExternalOrderSource, row: Dict[str,
                     selected_color_name=raw["color"] or None,
                     source_url=url or None,
                     source_platform=external_order_svc.detect_source_platform(url),
+                    shop_name_chinese_snapshot=raw.get("shop_name_chinese") or None,
+                    short_ems_name_snapshot=raw.get("short_ems_name") or None,
+                    weight_grams_snapshot=external_order_svc._parse_weight_grams(raw.get("weight_grams")),
                     requires_deposit=False,
                     deposit_amount=Decimal("0"),
                     fulfillment_source=source_kind,
@@ -535,6 +566,13 @@ def source_payload(src: ExternalOrderSource) -> Dict[str, Any]:
         "last_ok": src.last_ok,
         "last_error": src.last_error,
         "last_stats": stats,
+        "outbound_token": src.outbound_token,
+        "outbound_enabled": bool(True if src.outbound_enabled is None else src.outbound_enabled),
+        "outbound_rotated_at": src.outbound_rotated_at.isoformat() if src.outbound_rotated_at else None,
+        "outbound_last_access_at": src.outbound_last_access_at.isoformat() if src.outbound_last_access_at else None,
+        "last_push_at": src.last_push_at.isoformat() if src.last_push_at else None,
+        "last_push_ok": src.last_push_ok,
+        "last_push_error": src.last_push_error,
     }
 
 

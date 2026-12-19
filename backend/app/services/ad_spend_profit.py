@@ -4,7 +4,7 @@ Giá thu = tiền hàng sau mọi chương trình sale (tạm tính dòng trừ 
 Giá vốn hàng Trung Quốc = giá gốc tệ × tỷ giá. Hàng Việt Nam, kể cả sale thanh lý kho, dùng giá nhập đồng (sale = 0đ).
 Ship Trung Quốc và cửa khẩu chỉ cộng vào đơn còn hàng tệ.
 Lợi nhuận = giá thu − giá vốn − ship − quảng cáo. Quảng cáo trừ một lần ở tổng kỳ, không chia vào từng đơn.
-Đơn hoàn (khách nhận hàng rồi không lấy) vẫn giữ cọc: giá thu chỉ còn phần đã cọc, trừ phần hàng chưa thu. Giá vốn không đổi.
+Đơn hoàn (khách nhận hàng rồi không lấy) không còn doanh thu (giá thu = 0đ), giá vốn vẫn trừ.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from app.models.product import Product
 from app.services.listing_cny_grid import listing_vnd_to_cny, parse_approx_cny_amount_from_cell
 
 _VN_TZ = timezone(timedelta(hours=7))
-MAX_PROFIT_ORDERS = 400
+MAX_PROFIT_ORDERS = 2000
 _MONEY = Decimal("0.01")
 _RATE = Decimal("0.0001")
 _HAS_LETTER = re.compile(r"[A-Za-z]")
@@ -393,8 +393,8 @@ def _vn_day(moment: Optional[datetime]) -> Optional[str]:
 
 def _deposited_clause():
     return (
-        Order.status != OrderStatus.CANCELLED.value,
-        Order.payment_status != PaymentStatus.REFUNDED.value,
+        Order.status.is_(None) | (Order.status != OrderStatus.CANCELLED.value),
+        Order.payment_status.is_(None) | (Order.payment_status != PaymentStatus.REFUNDED.value),
         (
             (Order.deposit_paid > 0)
             | (Order.deposit_paid_at.isnot(None))
@@ -405,9 +405,11 @@ def _deposited_clause():
 
 
 def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
+    from types import SimpleNamespace
+
     from sqlalchemy import func
 
-    from app.crud.order import resolve_order_stats_range
+    from app.crud.order import dedupe_orders_for_revenue, resolve_order_stats_range
     from app.services.ad_spend_service import get_or_create_settings
 
     start_dt, end_dt, _label, iso_from, iso_to = resolve_order_stats_range(
@@ -425,22 +427,26 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
     ship_hanoi_default = _dec(settings_row.ship_hanoi_to_customer_vnd) or Decimal("0")
 
     when = func.coalesce(Order.deposit_paid_at, Order.created_at)
-    orders = (
+    raw_limit = MAX_PROFIT_ORDERS + 200
+    raw_orders = (
         db.query(Order)
         .filter(*_deposited_clause(), when >= start_dt, when <= end_dt)
         .order_by(when.desc(), Order.id.desc())
-        .limit(MAX_PROFIT_ORDERS + 1)
+        .limit(raw_limit + 1)
         .all()
     )
-    truncated = len(orders) > MAX_PROFIT_ORDERS
-    orders = orders[:MAX_PROFIT_ORDERS]
-    order_ids = [order.id for order in orders]
+    raw_truncated = len(raw_orders) > raw_limit
+    raw_orders = raw_orders[:raw_limit]
+    raw_order_ids = [order.id for order in raw_orders]
 
-    lines_by_order: Dict[int, List[dict]] = {order_id: [] for order_id in order_ids}
-    if order_ids:
+    lines_by_order: Dict[int, List[dict]] = {order_id: [] for order_id in raw_order_ids}
+    dedupe_items_by_order: Dict[int, list] = {order_id: [] for order_id in raw_order_ids}
+    if raw_order_ids:
         item_rows = (
             db.query(
                 OrderItem.order_id,
+                OrderItem.product_id,
+                OrderItem.product_name,
                 OrderItem.quantity,
                 OrderItem.unit_price,
                 OrderItem.price,
@@ -455,11 +461,13 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
                 Product.product_info,
             )
             .outerjoin(Product, Product.id == OrderItem.product_id)
-            .filter(OrderItem.order_id.in_(order_ids))
+            .filter(OrderItem.order_id.in_(raw_order_ids))
             .all()
         )
         for (
             order_id,
+            product_id,
+            product_name,
             quantity,
             unit_price,
             legacy_price,
@@ -485,7 +493,19 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
                     cost_cny,
                 )
             )
-            lines_by_order.setdefault(int(order_id), []).append(
+            oid = int(order_id)
+            dedupe_items_by_order.setdefault(oid, []).append(
+                SimpleNamespace(
+                    product_id=product_id,
+                    product_name=product_name,
+                    quantity=quantity,
+                    selected_size=selected_size,
+                    selected_color=selected_color,
+                    unit_price=unit_price,
+                    price=legacy_price,
+                )
+            )
+            lines_by_order.setdefault(oid, []).append(
                 {
                     "quantity": quantity,
                     "unit": unit,
@@ -496,6 +516,14 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
                     "cost_vnd": cost_vnd,
                 }
             )
+
+    # Khử đơn trùng giống hệt bảng Đơn hàng (cùng SĐT + cùng sản phẩm + cùng tổng tiền chỉ tính 1 lần).
+    pos_by_id = {order.id: idx for idx, order in enumerate(raw_orders)}
+    deduped_orders = dedupe_orders_for_revenue(raw_orders, dedupe_items_by_order)
+    deduped_orders.sort(key=lambda o: pos_by_id.get(o.id, 0))
+    truncated = raw_truncated or len(deduped_orders) > MAX_PROFIT_ORDERS
+    orders = deduped_orders[:MAX_PROFIT_ORDERS]
+    order_ids = [order.id for order in orders]
 
     overrides = {}
     if order_ids:

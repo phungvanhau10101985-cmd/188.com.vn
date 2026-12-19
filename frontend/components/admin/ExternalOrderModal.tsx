@@ -1,23 +1,29 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   adminOrderAPI,
   type AdminOrder,
   type ExternalOrderChannel,
   type ExternalOrderCreateInput,
 } from '@/lib/admin-api';
+import { resolveDisplayImageUrl } from '@/lib/cdn-url';
 
 type ItemRow = {
   key: number;
   sku: string;
   product_name: string;
+  image: string;
   source_url: string;
   shop_name_chinese: string;
+  short_ems_name: string;
+  weight_grams: number | null;
   color: string;
   size: string;
   quantity: string;
   unit_price: string;
+  source_site: '' | '188' | 'gudo';
+  lookedUpBase: string;
   lookup: 'idle' | 'loading' | 'found' | 'inferred_1688' | 'inferred_taobao' | 'none';
   lookupNote: string;
 };
@@ -34,15 +40,25 @@ function emptyRow(): ItemRow {
     key: rowSeq++,
     sku: '',
     product_name: '',
+    image: '',
     source_url: '',
     shop_name_chinese: '',
+    short_ems_name: '',
+    weight_grams: null,
     color: '',
     size: '',
     quantity: '1',
     unit_price: '',
+    source_site: '',
+    lookedUpBase: '',
     lookup: 'idle',
     lookupNote: '',
   };
+}
+
+function extractBaseSku(raw: string): string {
+  const m = /^\s*([A-Za-z0-9]+)/.exec(raw || '');
+  return m ? m[1].toUpperCase() : '';
 }
 
 /**
@@ -123,6 +139,25 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
   const [items, setItems] = useState<ItemRow[]>([emptyRow()]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const lookupSeqRef = useRef<Record<number, number>>({});
+  const debounceTimersRef = useRef<Record<number, number>>({});
+
+  const clearDebounce = (rowKey: number) => {
+    const t = debounceTimersRef.current[rowKey];
+    if (t !== undefined) {
+      window.clearTimeout(t);
+      delete debounceTimersRef.current[rowKey];
+    }
+  };
+
+  const clearAllDebounces = () => {
+    for (const k of Object.keys(debounceTimersRef.current)) {
+      window.clearTimeout(debounceTimersRef.current[Number(k)]);
+    }
+    debounceTimersRef.current = {};
+  };
+
+  useEffect(() => () => clearAllDebounces(), []);
 
   const subtotal = useMemo(
     () =>
@@ -169,91 +204,250 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
     });
   };
 
-  const lookupSku = async (row: ItemRow) => {
-    const sku = row.sku.trim();
-    if (!sku) return;
+  const lookupSku = async (rowKey: number, rawSku: string) => {
+    clearDebounce(rowKey);
+    const sku = rawSku.trim();
+    const base = extractBaseSku(sku);
+    if (!base) return;
+    const seq = (lookupSeqRef.current[rowKey] || 0) + 1;
+    lookupSeqRef.current[rowKey] = seq;
     const hint = parseSkuHint(sku);
 
-    if (hint.inferredUrl || hint.inferredSize) {
+    setItems((rows) =>
+      rows.map((r) =>
+        r.key === rowKey
+          ? {
+              ...r,
+              lookup: 'loading',
+              lookupNote: '',
+              size: hint.inferredSize ?? r.size,
+              source_url: hint.inferredUrl || r.source_url,
+            }
+          : r,
+      ),
+    );
+
+    try {
+      const p = await adminOrderAPI.lookupExternalProduct(sku);
+      if (lookupSeqRef.current[rowKey] !== seq) return;
+      if (p) {
+        const site: '188' | 'gudo' = p.source_site === 'gudo' ? 'gudo' : '188';
+        setCodOverride(null);
+        setItems((rows) =>
+          rows.map((r) => {
+            if (r.key !== rowKey) return r;
+            const curHint = parseSkuHint(r.sku);
+            return {
+              ...r,
+              lookup: 'found',
+              source_site: site,
+              lookedUpBase: base,
+              lookupNote: site === 'gudo' ? 'Gudo.vn' : '188.com.vn',
+              product_name: p.name || '',
+              unit_price: p.price > 0 ? String(Math.round(p.price)) : '',
+              source_url: p.source_url || curHint.inferredUrl || '',
+              shop_name_chinese: p.shop_name_chinese || '',
+              short_ems_name: p.short_ems_name || '',
+              weight_grams: p.weight_grams ?? null,
+              image: p.image || '',
+              size: curHint.inferredSize || r.size,
+            };
+          }),
+        );
+        return;
+      }
+
+      if (hint.platform === '1688' && hint.inferredUrl) {
+        setCodOverride(null);
+        setItems((rows) =>
+          rows.map((r) => {
+            if (r.key !== rowKey) return r;
+            const curHint = parseSkuHint(r.sku);
+            return {
+              ...r,
+              lookup: 'inferred_1688',
+              source_site: '',
+              lookedUpBase: base,
+              lookupNote: `1688 #${hint.itemId}`,
+              product_name: '',
+              unit_price: '',
+              source_url: curHint.inferredUrl || hint.inferredUrl || '',
+              shop_name_chinese: '',
+              image: '',
+              size: curHint.inferredSize || '',
+            };
+          }),
+        );
+        return;
+      }
+      if (hint.platform === 'taobao' && hint.inferredUrl) {
+        setCodOverride(null);
+        setItems((rows) =>
+          rows.map((r) => {
+            if (r.key !== rowKey) return r;
+            const curHint = parseSkuHint(r.sku);
+            return {
+              ...r,
+              lookup: 'inferred_taobao',
+              source_site: '',
+              lookedUpBase: base,
+              lookupNote: `Taobao #${hint.itemId}`,
+              product_name: '',
+              unit_price: '',
+              source_url: curHint.inferredUrl || hint.inferredUrl || '',
+              shop_name_chinese: '',
+              image: '',
+              size: curHint.inferredSize || '',
+            };
+          }),
+        );
+        return;
+      }
+
+      setItems((rows) =>
+        rows.map((r) =>
+          r.key === rowKey
+            ? {
+                ...r,
+                lookup: 'none',
+                source_site: '',
+                lookedUpBase: base,
+                lookupNote: 'Nhập tay',
+                shop_name_chinese: '',
+                image: '',
+              }
+            : r,
+        ),
+      );
+    } catch {
+      if (lookupSeqRef.current[rowKey] !== seq) return;
+      if (hint.platform === '1688' && hint.inferredUrl) {
+        setItems((rows) =>
+          rows.map((r) =>
+            r.key === rowKey
+              ? {
+                  ...r,
+                  lookup: 'inferred_1688',
+                  source_site: '',
+                  lookedUpBase: base,
+                  lookupNote: `1688 #${hint.itemId}`,
+                  source_url: hint.inferredUrl || '',
+                  shop_name_chinese: '',
+                  image: '',
+                }
+              : r,
+          ),
+        );
+      } else if (hint.platform === 'taobao' && hint.inferredUrl) {
+        setItems((rows) =>
+          rows.map((r) =>
+            r.key === rowKey
+              ? {
+                  ...r,
+                  lookup: 'inferred_taobao',
+                  source_site: '',
+                  lookedUpBase: base,
+                  lookupNote: `Taobao #${hint.itemId}`,
+                  source_url: hint.inferredUrl || '',
+                  shop_name_chinese: '',
+                  image: '',
+                }
+              : r,
+          ),
+        );
+      } else {
+        setItems((rows) =>
+          rows.map((r) =>
+            r.key === rowKey
+              ? {
+                  ...r,
+                  lookup: 'none',
+                  source_site: '',
+                  lookedUpBase: base,
+                  lookupNote: 'Nhập tay',
+                }
+              : r,
+          ),
+        );
+      }
+    }
+  };
+
+  const handleSkuChange = (row: ItemRow, nextSku: string) => {
+    const prevBase = extractBaseSku(row.sku);
+    const nextBase = extractBaseSku(nextSku);
+    const baseChanged = nextBase !== prevBase;
+    const prevHint = parseSkuHint(row.sku);
+    const nextHint = parseSkuHint(nextSku);
+    const justTypedSlash = !row.sku.includes('/') && nextSku.includes('/') && nextBase.length >= 2;
+    const shouldLookupNow =
+      justTypedSlash || (baseChanged && nextSku.includes('/') && nextBase.length >= 2);
+
+    if (baseChanged) {
+      lookupSeqRef.current[row.key] = (lookupSeqRef.current[row.key] || 0) + 1;
+      const hadAutoData = row.lookedUpBase !== '' || row.lookup !== 'idle' || nextBase === '';
+      if (hadAutoData) {
+        setCodOverride(null);
+      }
+      setItems((rows) =>
+        rows.map((r) => {
+          if (r.key !== row.key) return r;
+          if (hadAutoData) {
+            return {
+              ...r,
+              sku: nextSku,
+              product_name: '',
+              image: '',
+              source_url: nextHint.inferredUrl || '',
+              shop_name_chinese: '',
+              short_ems_name: '',
+              weight_grams: null,
+              color: '',
+              size: nextHint.inferredSize || '',
+              unit_price: '',
+              source_site: '',
+              lookedUpBase: '',
+              lookup: 'idle',
+              lookupNote: '',
+            };
+          }
+          return {
+            ...r,
+            sku: nextSku,
+            source_url: nextHint.inferredUrl || r.source_url,
+            size: nextHint.inferredSize || r.size,
+            lookup: 'idle',
+            lookupNote: '',
+          };
+        }),
+      );
+    } else {
+      const sizeChanged = nextHint.inferredSize !== prevHint.inferredSize;
       setItems((rows) =>
         rows.map((r) =>
           r.key === row.key
             ? {
                 ...r,
-                size: r.size.trim() ? r.size : hint.inferredSize || '',
-                source_url: r.source_url.trim() ? r.source_url : hint.inferredUrl || '',
+                sku: nextSku,
+                size: sizeChanged ? nextHint.inferredSize || '' : r.size,
               }
             : r,
         ),
       );
     }
 
-    updateItem(row.key, { lookup: 'loading', lookupNote: '' });
-    try {
-      const p = await adminOrderAPI.lookupExternalProduct(sku);
-      if (p) {
-        setCodOverride(null);
-        setItems((rows) =>
-          rows.map((r) =>
-            r.key === row.key
-              ? {
-                  ...r,
-                  lookup: 'found',
-                  lookupNote: 'Có trên web',
-                  product_name: r.product_name.trim() ? r.product_name : p.name,
-                  unit_price: r.unit_price.trim() ? r.unit_price : String(Math.round(p.price || 0)),
-                  source_url: r.source_url.trim() ? r.source_url : p.source_url || hint.inferredUrl || '',
-                  shop_name_chinese: p.shop_name_chinese || '',
-                  size: r.size.trim() ? r.size : hint.inferredSize || '',
-                }
-              : r,
-          ),
-        );
-        return;
-      }
+    if (shouldLookupNow && (baseChanged || row.lookedUpBase !== nextBase)) {
+      void lookupSku(row.key, nextSku);
+      return;
+    }
 
-      if (hint.platform === '1688' && hint.inferredUrl) {
-        updateItem(row.key, {
-          lookup: 'inferred_1688',
-          lookupNote: `1688 #${hint.itemId}`,
-          source_url: row.source_url.trim() ? row.source_url : hint.inferredUrl,
-          shop_name_chinese: '',
-          size: row.size.trim() ? row.size : hint.inferredSize || '',
-        });
-        return;
-      }
-      if (hint.platform === 'taobao' && hint.inferredUrl) {
-        updateItem(row.key, {
-          lookup: 'inferred_taobao',
-          lookupNote: `Taobao #${hint.itemId}`,
-          source_url: row.source_url.trim() ? row.source_url : hint.inferredUrl,
-          shop_name_chinese: '',
-          size: row.size.trim() ? row.size : hint.inferredSize || '',
-        });
-        return;
-      }
-
-      updateItem(row.key, {
-        lookup: 'none',
-        lookupNote: 'Nhập tay',
-        shop_name_chinese: '',
-      });
-    } catch {
-      if (hint.platform === '1688' && hint.inferredUrl) {
-        updateItem(row.key, {
-          lookup: 'inferred_1688',
-          lookupNote: `1688 #${hint.itemId}`,
-          source_url: row.source_url.trim() ? row.source_url : hint.inferredUrl,
-        });
-      } else if (hint.platform === 'taobao' && hint.inferredUrl) {
-        updateItem(row.key, {
-          lookup: 'inferred_taobao',
-          lookupNote: `Taobao #${hint.itemId}`,
-          source_url: row.source_url.trim() ? row.source_url : hint.inferredUrl,
-        });
-      } else {
-        updateItem(row.key, { lookup: 'none', lookupNote: 'Nhập tay' });
-      }
+    // Tự tra sau 450ms khi gõ đủ mã dạng C9234 / Cl3009 (kể cả chưa bấm dấu "/")
+    clearDebounce(row.key);
+    if (baseChanged && /^[A-Z]{1,3}\d{3,}$/.test(nextBase)) {
+      debounceTimersRef.current[row.key] = window.setTimeout(() => {
+        delete debounceTimersRef.current[row.key];
+        void lookupSku(row.key, nextSku);
+      }, 450);
     }
   };
 
@@ -269,6 +463,8 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
     setShippingFee('');
     setPaid('');
     setCodOverride(null);
+    clearAllDebounces();
+    lookupSeqRef.current = {};
     setItems([emptyRow()]);
     setError(null);
   };
@@ -324,7 +520,11 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
         return {
           sku: it.sku.trim() || undefined,
           product_name: it.product_name.trim() || undefined,
+          image: it.image.trim() || undefined,
           source_url: it.source_url.trim() || hint.inferredUrl || undefined,
+          shop_name_chinese: it.shop_name_chinese.trim() || undefined,
+          short_ems_name: it.short_ems_name.trim() || undefined,
+          weight_grams: it.weight_grams && it.weight_grams > 0 ? it.weight_grams : undefined,
           color: it.color.trim() || undefined,
           size: it.size.trim() || hint.inferredSize || undefined,
           quantity: Math.max(1, parseInt(it.quantity || '1', 10) || 1),
@@ -364,8 +564,8 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
               Thêm đơn Zalo / Đơn ngoài
             </h2>
             <span className="text-[11px] text-gray-500">
-              Mã <span className="font-mono">A…</span>→1688 · <span className="font-mono">T…</span>→Taobao ·{' '}
-              <span className="font-mono">B9886/L/2</span>→tự tra web &amp; Shop TQ
+              Mã <span className="font-mono">C9234/</span> (188) · <span className="font-mono">Cl3009/</span> (Gudo) ·{' '}
+              <span className="font-mono">A…</span>→1688 · <span className="font-mono">T…</span>→Taobao
             </span>
           </div>
           <button
@@ -514,7 +714,11 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
                         <span className="mb-0.5 flex items-center justify-between text-[11px] font-medium text-gray-600">
                           <span>Mã SP {items.length > 1 ? `#${idx + 1}` : ''}</span>
                           {it.lookup === 'loading' ? <span className="text-gray-400">Tra…</span> : null}
-                          {it.lookup === 'found' ? <span className="text-green-700">✓ Web</span> : null}
+                          {it.lookup === 'found' ? (
+                            <span className={it.source_site === 'gudo' ? 'font-semibold text-indigo-700' : 'text-green-700'}>
+                              ✓ {it.lookupNote || 'Web'}
+                            </span>
+                          ) : null}
                           {it.lookup === 'inferred_1688' ? (
                             <span className="text-blue-700">✓ {it.lookupNote}</span>
                           ) : null}
@@ -526,19 +730,44 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
                         <input
                           className={`${inputCls} font-mono`}
                           value={it.sku}
-                          onChange={(e) => updateItem(it.key, { sku: e.target.value, lookup: 'idle', lookupNote: '' })}
-                          onBlur={() => void lookupSku(it)}
-                          placeholder="A690798493077/M/17"
+                          onChange={(e) => handleSkuChange(it, e.target.value)}
+                          onBlur={() => {
+                            const base = extractBaseSku(it.sku);
+                            if (base && (it.lookedUpBase !== base || it.lookup === 'idle')) {
+                              void lookupSku(it.key, it.sku);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              const base = extractBaseSku(it.sku);
+                              if (base && (it.lookedUpBase !== base || it.lookup === 'idle')) {
+                                e.preventDefault();
+                                void lookupSku(it.key, it.sku);
+                              }
+                            }
+                          }}
+                          placeholder="C9234/L hoặc Cl3009/38"
                         />
                       </label>
                       <label className="block sm:col-span-3">
                         <span className={labelCls}>Tên sản phẩm *</span>
-                        <input
-                          className={inputCls}
-                          value={it.product_name}
-                          onChange={(e) => updateItem(it.key, { product_name: e.target.value })}
-                          placeholder="Tên sản phẩm"
-                        />
+                        <div className="flex items-center gap-1.5">
+                          {it.image.trim() ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src={resolveDisplayImageUrl(it.image.trim()) || it.image.trim()}
+                              alt=""
+                              className="h-7 w-7 shrink-0 rounded border border-gray-200 object-cover"
+                              referrerPolicy="no-referrer"
+                            />
+                          ) : null}
+                          <input
+                            className={inputCls}
+                            value={it.product_name}
+                            onChange={(e) => updateItem(it.key, { product_name: e.target.value })}
+                            placeholder="Tên sản phẩm"
+                          />
+                        </div>
                       </label>
                       <label className="block sm:col-span-2">
                         <span className={labelCls}>Màu</span>

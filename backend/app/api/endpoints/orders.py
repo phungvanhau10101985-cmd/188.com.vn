@@ -723,7 +723,12 @@ def admin_set_order_tags(
         db.rollback()
         status = 404 if "Không tìm thấy" in str(exc) else 400
         raise HTTPException(status_code=status, detail=str(exc)) from exc
-    return crud.order.get_order(db, order_id=order_id)
+    order = crud.order.get_order(db, order_id=order_id)
+    if order and order.external_source_id and order.external_ref:
+        from app.services import partner_fulfillment_export as partner_sync_svc
+
+        partner_sync_svc.enqueue_partner_fulfillment_push([order.id])
+    return order
 
 
 @router.patch("/admin/{order_id}/packing", response_model=schemas.AdminOrderResponse)
@@ -749,7 +754,12 @@ def admin_update_order_packing(
         db.rollback()
         status = 404 if "Không tìm thấy" in str(exc) else 400
         raise HTTPException(status_code=status, detail=str(exc)) from exc
-    return crud.order.get_order(db, order_id=order_id)
+    order = crud.order.get_order(db, order_id=order_id)
+    if order and order.external_source_id and order.external_ref:
+        from app.services import partner_fulfillment_export as partner_sync_svc
+
+        partner_sync_svc.enqueue_partner_fulfillment_push([order.id])
+    return order
 
 
 @router.post("/admin/purchase/dispatch-ems")
@@ -852,7 +862,13 @@ def admin_update_items_purchase(
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     order_ids = sorted({it.order_id for it in items})
-    return [crud.order.get_order(db, order_id=oid) for oid in order_ids]
+    orders_out = [crud.order.get_order(db, order_id=oid) for oid in order_ids]
+    ext_ids = [o.id for o in orders_out if o and o.external_source_id and o.external_ref]
+    if ext_ids:
+        from app.services import partner_fulfillment_export as partner_sync_svc
+
+        partner_sync_svc.enqueue_partner_fulfillment_push(ext_ids)
+    return orders_out
 
 
 @router.post("/admin/purchase/tracking-bulk")
@@ -869,6 +885,11 @@ def admin_purchase_tracking_bulk(
         raise HTTPException(status_code=400, detail="Không đọc được cặp «mã đơn TQ  mã VC» nào")
     out = purchase_flow.set_tracking_for_tq_orders(db, pairs)
     db.commit()
+    affected_ids = out.pop("affected_order_ids", [])
+    if affected_ids:
+        from app.services import partner_fulfillment_export as partner_sync_svc
+
+        partner_sync_svc.enqueue_partner_fulfillment_push(affected_ids)
     return {"pairs": len(pairs), **out}
 
 
@@ -902,6 +923,18 @@ def admin_purchase_receive(
     except purchase_flow.PurchaseFlowError as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        rec_order_ids = [
+            int(o["order_id"])
+            for o in (out.get("orders") or [])
+            if isinstance(o, dict) and o.get("order_id") is not None
+        ]
+        if rec_order_ids:
+            from app.services import partner_fulfillment_export as partner_sync_svc
+
+            partner_sync_svc.enqueue_partner_fulfillment_push(rec_order_ids)
+    except Exception:
+        pass
     return out
 
 
@@ -914,13 +947,10 @@ def admin_external_product_lookup(
     db: Session = Depends(get_db),
     current_admin: models.AdminUser = Depends(require_module_permission("orders")),
 ):
-    """Tra SP web theo mã đặt (C0156 hoặc C0156/XL/2) để điền sẵn tên, giá, link TQ. Không có → null."""
+    """Tra SP theo mã đặt trên 188.com.vn (vd C9234/XL/2) và gudo.vn (vd Cl3009/38). Không có → null."""
     from app.services import external_order as external_order_svc
 
-    product = external_order_svc.lookup_product_for_sku(db, sku)
-    if product is None:
-        return None
-    return external_order_svc.product_lookup_payload(product)
+    return external_order_svc.lookup_external_product(db, sku)
 
 
 # ---------- Nguồn đơn ngoài (cổng xuất đơn đã cọc, vd shop NanoAI) ----------
@@ -942,8 +972,16 @@ def admin_list_order_sources(
 ):
     from app.models.external_order_source import ExternalOrderSource
     from app.services import external_order_sync as sync_svc
+    from app.services import partner_fulfillment_export as partner_sync_svc
 
     rows = db.query(ExternalOrderSource).order_by(ExternalOrderSource.id.asc()).all()
+    mutated = False
+    for s in rows:
+        if not (s.outbound_token or "").strip():
+            partner_sync_svc.ensure_outbound_token(s)
+            mutated = True
+    if mutated:
+        db.commit()
     return {
         "items": [sync_svc.source_payload(s) for s in rows],
         "interval_seconds": sync_svc.sync_interval_seconds(),
@@ -972,6 +1010,7 @@ def admin_create_order_source(
     """Lưu link cổng xuất; kiểm tra link chạy được rồi đồng bộ lần đầu ngay."""
     from app.models.external_order_source import ExternalOrderSource
     from app.services import external_order_sync as sync_svc
+    from app.services import partner_fulfillment_export as partner_sync_svc
 
     try:
         url = sync_svc.validate_source_url(body.url)
@@ -987,6 +1026,7 @@ def admin_create_order_source(
         enabled=True,
         shop_name=probe.get("shop_name"),
     )
+    partner_sync_svc.ensure_outbound_token(src)
     db.add(src)
     db.commit()
     db.refresh(src)
@@ -1013,6 +1053,8 @@ def admin_update_order_source(
         src.name = body.name.strip()[:120] or src.name
     if body.enabled is not None:
         src.enabled = bool(body.enabled)
+    if body.outbound_enabled is not None:
+        src.outbound_enabled = bool(body.outbound_enabled)
     if body.url is not None and body.url.strip():
         try:
             url = sync_svc.validate_source_url(body.url)
@@ -1054,6 +1096,68 @@ def admin_sync_order_source(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     db.refresh(src)
     return {"source": sync_svc.source_payload(src), "stats": stats}
+
+
+@router.post("/admin/order-sources/{source_id}/outbound-rotate")
+def admin_rotate_order_source_outbound_token(
+    source_id: int,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Tạo mới link cổng API đơn đã gửi & trạng thái xử lý (link cũ hết hiệu lực ngay)."""
+    from app.services import external_order_sync as sync_svc
+    from app.services import partner_fulfillment_export as partner_sync_svc
+
+    src = _order_source_or_404(db, source_id)
+    partner_sync_svc.rotate_outbound_token(src)
+    db.commit()
+    db.refresh(src)
+    return sync_svc.source_payload(src)
+
+
+@router.post("/admin/order-sources/{source_id}/push-all")
+def admin_push_order_source_fulfillment(
+    source_id: int,
+    only_shipped: bool = Query(False, description="Chỉ đẩy các đơn đã gửi / giao / hoàn"),
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Đẩy ngay toàn bộ trạng thái đơn & vận đơn EMS của nguồn này sang NanoAI."""
+    from app.services import external_order_sync as sync_svc
+    from app.services import partner_fulfillment_export as partner_sync_svc
+
+    src = _order_source_or_404(db, source_id)
+    result = partner_sync_svc.push_all_source_orders(db, src, only_shipped=only_shipped)
+    db.refresh(src)
+    return {"source": sync_svc.source_payload(src), "result": result}
+
+
+@router.get("/partner-fulfillment/export/{token}")
+def partner_fulfillment_export_portal(
+    token: str,
+    response: Response,
+    updated_since: Optional[str] = Query(None, description="ISO-8601 UTC, chỉ lấy đơn cập nhật từ mốc này"),
+    only_shipped: bool = Query(False, description="Chỉ trả đơn đã gửi EMS / giao / hoàn"),
+    page: int = Query(1, ge=1, le=100_000),
+    limit: int = Query(100, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    """Cổng API xuất đơn đã gửi & trạng thái xử lý cho đối tác (contracts/partner-fulfillment-sync-v1.md)."""
+    from app.services import partner_fulfillment_export as partner_sync_svc
+
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Robots-Tag"] = "noindex"
+    try:
+        return partner_sync_svc.export_partner_fulfillment_page(
+            db,
+            token,
+            updated_since=updated_since,
+            only_shipped=only_shipped,
+            page=page,
+            limit=limit,
+        )
+    except partner_sync_svc.PartnerFulfillmentExportError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
 @router.post("/admin/external", response_model=schemas.AdminOrderResponse)
@@ -1949,6 +2053,10 @@ def admin_update_order(
                 f"Cập nhật trạng thái đơn {order.order_code}",
                 f"Đơn hàng của bạn đã được cập nhật trạng thái: {order.status}.",
             )
+    if order.external_source_id and order.external_ref:
+        from app.services import partner_fulfillment_export as partner_sync_svc
+
+        partner_sync_svc.enqueue_partner_fulfillment_push([order.id])
     return order
 
 @router.post("/admin/{order_id}/confirm-deposit", response_model=schemas.AdminOrderDepositConfirmOut)

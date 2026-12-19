@@ -295,3 +295,75 @@ def test_infer_platform_url_and_shop_lookup(db):
     assert i3.shop_name_chinese == "深圳市龙岗区服饰厂"
     assert i3.selected_size == "L"
     assert i3.product_sku_snapshot == "B9886/L/2"
+
+
+def test_gudo_sku_lookup_exact_match_and_order_creation(db, monkeypatch):
+    assert svc.is_gudo_sku_candidate("Cl3009") is True
+    assert svc.is_gudo_sku_candidate("cl3009/38/1") is True
+    assert svc.is_gudo_sku_candidate("Ci0870") is True
+    assert svc.is_gudo_sku_candidate("C9234") is False
+    assert svc.is_gudo_sku_candidate("B9886/L/2") is False
+    assert svc.is_gudo_sku_candidate("A690798493077/M/17") is False
+    assert svc.is_gudo_sku_candidate("T690798493077/L") is False
+
+    svc.clear_gudo_lookup_cache()
+    calls = []
+
+    def fake_fetch(base_url, sku):
+        calls.append((base_url, sku))
+        if sku == "CL3009":
+            return [
+                # Fuzzy mismatch must be ignored
+                {"sku": "Ck9999", "name": "Sai mã", "priceAmount": 100000},
+                {
+                    "sku": "Cl3009",
+                    "name": "Giày sneaker nữ đế dày Cl3009",
+                    "priceAmount": 1030000,
+                    "siteSale": {"displayPrice": 1030000},
+                    "imageUrl": "https://img.alicdn.com/cl3009.jpg",
+                    "productUrl": "https://detail.1688.com/offer/999061313074.html",
+                    "sourceShopNameChinese": None,
+                },
+            ]
+        return [{"sku": "Cp7648", "name": "Khác mã", "priceAmount": 500000}]
+
+    monkeypatch.setattr(svc, "_http_fetch_gudo_products", fake_fetch)
+
+    found = svc.lookup_external_product(db, "Cl3009/38")
+    assert found is not None
+    assert found["product_id"] is None
+    assert found["source_site"] == "gudo"
+    assert found["code"] == "Cl3009"
+    assert found["name"] == "Giày sneaker nữ đế dày Cl3009"
+    assert found["price"] == 1030000.0
+    assert found["image"] == "https://img.alicdn.com/cl3009.jpg"
+    assert found["source_url"] == "https://detail.1688.com/offer/999061313074.html"
+
+    # Non-matching Gudo SKU must return None (must not accept fuzzy Cp7648)
+    assert svc.lookup_external_product(db, "Zz9999/") is None
+
+    # 188-format SKU (1 letter + digits) must NOT hit Gudo HTTP lookup
+    before = len(calls)
+    assert svc.lookup_external_product(db, "C9234/") is None
+    assert len(calls) == before
+
+    # Creating external order with Gudo SKU fills name/price/url/image from Gudo fallback
+    order = svc.create_external_order(
+        db,
+        **_base_kwargs(
+            paid_amount=200000,
+            items=[{"sku": "Cl3009/38", "quantity": 1, "unit_price": 0}],
+        ),
+    )
+    db.commit()
+    item = order.items[0]
+    assert item.product_id is None
+    assert item.product_name == "Giày sneaker nữ đế dày Cl3009"
+    assert item.unit_price == Decimal("1030000.00")
+    assert item.product_image == "https://img.alicdn.com/cl3009.jpg"
+    assert item.source_url == "https://detail.1688.com/offer/999061313074.html"
+    assert item.source_platform == "1688"
+    assert item.selected_size == "38"
+    assert item.product_sku_snapshot == "CL3009/38"
+    assert order.total_amount == Decimal("1030000.00")
+    assert order.remaining_amount == Decimal("830000.00")

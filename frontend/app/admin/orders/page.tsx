@@ -121,7 +121,7 @@ const EMPTY_REVENUE_FILTER: RevenueFilterState = {
   date: '',
   dateFrom: '',
   dateTo: '',
-  year: String(new Date().getFullYear()),
+  year: todayIsoVn().slice(0, 4),
   month: '',
   preset: null,
 };
@@ -257,6 +257,7 @@ export default function AdminOrdersPage() {
   const [revenueError, setRevenueError] = useState<string | null>(null);
   const [openingDetail, setOpeningDetail] = useState(false);
   const fetchGen = useRef(0);
+  const revenueReqGen = useRef(0);
 
   const showToast = (type: 'ok' | 'err', msg: string) => {
     setToast({ type, msg });
@@ -314,6 +315,7 @@ export default function AdminOrdersPage() {
 
   const loadRevenueReport = useCallback(
     async (mode: RevenueReportMode = revenueMode, filter: RevenueFilterState = revenueFilter) => {
+      const seq = ++revenueReqGen.current;
       setRevenueLoading(true);
       setRevenueError(null);
       try {
@@ -324,14 +326,18 @@ export default function AdminOrdersPage() {
           } else if (filter.date) {
             data = await adminOrderAPI.getStats({ date: filter.date });
           } else {
-            setRevenueError('Chọn ngày hoặc bấm «Hôm nay».');
-            setRevenueLoading(false);
+            if (seq === revenueReqGen.current) {
+              setRevenueError('Chọn ngày hoặc bấm «Hôm nay».');
+              setRevenueLoading(false);
+            }
             return;
           }
         } else if (mode === 'week') {
           if (!filter.preset || (filter.preset !== 'this_week' && filter.preset !== 'last_week')) {
-            setRevenueError('Chọn «Tuần này» hoặc «Tuần trước».');
-            setRevenueLoading(false);
+            if (seq === revenueReqGen.current) {
+              setRevenueError('Chọn «Tuần này» hoặc «Tuần trước».');
+              setRevenueLoading(false);
+            }
             return;
           }
           data = await adminOrderAPI.getStats({ preset: filter.preset });
@@ -341,21 +347,27 @@ export default function AdminOrdersPage() {
           } else if (filter.month) {
             const range = monthInputToDateRange(filter.month);
             if (!range) {
-              setRevenueError('Tháng không hợp lệ.');
-              setRevenueLoading(false);
+              if (seq === revenueReqGen.current) {
+                setRevenueError('Tháng không hợp lệ.');
+                setRevenueLoading(false);
+              }
               return;
             }
             data = await adminOrderAPI.getStats({ date_from: range.from, date_to: range.to });
           } else {
-            setRevenueError('Chọn tháng hoặc bấm «Tháng này» / «Tháng trước».');
-            setRevenueLoading(false);
+            if (seq === revenueReqGen.current) {
+              setRevenueError('Chọn tháng hoặc bấm «Tháng này» / «Tháng trước».');
+              setRevenueLoading(false);
+            }
             return;
           }
         } else if (mode === 'year') {
           const y = Number(filter.year);
           if (!Number.isFinite(y) || y < 1970 || y > 2100) {
-            setRevenueError('Năm không hợp lệ.');
-            setRevenueLoading(false);
+            if (seq === revenueReqGen.current) {
+              setRevenueError('Năm không hợp lệ.');
+              setRevenueLoading(false);
+            }
             return;
           }
           data = await adminOrderAPI.getStats({ year: y });
@@ -363,18 +375,22 @@ export default function AdminOrdersPage() {
           const from = filter.dateFrom.trim();
           const to = (filter.dateTo || filter.dateFrom).trim();
           if (!from) {
-            setRevenueError('Chọn ít nhất ngày bắt đầu.');
-            setRevenueLoading(false);
+            if (seq === revenueReqGen.current) {
+              setRevenueError('Chọn ít nhất ngày bắt đầu.');
+              setRevenueLoading(false);
+            }
             return;
           }
           data = await adminOrderAPI.getStats({ date_from: from, date_to: to });
         }
+        if (seq !== revenueReqGen.current) return;
         setRevenueReport(data);
       } catch (e) {
+        if (seq !== revenueReqGen.current) return;
         setRevenueReport(null);
         setRevenueError(e instanceof Error ? e.message : 'Không tải được báo cáo doanh thu');
       } finally {
-        setRevenueLoading(false);
+        if (seq === revenueReqGen.current) setRevenueLoading(false);
       }
     },
     [revenueMode, revenueFilter],
@@ -655,6 +671,8 @@ export default function AdminOrdersPage() {
                     void loadRevenueReport('day', next);
                     return;
                   }
+                  revenueReqGen.current += 1;
+                  setRevenueLoading(false);
                   setRevenueFilter(EMPTY_REVENUE_FILTER);
                   setRevenueReport(null);
                 }}
@@ -932,11 +950,11 @@ export default function AdminOrdersPage() {
                     onClick={() => {
                       setActiveTab('all');
                       setStatusFilter('');
-                      setPaymentFilter('deposit_paid');
+                      setPaymentFilter('deposit_paid,paid');
                       setListPage(1);
                     }}
                     className="rounded-lg border border-blue-100 bg-blue-50/40 p-4 text-left hover:shadow-md transition-shadow"
-                    title="Lọc đơn đã đặt cọc"
+                    title="Lọc đơn đã đặt cọc (gồm cả cọc 100%)"
                   >
                     <p className="text-gray-500 text-sm">Số đơn đã cọc</p>
                     <p className="text-2xl font-bold text-blue-600">{revenueReport.deposited_orders ?? 0}</p>
@@ -958,7 +976,8 @@ export default function AdminOrdersPage() {
                 </div>
                 <DepositPercentStats report={revenueReport} />
                 <p className="text-sm text-gray-600 mt-3">
-                  Doanh thu và tổng đơn đã trừ đơn đã hủy:{' '}
+                  Tính theo ngày đặt cọc (đơn chưa cọc tính theo ngày đặt), cùng công thức với trang Chi phí và lợi nhuận:
+                  doanh thu là tiền hàng sau giảm giá (không gồm phí ship), không tính đơn đã hủy và đơn hoàn:{' '}
                   <span className="font-semibold text-gray-800">
                     {revenueReport.cancelled_orders} hủy · {revenueReport.returned_orders ?? 0} hoàn
                   </span>
@@ -1014,6 +1033,7 @@ export default function AdminOrdersPage() {
             >
               <option value="">TT thanh toán</option>
               <option value="pending">Chờ thanh toán</option>
+              <option value="deposit_paid,paid">Đã cọc / Đã TT</option>
               <option value="deposit_paid">Đã đặt cọc</option>
               <option value="paid">Đã thanh toán</option>
               <option value="failed">Thanh toán thất bại</option>
