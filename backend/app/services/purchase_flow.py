@@ -277,7 +277,7 @@ STAGE_DATE_BASIS: Dict[str, str] = {
     "all_orders": "confirmed",
     "awaiting_ship": "confirmed",
     "need_purchase": "confirmed",
-    "no_tq_order": "confirmed",
+    "no_tq_order": "purchased",
     "purchased": "purchased",
     "no_tracking": "purchased",
     "waiting_arrival": "purchased",

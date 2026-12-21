@@ -22,7 +22,7 @@ export const STAGE_DATE_BASIS: Record<PurchaseStage | 'all', string> = {
   all: 'confirmed',
   all_orders: 'confirmed',
   need_purchase: 'confirmed',
-  no_tq_order: 'confirmed',
+  no_tq_order: 'purchased',
   purchased: 'purchased',
   no_tracking: 'purchased',
   waiting_arrival: 'purchased',

@@ -124,6 +124,8 @@ def test_purchased_filter_uses_purchase_date_not_order_date(db):
     counts_today = pf.purchase_stage_counts(db, *today)
     counts_yday = pf.purchase_stage_counts(db, *yesterday)
     assert counts_today["purchased"] == 0 and counts_yday["purchased"] == 1
+    # Đã đặt nhưng chưa có mã đơn TQ → đếm theo ngày bấm «Đã đặt», khớp tab «Đã đặt»
+    assert counts_today["no_tq_order"] == 0 and counts_yday["no_tq_order"] == 1
     assert counts_today["awaiting_ship"] == 1  # vào hàng chờ (đã cọc) hôm nay
 
 
