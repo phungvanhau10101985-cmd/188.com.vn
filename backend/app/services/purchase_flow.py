@@ -38,11 +38,14 @@ PURCHASE_STAGES = (
     "out_of_stock",
     "returned",
 )
-DEFAULT_TAG_OPTIONS = ("Sửa COD", "Đã xác nhận", "Đang đóng hàng")
+DEFAULT_TAG_OPTIONS = ("Sửa COD", "Đã xác nhận", "Đang đóng hàng", "Chưa đủ thông tin")
 COD_EDITED_TAG_NAME = "Sửa COD"
 COD_EDITED_TAG_KEY = COD_EDITED_TAG_NAME.lower()
 PACKING_TAG_NAME = "Đang đóng hàng"
 PACKING_TAG_KEY = PACKING_TAG_NAME.lower()
+# Tự gắn khi đơn thiếu SĐT / địa chỉ nhận hàng (admin tạo đơn trước, bổ sung sau); tự gỡ khi đủ.
+INCOMPLETE_INFO_TAG_NAME = "Chưa đủ thông tin"
+INCOMPLETE_INFO_TAG_KEY = INCOMPLETE_INFO_TAG_NAME.lower()
 PROTECTED_TAG_KEYS = {t.lower() for t in DEFAULT_TAG_OPTIONS}
 # Giống shipping_operations._is_ems_return_pending_shop (bản SQL để lọc + phân trang)
 _EMS_RETURN_MARKERS = (
@@ -738,6 +741,34 @@ def tags_to_db(tags: Sequence[str]) -> Optional[str]:
 
 def tags_from_db(raw: Optional[str]) -> List[str]:
     return [t for t in str(raw or "").split(",") if t.strip()]
+
+
+def recipient_info_missing(
+    phone: Optional[str], address: Optional[str], name: Optional[str] = "x"
+) -> List[str]:
+    """Các thông tin nhận hàng còn thiếu (rỗng = đủ)."""
+    missing: List[str] = []
+    if not str(name or "").strip():
+        missing.append("tên người nhận")
+    if len(re.sub(r"\D", "", str(phone or ""))) < 9:
+        missing.append("SĐT")
+    if not str(address or "").strip():
+        missing.append("địa chỉ")
+    return missing
+
+
+def sync_incomplete_info_tag(order: Order) -> bool:
+    """Gắn tag «Chưa đủ thông tin» khi đơn thiếu tên / SĐT / địa chỉ; tự gỡ khi đã đủ. Trả True nếu đổi tag."""
+    missing = recipient_info_missing(order.customer_phone, order.customer_address, order.customer_name)
+    cur = tags_from_db(order.admin_tags)
+    has = any(t.strip().lower() == INCOMPLETE_INFO_TAG_KEY for t in cur)
+    if missing and not has:
+        order.admin_tags = tags_to_db([*cur, INCOMPLETE_INFO_TAG_NAME])
+        return True
+    if not missing and has:
+        order.admin_tags = tags_to_db([t for t in cur if t.strip().lower() != INCOMPLETE_INFO_TAG_KEY])
+        return True
+    return False
 
 
 def tag_filter_clause(tag: str):

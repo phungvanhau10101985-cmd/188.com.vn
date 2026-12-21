@@ -496,6 +496,10 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
       setError('Số tiền đã cọc lớn hơn tổng đơn.');
       return;
     }
+    if (phone.trim() && phone.replace(/\D/g, '').length < 9) {
+      setError('Số điện thoại không hợp lệ — để trống nếu khách chưa cho.');
+      return;
+    }
 
     const noteParts = [
       originDetail.trim() ? `Nguồn đơn: ${originDetail.trim()}` : '',
@@ -650,25 +654,29 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
                 />
               </label>
               <label className="block sm:col-span-2">
-                <span className={labelCls}>Số điện thoại *</span>
+                <span className={labelCls}>Số điện thoại</span>
                 <input
                   className={`${inputCls} font-mono`}
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
                   inputMode="tel"
-                  placeholder="0913284582"
-                  required
+                  placeholder="Chưa có thì để trống"
                 />
               </label>
               <label className="block sm:col-span-5">
-                <span className={labelCls}>Địa chỉ giao hàng *</span>
+                <span className={labelCls}>Địa chỉ giao hàng</span>
                 <input
                   className={inputCls}
                   value={address}
                   onChange={(e) => setAddress(e.target.value)}
-                  placeholder="Số nhà, đường, xã/phường, quận/huyện, tỉnh/TP"
-                  required
+                  placeholder="Số nhà, đường, xã/phường, tỉnh/TP — chưa có thì để trống"
                 />
+                {!phone.trim() || !address.trim() ? (
+                  <span className="mt-1 block text-[11px] font-medium text-amber-700">
+                    Thiếu {[!phone.trim() ? 'SĐT' : '', !address.trim() ? 'địa chỉ' : ''].filter(Boolean).join(' & ')} — vẫn tạo được
+                    đơn, tự gắn tag «Chưa đủ thông tin» (bổ sung sau bằng «Sửa đơn»).
+                  </span>
+                ) : null}
               </label>
               <label className="block sm:col-span-2">
                 <span className={labelCls}>Ghi chú khách</span>

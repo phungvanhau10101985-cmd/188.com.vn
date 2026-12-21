@@ -246,7 +246,7 @@ const STAGE_TABS: { key: StageTab; label: string; hint: string }[] = [
 const STAGE_DUPLICATE_TAGS = new Set(['đã mua', 'đã gửi', 'hết hàng']);
 
 /** Các tag cố định không được xoá (ẩn nút ×). */
-const LOCKED_TAGS = new Set(['sửa cod', 'đã xác nhận', 'đang đóng hàng']);
+const LOCKED_TAGS = new Set(['sửa cod', 'đã xác nhận', 'đang đóng hàng', 'chưa đủ thông tin']);
 
 /** Mục mặc định / tự động — chỉ dùng để lọc, không đánh số để gõ. */
 const AUTO_ONLY_STAGES = new Set<PurchaseStage>([
@@ -349,7 +349,7 @@ function tagPillPalette(tag: string): PillPalette {
       solid: '#d97706',
     };
   }
-  if (k === 'hết hàng') {
+  if (k === 'hết hàng' || k === 'chưa đủ thông tin') {
     return {
       idle: 'bg-red-100 text-red-800 ring-1 ring-red-200 hover:bg-red-200/70',
       solid: '#dc2626',

@@ -428,6 +428,25 @@ def dispatch_orders_to_ems(
     if incomplete_msgs:
         raise EmsDispatchError(" | ".join(incomplete_msgs))
 
+    # Chặn gửi EMS khi đơn chưa đủ thông tin nhận hàng (SĐT / địa chỉ) — trừ khi đã nhập trong modal gửi.
+    from app.services.purchase_flow import recipient_info_missing
+
+    missing_info_msgs: List[str] = []
+    for spec, p_orders in valid_parcels:
+        primary = p_orders[0]
+        missing = recipient_info_missing(
+            spec.get("phone") or primary.customer_phone,
+            spec.get("address") or primary.customer_address,
+            spec.get("recipient_name") or primary.customer_name,
+        )
+        if missing:
+            missing_info_msgs.append(
+                f"Đơn {primary.order_code} chưa đủ thông tin nhận hàng (thiếu {', '.join(missing)}) — "
+                "sửa đơn bổ sung trước khi gửi EMS"
+            )
+    if missing_info_msgs:
+        raise EmsDispatchError(" | ".join(missing_info_msgs))
+
     # Tính số thứ tự đợt gửi trong ngày (Đợt 1, Đợt 2...)
     prev_seq = (
         db.query(func.max(EmsShippingImportBatch.dispatch_seq))

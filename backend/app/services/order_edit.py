@@ -513,7 +513,8 @@ def edit_order(
         order.customer_name = name
     if "customer_phone" in payload and payload["customer_phone"] is not None:
         phone = re.sub(r"[^0-9+]", "", str(payload["customer_phone"]))
-        if len(re.sub(r"\D", "", phone)) < 9:
+        # Để trống = khách chưa cho SĐT (đơn tự gắn tag «Chưa đủ thông tin»)
+        if phone and len(re.sub(r"\D", "", phone)) < 9:
             raise OrderEditError("Số điện thoại người nhận không hợp lệ")
         order.customer_phone = phone[:20]
     if "customer_email" in payload and payload["customer_email"] is not None:
@@ -522,11 +523,9 @@ def edit_order(
             raise OrderEditError("Email không hợp lệ")
         order.customer_email = email
     if "customer_address" in payload and payload["customer_address"] is not None:
-        address = _clean(payload["customer_address"])
-        if not address:
-            raise OrderEditError("Thiếu địa chỉ nhận hàng")
+        address = _clean(payload["customer_address"]) or ""
         order.customer_address = address
-        order.shipping_address = address
+        order.shipping_address = address or None
     if "customer_note" in payload and payload["customer_note"] is not None:
         order.customer_note = _clean(payload["customer_note"])
 
@@ -568,6 +567,10 @@ def edit_order(
     changes = diff_snapshots(before, after)
     if not changes:
         raise OrderEditError("Không có thay đổi nào để lưu")
+
+    from app.services.purchase_flow import sync_incomplete_info_tag
+
+    sync_incomplete_info_tag(order)
 
     last_no = (
         db.query(func.coalesce(func.max(OrderRevision.revision_no), 0))

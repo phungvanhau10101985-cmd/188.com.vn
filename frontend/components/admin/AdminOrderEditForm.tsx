@@ -208,8 +208,9 @@ export default function AdminOrderEditForm({ order, onCancel, onSaved, notify }:
 
   const handleSave = async () => {
     if (!customerName.trim()) return notify('err', 'Nhập tên người nhận');
-    if (customerPhone.replace(/\D/g, '').length < 9) return notify('err', 'Số điện thoại người nhận không hợp lệ');
-    if (!customerAddress.trim()) return notify('err', 'Nhập địa chỉ nhận hàng');
+    if (customerPhone.trim() && customerPhone.replace(/\D/g, '').length < 9) {
+      return notify('err', 'Số điện thoại người nhận không hợp lệ — để trống nếu khách chưa cho');
+    }
     if (!rows.length) return notify('err', 'Đơn phải có ít nhất 1 sản phẩm');
     for (const [i, r] of rows.entries()) {
       if (!r.product_name.trim() && !r.sku.trim()) return notify('err', `Dòng ${i + 1}: nhập tên hoặc mã sản phẩm`);
@@ -276,22 +277,30 @@ export default function AdminOrderEditForm({ order, onCancel, onSaved, notify }:
             <input value={customerName} onChange={(e) => setCustomerName(e.target.value)} className={inputCls} />
           </label>
           <label className="block text-xs text-gray-600">
-            Số điện thoại người nhận *
+            Số điện thoại người nhận
             <input
               value={customerPhone}
               onChange={(e) => setCustomerPhone(e.target.value)}
               inputMode="tel"
+              placeholder="Chưa có thì để trống"
               className={inputCls}
             />
           </label>
           <label className="block text-xs text-gray-600 sm:col-span-2">
-            Địa chỉ nhận hàng *
+            Địa chỉ nhận hàng
             <textarea
               value={customerAddress}
               onChange={(e) => setCustomerAddress(e.target.value)}
               rows={2}
+              placeholder="Chưa có thì để trống"
               className={inputCls}
             />
+            {!customerPhone.trim() || !customerAddress.trim() ? (
+              <span className="mt-1 block text-[11px] font-medium text-amber-700">
+                Còn thiếu thông tin nhận hàng — đơn giữ tag «Chưa đủ thông tin» và chưa gửi EMS được; nhập đủ SĐT &amp;
+                địa chỉ thì tag tự gỡ.
+              </span>
+            ) : null}
           </label>
           <label className="block text-xs text-gray-600">
             Email

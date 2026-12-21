@@ -371,8 +371,8 @@ class ExternalOrderCreate(BaseModel):
     """Admin tạo đơn khách đặt qua Zalo / Facebook."""
     channel: str = Field(..., pattern="^(zalo|facebook|other)$")
     customer_name: str = Field(..., min_length=1, max_length=255)
-    customer_phone: str = Field(..., min_length=9, max_length=30)
-    customer_address: str = Field(..., min_length=1)
+    customer_phone: str = Field("", max_length=30, description="Có thể để trống nếu khách chưa cho — đơn tự gắn tag «Chưa đủ thông tin»")
+    customer_address: str = Field("", max_length=2000, description="Có thể để trống nếu khách chưa cho")
     customer_note: Optional[str] = None
     fulfillment_source: str = Field("china", pattern="^(china|vietnam)$")
     shipping_fee: Decimal = Field(Decimal("0"), ge=0)

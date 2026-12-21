@@ -334,10 +334,9 @@ def create_external_order(
     address = (customer_address or "").strip()
     if not name:
         raise ExternalOrderError("Thiếu tên khách")
-    if len(re.sub(r"\D", "", phone)) < 9:
+    # Khách chưa cho SĐT / địa chỉ vẫn tạo được đơn → tự gắn tag «Chưa đủ thông tin».
+    if phone and len(re.sub(r"\D", "", phone)) < 9:
         raise ExternalOrderError("Số điện thoại không hợp lệ")
-    if not address:
-        raise ExternalOrderError("Thiếu địa chỉ giao hàng")
     if not items:
         raise ExternalOrderError("Đơn phải có ít nhất 1 sản phẩm")
     source = (fulfillment_source or "china").strip().lower()
@@ -501,6 +500,9 @@ def create_external_order(
     if created_at is not None:
         order_kwargs["created_at"] = created_at
     order = Order(**order_kwargs)
+    from app.services.purchase_flow import sync_incomplete_info_tag
+
+    sync_incomplete_info_tag(order)
     db.add(order)
     db.flush()
     for ln in lines:

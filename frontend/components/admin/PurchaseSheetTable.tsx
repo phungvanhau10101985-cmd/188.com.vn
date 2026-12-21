@@ -1486,7 +1486,7 @@ export function tagColorClass(tag: string): string {
   const k = tag.trim().toLowerCase();
   if (k === 'đã mua') return 'bg-blue-100 text-blue-800';
   if (k === 'đã gửi') return 'bg-green-100 text-green-800';
-  if (k === 'hết hàng') return 'bg-red-100 text-red-700';
+  if (k === 'hết hàng' || k === 'chưa đủ thông tin') return 'bg-red-100 text-red-700';
   if (k === 'sửa cod') return 'bg-amber-100 text-amber-800';
   return 'bg-violet-100 text-violet-800';
 }
@@ -1495,7 +1495,7 @@ function tagNumColorClass(tag: string): string {
   const k = tag.trim().toLowerCase();
   if (k === 'đã mua') return 'bg-blue-600 text-white';
   if (k === 'đã gửi') return 'bg-green-600 text-white';
-  if (k === 'hết hàng') return 'bg-red-600 text-white';
+  if (k === 'hết hàng' || k === 'chưa đủ thông tin') return 'bg-red-600 text-white';
   if (k === 'sửa cod') return 'bg-amber-600 text-white';
   return 'bg-violet-600 text-white';
 }
