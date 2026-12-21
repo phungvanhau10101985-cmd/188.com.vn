@@ -18,6 +18,12 @@ import {
   type PurchaseGoogleSheetSyncStatus,
   type PurchaseStage,
 } from '@/lib/admin-api';
+import {
+  DATE_BASIS_LABELS,
+  dateBasisForFilterKey,
+  dateBasisLabel,
+  type DateBasisFilter,
+} from '@/lib/purchase-date-basis';
 
 const DEFAULT_PURCHASE_SHEET_URL =
   'https://docs.google.com/spreadsheets/d/1oO9uvoKKrD1jzvfCg9ZxxnoJT843lJ0oZM75077nQOI/edit?gid=1240407427#gid=1240407427';
@@ -31,7 +37,7 @@ const DATE_FILTER_OPTIONS: { key: OrderDateFilterMode; label: string; title: str
   { key: 'week', label: 'Tuần', title: 'Chọn tuần cụ thể (Thứ 2 – Chủ nhật)' },
   { key: 'month', label: 'Tháng', title: 'Chọn tháng cụ thể' },
   { key: 'range', label: 'Khoảng ngày', title: 'Chọn khoảng ngày tuỳ chỉnh' },
-  { key: 'all', label: 'Tất cả', title: 'Không giới hạn ngày tạo đơn' },
+  { key: 'all', label: 'Tất cả', title: 'Không giới hạn ngày' },
 ];
 
 const WEEKDAY_SHORT = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
@@ -395,10 +401,14 @@ export default function UnshippedReceivablePage() {
   const [detailOrder, setDetailOrder] = useState<AdminOrder | null>(null);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
   const [selectedStages, setSelectedStages] = useState<PurchaseStage[]>([]);
-  const [stageCounts, setStageCounts] = useState<Record<PurchaseStage, number> | null>(null);
+  const [stageCounts, setStageCounts] = useState<Record<PurchaseStage | 'awaiting_ship', number> | null>(null);
   const [externalOpen, setExternalOpen] = useState(false);
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  /** Mục (giai đoạn / tag) bấm chọn sau cùng — mặc định lọc ngày theo mốc của mục này. */
+  const [lastFilterKey, setLastFilterKey] = useState<string | null>(null);
+  /** Admin tự đổi «Ngày theo» (null = tự động theo mục bấm sau cùng). */
+  const [dateBasisOverride, setDateBasisOverride] = useState<string | null>(null);
   const [shopFilter, setShopFilter] = useState<string | null>(null);
   const [tagUsage, setTagUsage] = useState<OrderTagUsage[]>([]);
   const [newTag, setNewTag] = useState('');
@@ -455,12 +465,42 @@ export default function UnshippedReceivablePage() {
   );
   const dateFromParam = dateBounds ? `${dateBounds.fromYmd}T00:00:00+07:00` : undefined;
   const dateToParam = dateBounds ? `${dateBounds.toYmd}T23:59:59+07:00` : undefined;
+
+  // Lọc ngày theo dữ liệu admin nhập: mặc định theo mục bấm sau cùng, có thể đổi ở ô «Ngày theo».
+  const selectedFilterKeys = [
+    ...selectedStages.map((s) => `stage:${s}`),
+    ...selectedTags.map((t) => `tag:${t}`),
+  ];
+  const effectiveLastKey =
+    (lastFilterKey && selectedFilterKeys.find((k) => k.toLowerCase() === lastFilterKey.toLowerCase())) ||
+    selectedFilterKeys[selectedFilterKeys.length - 1] ||
+    null;
+  const autoDateBasis = dateBasisForFilterKey(effectiveLastKey || 'stage:all');
+  const dateBasisOptions = Array.from(
+    new Set([autoDateBasis, ...selectedFilterKeys.map(dateBasisForFilterKey), ...Object.keys(DATE_BASIS_LABELS)]),
+  );
+  const dateBasis =
+    dateBasisOverride && dateBasisOptions.includes(dateBasisOverride) ? dateBasisOverride : autoDateBasis;
+  const activeDateFilter: DateBasisFilter | null = dateBounds
+    ? {
+        basis: dateBasis,
+        fromMs: Date.parse(`${dateBounds.fromYmd}T00:00:00+07:00`),
+        toMs: Date.parse(`${dateBounds.toYmd}T23:59:59.999+07:00`),
+      }
+    : null;
+  const noteFilterClicked = (key: string, selecting: boolean) => {
+    setDateBasisOverride(null);
+    if (selecting) setLastFilterKey(key);
+  };
   const recentDayOptions = getRecentDayOptions(14);
   const recentWeekOptions = getRecentWeekOptions(12);
   const recentMonthOptions = getRecentMonthOptions(12);
 
   const visibleTags = tagUsage.filter(
-    (t) => t.count > 0 || !STAGE_DUPLICATE_TAGS.has(t.tag.trim().toLowerCase()),
+    (t) =>
+      t.count > 0 ||
+      !STAGE_DUPLICATE_TAGS.has(t.tag.trim().toLowerCase()) ||
+      selectedTags.some((x) => x.toLowerCase() === t.tag.toLowerCase()),
   );
 
   // Chỉ đánh số cho các mục thao tác được (bỏ «Tất cả chưa gửi» và các mục tự động như «Chưa có mã VC», «Chờ hàng về»).
@@ -492,10 +532,10 @@ export default function UnshippedReceivablePage() {
 
   const refreshTags = useCallback(() => {
     adminOrderAPI
-      .getOrderTags()
+      .getOrderTags({ date_from: dateFromParam, date_to: dateToParam })
       .then(setTagUsage)
       .catch(() => undefined);
-  }, []);
+  }, [dateFromParam, dateToParam]);
 
   const refreshDispatchBatches = useCallback((preferDate?: string, preferBatchId?: number) => {
     adminOrderAPI
@@ -525,10 +565,10 @@ export default function UnshippedReceivablePage() {
 
   const refreshCounts = useCallback(() => {
     adminOrderAPI
-      .getPurchaseCounts()
+      .getPurchaseCounts({ date_from: dateFromParam, date_to: dateToParam })
       .then(setStageCounts)
       .catch(() => undefined);
-  }, []);
+  }, [dateFromParam, dateToParam]);
 
   const refreshSheetSyncStatus = useCallback(() => {
     adminOrderAPI
@@ -538,11 +578,15 @@ export default function UnshippedReceivablePage() {
   }, []);
 
   useEffect(() => {
-    refreshCounts();
-    refreshTags();
     refreshDispatchBatches();
     refreshSheetSyncStatus();
-  }, [refreshCounts, refreshTags, refreshDispatchBatches, refreshSheetSyncStatus]);
+  }, [refreshDispatchBatches, refreshSheetSyncStatus]);
+
+  // Số đếm trên các mục / tag đếm theo khoảng ngày đang chọn (theo ngày admin nhập của từng mục).
+  useEffect(() => {
+    refreshCounts();
+    refreshTags();
+  }, [refreshCounts, refreshTags]);
 
   const notify = (type: 'ok' | 'err', msg: string) => {
     if (toastTimerRef.current !== null) {
@@ -571,6 +615,7 @@ export default function UnshippedReceivablePage() {
         include_external_synced: true,
         date_from: dateFromParam,
         date_to: dateToParam,
+        date_basis: dateBasis,
         q: appliedSearch || undefined,
         skip: (page - 1) * PAGE_SIZE,
         limit: PAGE_SIZE,
@@ -601,7 +646,7 @@ export default function UnshippedReceivablePage() {
         setRefreshing(false);
       }
     }
-  }, [appliedSearch, dateFromParam, dateToParam, hasAnyFilter, page, selectedStages, selectedTags, shopFilter]);
+  }, [appliedSearch, dateBasis, dateFromParam, dateToParam, hasAnyFilter, page, selectedStages, selectedTags, shopFilter]);
 
   const handleSyncGoogleSheet = async () => {
     setSyncingSheet(true);
@@ -664,6 +709,7 @@ export default function UnshippedReceivablePage() {
             : { preset: 'awaiting_ship' as const }),
           date_from: dateFromParam,
           date_to: dateToParam,
+          date_basis: dateBasis,
           q: appliedSearch || undefined,
         });
       } else if (exportTarget === 'preset:awaiting_ship') {
@@ -1010,7 +1056,7 @@ export default function UnshippedReceivablePage() {
       <div className="flex flex-wrap items-center gap-1.5" role="toolbar" aria-label="Lọc trạng thái và tag đơn">
         {STAGE_TABS.map((t) => {
           const count =
-            t.key === 'all' ? receivable?.order_count : stageCounts?.[t.key as PurchaseStage];
+            t.key === 'all' ? stageCounts?.awaiting_ship ?? receivable?.order_count : stageCounts?.[t.key as PurchaseStage];
           const selected =
             t.key === 'all' ? !hasAnyFilter : selectedStages.includes(t.key as PurchaseStage);
           const code = t.key === 'all' ? null : stageCodeByKey.get(t.key) ?? null;
@@ -1025,10 +1071,14 @@ export default function UnshippedReceivablePage() {
                   setSelectedStages([]);
                   setSelectedTags([]);
                   setShopFilter(null);
+                  setLastFilterKey(null);
+                  setDateBasisOverride(null);
                 } else if (t.key === 'all_orders') {
+                  noteFilterClicked('stage:all_orders', !selectedStages.includes('all_orders'));
                   setSelectedStages((prev) => (prev.includes('all_orders') ? [] : ['all_orders']));
                 } else {
                   const key = t.key as PurchaseStage;
+                  noteFilterClicked(`stage:${key}`, !selectedStages.includes(key));
                   setSelectedStages((prev) => {
                     const clean: PurchaseStage[] = prev.filter((x) => x !== 'all_orders');
                     return clean.includes(key) ? clean.filter((x) => x !== key) : [...clean, key];
@@ -1084,6 +1134,7 @@ export default function UnshippedReceivablePage() {
                 aria-pressed={selected}
                 onClick={() => {
                   setConfirmDeleteTagId(null);
+                  noteFilterClicked(`tag:${t.tag}`, !selected);
                   setSelectedTags((prev) =>
                     selected
                       ? prev.filter((x) => x.toLowerCase() !== t.tag.toLowerCase())
@@ -1702,6 +1753,32 @@ export default function UnshippedReceivablePage() {
               ) : null}
             </div>
 
+            {/* Mốc ngày: lọc theo ngày admin nhập dữ liệu (không theo ngày khách đặt) */}
+            {dateBounds ? (
+              <label
+                className="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2 py-0.5 text-xs text-gray-600"
+                title="Bảng này lọc theo ngày admin nhập dữ liệu. Mặc định theo mục/tag bấm chọn sau cùng — có thể đổi tại đây."
+              >
+                <span className="whitespace-nowrap">Ngày theo:</span>
+                <select
+                  value={dateBasis}
+                  onChange={(e) => {
+                    setDateBasisOverride(e.target.value === autoDateBasis ? null : e.target.value);
+                    setPage(1);
+                  }}
+                  className="max-w-[15rem] bg-transparent py-0.5 text-xs font-semibold text-[#ea580c] focus:outline-none"
+                  aria-label="Lọc ngày theo mốc"
+                >
+                  {dateBasisOptions.map((b) => (
+                    <option key={b} value={b}>
+                      {dateBasisLabel(b)}
+                      {b === autoDateBasis ? ' (tự động)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+
             {/* Tóm tắt tiền cần thu chưa gửi dạng gọn */}
             <span
               className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs text-amber-950"
@@ -1922,6 +1999,7 @@ export default function UnshippedReceivablePage() {
               activeStages={selectedStages}
               activeTags={selectedTags}
               activeShopFilter={shopFilter}
+              activeDateFilter={activeDateFilter}
               searchQuery={trimmedSearch || appliedSearch}
               onFilterShop={(shopName) => {
                 setShopFilter((cur) => (cur?.toLowerCase() === shopName.toLowerCase() ? null : shopName));

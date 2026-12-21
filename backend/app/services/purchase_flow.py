@@ -15,11 +15,11 @@ Một dòng «đã mua» khi đã đánh dấu đã mua (purchased_at) hoặc đ
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence
 
-from sqlalchemy import and_, exists, func, or_
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.models.order import Order, OrderItem, OrderStatus
@@ -255,11 +255,174 @@ def purchase_stage_clause(stage: str):
     raise PurchaseFlowError(f"Giai đoạn không hợp lệ: {stage}")
 
 
-def purchase_stage_counts(db: Session) -> Dict[str, int]:
-    return {
-        st: int(db.query(func.count(Order.id)).filter(purchase_stage_clause(st)).scalar() or 0)
-        for st in PURCHASE_STAGES
-    }
+# ---------- Lọc ngày theo dữ liệu admin nhập (không theo ngày khách đặt) ----------
+
+_VN_TZ = timezone(timedelta(hours=7))
+
+DATE_BASIS_LABELS: Dict[str, str] = {
+    "confirmed": "Ngày vào hàng chờ (xác nhận cọc / đơn)",
+    "purchased": "Ngày bấm «Đã đặt»",
+    "tq_order": "Ngày nhập mã đơn TQ",
+    "tq_tracking": "Ngày nhập mã VC TQ",
+    "received_full": "Ngày hàng về đủ",
+    "shipped": "Ngày gửi EMS",
+    "out_of_stock": "Ngày báo hết hàng",
+    "returned": "Ngày xác nhận hoàn",
+}
+# Mốc ngày mặc định của từng mục giai đoạn.
+STAGE_DATE_BASIS: Dict[str, str] = {
+    "all_orders": "confirmed",
+    "awaiting_ship": "confirmed",
+    "need_purchase": "confirmed",
+    "no_tq_order": "confirmed",
+    "purchased": "purchased",
+    "no_tracking": "purchased",
+    "waiting_arrival": "purchased",
+    "has_tq_order": "tq_order",
+    "has_tracking": "tq_tracking",
+    "ready_to_ship": "received_full",
+    "shipped": "shipped",
+    "out_of_stock": "out_of_stock",
+    "returned": "returned",
+}
+# Mốc theo từng dòng sản phẩm → chỉ hiện/xuất các SP có thao tác trong khoảng ngày.
+ITEM_DATE_BASIS_COLUMNS: Dict[str, str] = {
+    "purchased": "purchased_at",
+    "tq_order": "tq_order_at",
+    "tq_tracking": "tq_tracking_at",
+    "out_of_stock": "out_of_stock_at",
+}
+TAG_BASIS_PREFIX = "tag:"
+
+
+def _aware(value: Optional[datetime]) -> Optional[datetime]:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=_VN_TZ)
+    return value
+
+
+def _between(col, start: Optional[datetime], end: Optional[datetime]):
+    conds = []
+    if start is not None:
+        conds.append(col >= start)
+    if end is not None:
+        conds.append(col <= end)
+    return and_(col.isnot(None), *conds)
+
+
+def _stamp_between(col, start: Optional[datetime], end: Optional[datetime]):
+    from app.models.order import TAG_STAMP_FORMAT
+
+    conds = [col.isnot(None)]
+    if start is not None:
+        conds.append(col >= start.astimezone(timezone.utc).strftime(TAG_STAMP_FORMAT))
+    if end is not None:
+        conds.append(col <= end.astimezone(timezone.utc).strftime(TAG_STAMP_FORMAT))
+    return and_(*conds)
+
+
+def validate_date_basis(basis: Optional[str]) -> Optional[str]:
+    b = (basis or "").strip()
+    if not b:
+        return None
+    if b.lower().startswith(TAG_BASIS_PREFIX):
+        tag = normalize_tags([b[len(TAG_BASIS_PREFIX):]])
+        if not tag:
+            raise PurchaseFlowError("Mốc ngày theo tag không hợp lệ")
+        return f"{TAG_BASIS_PREFIX}{tag[0]}"
+    if b not in DATE_BASIS_LABELS:
+        raise PurchaseFlowError(f"Mốc ngày lọc không hợp lệ: {b}")
+    return b
+
+
+def date_basis_clause(basis: str, date_from: Optional[datetime], date_to: Optional[datetime]):
+    """Điều kiện «admin đã làm thao tác X trong khoảng ngày» cho mốc `basis`."""
+    from app.models.order import tag_stamp_key
+    from app.models.order_shipment import EmsShippingRecord
+
+    b = validate_date_basis(basis)
+    start, end = _aware(date_from), _aware(date_to)
+    if b is None:
+        return _between(Order.created_at, start, end)
+    if b.startswith(TAG_BASIS_PREFIX):
+        tag = b[len(TAG_BASIS_PREFIX):]
+        key = tag_stamp_key(tag)
+        clause = _stamp_between(Order.admin_tag_stamps[key].as_string(), start, end)
+        if key == COD_EDITED_TAG_KEY:
+            clause = or_(
+                clause,
+                exists().where(_ems_link_condition(), _between(EmsShippingRecord.cod_edited_at, start, end)),
+            )
+        elif key == PACKING_TAG_KEY:
+            clause = or_(
+                clause,
+                exists().where(OrderItem.order_id == Order.id, _between(OrderItem.packing_at, start, end)),
+            )
+        return clause
+    if b == "confirmed":
+        return _between(func.coalesce(Order.deposit_paid_at, Order.confirmed_at, Order.created_at), start, end)
+    if b in ITEM_DATE_BASIS_COLUMNS:
+        col = getattr(OrderItem, ITEM_DATE_BASIS_COLUMNS[b])
+        return exists().where(OrderItem.order_id == Order.id, _between(col, start, end))
+    if b == "received_full":
+        last_received = (
+            select(func.max(OrderItem.received_at))
+            .where(OrderItem.order_id == Order.id, _item_active_clause())
+            .correlate(Order)
+            .scalar_subquery()
+        )
+        return _between(last_received, start, end)
+    if b == "shipped":
+        return _between(Order.shipped_at, start, end)
+    if b == "returned":
+        return or_(
+            _between(Order.returned_at, start, end),
+            exists().where(
+                EmsShippingRecord.order_id == Order.id,
+                _between(EmsShippingRecord.shop_return_received_at, start, end),
+            ),
+        )
+    raise PurchaseFlowError(f"Mốc ngày lọc không hợp lệ: {b}")
+
+
+def item_matches_date_basis(
+    it: OrderItem, basis: Optional[str], date_from: Optional[datetime], date_to: Optional[datetime]
+) -> bool:
+    col = ITEM_DATE_BASIS_COLUMNS.get((basis or "").strip())
+    if not col or (date_from is None and date_to is None):
+        return True
+    val = _aware(getattr(it, col, None))
+    if val is None:
+        return False
+    start, end = _aware(date_from), _aware(date_to)
+    if start is not None and val < start:
+        return False
+    if end is not None and val > end:
+        return False
+    return True
+
+
+def purchase_stage_counts(
+    db: Session,
+    date_from: Optional[datetime] = None,
+    date_to: Optional[datetime] = None,
+) -> Dict[str, int]:
+    """Số đơn từng mục; có khoảng ngày thì mỗi mục đếm theo mốc ngày admin nhập của mục đó."""
+    from app.crud.order import awaiting_ship_clause
+
+    has_range = date_from is not None or date_to is not None
+
+    def _count(stage: str, clause) -> int:
+        q = db.query(func.count(Order.id)).filter(clause)
+        if has_range:
+            q = q.filter(date_basis_clause(STAGE_DATE_BASIS[stage], date_from, date_to))
+        return int(q.scalar() or 0)
+
+    out = {st: _count(st, purchase_stage_clause(st)) for st in PURCHASE_STAGES}
+    out["awaiting_ship"] = _count("awaiting_ship", awaiting_ship_clause())
+    return out
 
 
 def item_is_active(item: OrderItem) -> bool:
@@ -623,7 +786,11 @@ def _tag_counts(db: Session) -> Dict[str, int]:
     return counts
 
 
-def list_tag_options(db: Session) -> List[Dict[str, Any]]:
+def list_tag_options(
+    db: Session,
+    date_from: Optional[datetime] = None,
+    date_to: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
     """Tag có sẵn (luôn đảm bảo có bộ mặc định Sửa COD / Đã xác nhận / Đang đóng hàng) + số đơn đang gắn."""
     from app.models.order_tag_option import OrderTagOption
 
@@ -651,6 +818,18 @@ def list_tag_options(db: Session) -> List[Dict[str, Any]]:
         .all()
     )
     counts = _tag_counts(db)
+    if date_from is not None or date_to is not None:
+        counts = {}
+        for r in rows:
+            clause = tag_filter_clause(r.name)
+            if clause is None:
+                continue
+            counts[r.name.lower()] = int(
+                db.query(func.count(Order.id))
+                .filter(clause, date_basis_clause(f"{TAG_BASIS_PREFIX}{r.name}", date_from, date_to))
+                .scalar()
+                or 0
+            )
     return [
         {
             "id": r.id,
@@ -794,10 +973,16 @@ def _filter_export_items_for_order(
     purchase_stage: Optional[str] = None,
     tag: Optional[str] = None,
     shop_name_chinese: Optional[str] = None,
+    date_basis: Optional[str] = None,
+    date_from: Optional[datetime] = None,
+    date_to: Optional[datetime] = None,
 ) -> List[OrderItem]:
     all_items = list(order.items or [])
     if not all_items:
         return []
+    date_item_filter = bool(
+        (date_basis or "").strip() in ITEM_DATE_BASIS_COLUMNS and (date_from is not None or date_to is not None)
+    )
     stages = [
         s.strip().lower()
         for s in str(purchase_stage or "").split(",")
@@ -808,10 +993,12 @@ def _filter_export_items_for_order(
         getattr(x, "packing_at", None) is not None for x in all_items
     )
     shop_key = (shop_name_chinese or "").strip().lower()
-    if not stages and not filter_packing and not shop_key:
+    if not stages and not filter_packing and not shop_key and not date_item_filter:
         return all_items
 
     matched = all_items
+    if date_item_filter:
+        matched = [it for it in matched if item_matches_date_basis(it, date_basis, date_from, date_to)]
     if stages:
         strict = [it for it in matched if all(_export_item_matches_stage(it, st) for st in stages)]
         matched = (
@@ -845,6 +1032,9 @@ def export_purchase_orders_excel(
     purchase_stage: Optional[str] = None,
     tag: Optional[str] = None,
     shop_name_chinese: Optional[str] = None,
+    date_basis: Optional[str] = None,
+    date_from: Optional[datetime] = None,
+    date_to: Optional[datetime] = None,
 ) -> bytes:
     """Xuất danh sách đơn đặt & gửi ra file Excel (.xlsx), mỗi dòng 1 sản phẩm."""
     from io import BytesIO
@@ -901,6 +1091,10 @@ def export_purchase_orders_excel(
         )
         or (shop_name_chinese or "").strip()
         or PACKING_TAG_KEY in {t.strip().lower() for t in str(tag or "").split(",") if t.strip()}
+        or (
+            (date_basis or "").strip() in ITEM_DATE_BASIS_COLUMNS
+            and (date_from is not None or date_to is not None)
+        )
     )
 
     row_num = 1
@@ -911,6 +1105,9 @@ def export_purchase_orders_excel(
             purchase_stage=purchase_stage,
             tag=tag,
             shop_name_chinese=shop_name_chinese,
+            date_basis=date_basis,
+            date_from=date_from,
+            date_to=date_to,
         )
         if has_item_filter and order.items and not items:
             continue

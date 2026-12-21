@@ -309,6 +309,7 @@ def _admin_orders_filtered_query(
     tag: Optional[str] = None,
     shop_name_chinese: Optional[str] = None,
     include_external_synced: bool = False,
+    date_basis: Optional[str] = None,
 ):
     """Query đơn admin sau bộ lọc (chưa order/limit)."""
     query = db.query(Order)
@@ -406,11 +407,17 @@ def _admin_orders_filtered_query(
         query = query.filter(awaiting_ship_clause())
         query = _filter_by_deposit_preset(query, deposit_preset)
 
-    if date_from:
-        query = query.filter(Order.created_at >= _aware_vn(date_from))
+    if (date_basis or "").strip() and (date_from or date_to):
+        # Quản lý đơn đặt & gửi: lọc theo ngày admin nhập dữ liệu (đã đặt, mã VC, gắn tag…)
+        from app.services.purchase_flow import date_basis_clause
 
-    if date_to:
-        query = query.filter(Order.created_at <= _aware_vn(date_to))
+        query = query.filter(date_basis_clause(date_basis, date_from, date_to))
+    else:
+        if date_from:
+            query = query.filter(Order.created_at >= _aware_vn(date_from))
+
+        if date_to:
+            query = query.filter(Order.created_at <= _aware_vn(date_to))
 
     term = (q or "").strip()
     if term:
@@ -659,6 +666,7 @@ def get_orders_admin_paginated(
     tag: Optional[str] = None,
     shop_name_chinese: Optional[str] = None,
     include_external_synced: bool = False,
+    date_basis: Optional[str] = None,
 ) -> tuple[List[Order], int]:
     """Admin: danh sách đơn + tổng sau lọc (phân trang)."""
     query = _admin_orders_filtered_query(
@@ -679,6 +687,7 @@ def get_orders_admin_paginated(
         tag=tag,
         shop_name_chinese=shop_name_chinese,
         include_external_synced=include_external_synced,
+        date_basis=date_basis,
     )
     filtered_total = query.count()
     stage_list = [s.strip() for s in str(purchase_stage or "").split(",") if s.strip()]

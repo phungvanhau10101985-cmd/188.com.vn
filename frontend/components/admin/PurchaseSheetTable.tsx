@@ -3,6 +3,7 @@
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { adminOrderAPI, type AdminOrder, type AdminOrderItem, type PurchaseStage } from '@/lib/admin-api';
 import { resolveDisplayImageUrl } from '@/lib/cdn-url';
+import { isItemLevelDateBasis, itemMatchesDateBasis, type DateBasisFilter } from '@/lib/purchase-date-basis';
 
 export type QuickStatusCode =
   | { code: number; kind: 'stage'; stage: PurchaseStage; label: string }
@@ -25,6 +26,8 @@ type Props = {
   activeTags?: string[];
   /** Tên shop TQ đang lọc (nếu có). */
   activeShopFilter?: string | null;
+  /** Lọc ngày theo dữ liệu admin nhập: mốc theo từng SP (đã đặt, mã đơn TQ, mã VC, hết hàng) thì ẩn SP ngoài khoảng ngày. */
+  activeDateFilter?: DateBasisFilter | null;
   /** Từ khóa đang tìm (dùng highlight ô Mã VC TQ / Mã đơn TQ khớp). */
   searchQuery?: string;
   /** Bấm kính lúp cạnh tên shop TQ để lọc toàn bộ đơn của shop đó. */
@@ -247,6 +250,7 @@ function selectVisibleOrderItems(
   activeStages?: PurchaseStage[],
   activeTags?: string[],
   activeShopFilter?: string | null,
+  activeDateFilter?: DateBasisFilter | null,
 ): { items: AdminOrderItem[]; filtered: boolean } {
   const allItems = order.items || [];
   if (allItems.length === 0) return { items: [], filtered: false };
@@ -256,12 +260,16 @@ function selectVisibleOrderItems(
     (activeTags || []).some((t) => t.trim().toLowerCase() === PACKING_TAG_KEY) &&
     allItems.some((x) => Boolean(x.packing_at));
   const shopKey = (activeShopFilter || '').trim().toLowerCase();
-  const hasItemFilter = itemStages.length > 0 || filterPacking || Boolean(shopKey);
+  const filterDate = !!activeDateFilter && isItemLevelDateBasis(activeDateFilter.basis);
+  const hasItemFilter = itemStages.length > 0 || filterPacking || Boolean(shopKey) || filterDate;
   if (!hasItemFilter) {
     return { items: allItems, filtered: false };
   }
 
   let matched = allItems;
+  if (filterDate && activeDateFilter) {
+    matched = matched.filter((it) => itemMatchesDateBasis(it, activeDateFilter));
+  }
   if (itemStages.length > 0) {
     const strict = matched.filter((it) => itemStages.every((st) => itemMatchesStage(it, st)));
     matched =
@@ -304,6 +312,7 @@ export default function PurchaseSheetTable({
   activeStages,
   activeTags,
   activeShopFilter,
+  activeDateFilter,
   searchQuery,
   onFilterShop,
   selectedOrderIds,
@@ -768,6 +777,7 @@ export default function PurchaseSheetTable({
         activeStages,
         activeTags,
         activeShopFilter,
+        activeDateFilter,
       );
       return { order, items, filtered };
     })

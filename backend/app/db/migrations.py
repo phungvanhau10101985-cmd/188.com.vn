@@ -25,6 +25,7 @@ from app.models.order import (
     PaymentStatus,
     Payment,
     OrderStatusOverride,
+    OrderRevision,
 )
 from app.models.product_question import ProductQuestion, ProductQuestionUsefulVote
 from app.models.product_review import ProductReview, ProductReviewUsefulVote
@@ -1695,6 +1696,9 @@ class MigrationManager:
         results['order_fulfillment_indexes'] = self.migrate_order_fulfillment_indexes()
         results['order_status_overrides_create'] = self._create_table_if_not_exists(
             "order_status_overrides", OrderStatusOverride
+        )
+        results['order_revisions_create'] = self._create_table_if_not_exists(
+            "order_revisions", OrderRevision
         )
         # 4. Chuẩn hóa enum (tên -> value) để tránh LookupError khi đọc
         results['orders_enum_values'] = self.migrate_orders_enum_values()

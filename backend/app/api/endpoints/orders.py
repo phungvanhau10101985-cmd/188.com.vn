@@ -533,6 +533,11 @@ def admin_get_orders(
         False,
         description="Có bao gồm đơn đồng bộ từ cổng nguồn đối tác ngoài (vd Gudo.vn / NanoAI) hay không — chỉ bật ở mục Quản lý đơn đặt và gửi.",
     ),
+    date_basis: Optional[str] = Query(
+        None,
+        max_length=120,
+        description="Mốc ngày lọc theo dữ liệu admin nhập: confirmed|purchased|tq_order|tq_tracking|received_full|shipped|out_of_stock|returned|tag:<tên tag>. Bỏ trống = ngày khách đặt.",
+    ),
 ):
     """
     Admin: Get all orders with filters + pagination
@@ -560,6 +565,7 @@ def admin_get_orders(
             tag=tag,
             shop_name_chinese=shop_name_chinese,
             include_external_synced=include_external_synced,
+            date_basis=date_basis,
         )
     except PurchaseFlowError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -617,11 +623,13 @@ def admin_order_stats(
 def admin_purchase_counts(
     db: Session = Depends(get_db),
     current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+    date_from: Optional[datetime] = None,
+    date_to: Optional[datetime] = None,
 ):
-    """Số đơn TQ theo giai đoạn: cần đặt / chờ hàng về / đủ hàng chờ gửi."""
+    """Số đơn từng mục; có khoảng ngày thì đếm theo ngày admin nhập dữ liệu của mục đó."""
     from app.services import purchase_flow
 
-    return purchase_flow.purchase_stage_counts(db)
+    return purchase_flow.purchase_stage_counts(db, date_from=date_from, date_to=date_to)
 
 
 @router.get("/admin/purchase/export-excel")
@@ -638,6 +646,7 @@ def admin_purchase_export_excel(
     tag: Optional[str] = Query(None, max_length=400),
     shop_name_chinese: Optional[str] = Query(None, max_length=200),
     q: Optional[str] = Query(None, description="Tra mã vận chuyển (TQ/EMS), mã đơn, mã đơn TQ, tên hoặc SĐT khách"),
+    date_basis: Optional[str] = Query(None, max_length=120),
 ):
     """Xuất Excel (.xlsx) danh sách đơn đặt & gửi theo trạng thái / tag / bộ lọc đã chọn."""
     from io import BytesIO
@@ -659,6 +668,7 @@ def admin_purchase_export_excel(
             shop_name_chinese=shop_name_chinese,
             q=q,
             include_external_synced=True,
+            date_basis=date_basis,
         )
     except purchase_flow.PurchaseFlowError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -671,6 +681,9 @@ def admin_purchase_export_excel(
         purchase_stage=purchase_stage,
         tag=tag,
         shop_name_chinese=shop_name_chinese,
+        date_basis=date_basis if (date_from or date_to) else None,
+        date_from=date_from,
+        date_to=date_to,
     )
     raw_slug = purchase_stage or preset or ("tag" if tag else "tat_ca")
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(raw_slug)).strip("_")[:40] or "don_hang"
@@ -687,11 +700,13 @@ def admin_purchase_export_excel(
 def admin_order_tags(
     db: Session = Depends(get_db),
     current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+    date_from: Optional[datetime] = None,
+    date_to: Optional[datetime] = None,
 ):
-    """Danh sách tag có sẵn để gắn cho đơn, kèm số đơn đang gắn."""
+    """Danh sách tag có sẵn để gắn cho đơn, kèm số đơn đang gắn (có khoảng ngày = đếm theo ngày gắn tag)."""
     from app.services import purchase_flow
 
-    return purchase_flow.list_tag_options(db)
+    return purchase_flow.list_tag_options(db, date_from=date_from, date_to=date_to)
 
 
 @router.post("/admin/order-tags")
@@ -2108,6 +2123,64 @@ async def admin_import_freight_settlement_excel(
         raise HTTPException(status_code=400, detail=f"Không đọc được file đối soát cước: {exc}") from exc
 
     return payload
+
+
+@router.put("/admin/{order_id}/edit", response_model=schemas.AdminOrderResponse)
+def admin_edit_order(
+    order_id: int,
+    body: schemas.order.AdminOrderEditIn,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Admin sửa đơn (người nhận, SĐT, địa chỉ, sản phẩm, tiền) — lưu bản đơn cũ vào lịch sử sửa."""
+    from app.services import order_edit as order_edit_svc
+
+    payload = body.model_dump(exclude_unset=True)
+    if body.items is not None:
+        payload["items"] = [it.model_dump(exclude_unset=True) for it in body.items]
+    try:
+        order_edit_svc.edit_order(
+            db,
+            order_id,
+            payload,
+            admin_id=current_admin.id,
+            admin_name=(current_admin.full_name or current_admin.username or "").strip() or None,
+        )
+        db.commit()
+    except order_edit_svc.OrderEditError as exc:
+        db.rollback()
+        status_code = 404 if "Không tìm thấy" in str(exc) else 400
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+    except Exception:
+        db.rollback()
+        raise
+    order = crud.order.get_order(db, order_id=order_id)
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    db.refresh(order)
+    from app.services.order_sla import enrich_admin_orders_external_source
+
+    enrich_admin_orders_external_source(db, [order])
+    if order.external_source_id and order.external_ref:
+        from app.services import partner_fulfillment_export as partner_sync_svc
+
+        partner_sync_svc.enqueue_partner_fulfillment_push([order.id])
+    schedule_purchase_orders_sheet_sync("admin_edit_order")
+    return order
+
+
+@router.get("/admin/{order_id}/revisions", response_model=List[schemas.order.OrderRevisionOut])
+def admin_list_order_revisions(
+    order_id: int,
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+):
+    """Lịch sử sửa đơn (mới nhất trước) — mỗi bản ghi có bản chụp đơn trước/sau khi sửa."""
+    from app.services import order_edit as order_edit_svc
+
+    if crud.order.get_order(db, order_id=order_id) is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    return order_edit_svc.list_revisions(db, order_id)
 
 
 @router.put("/admin/{order_id}", response_model=schemas.AdminOrderResponse)

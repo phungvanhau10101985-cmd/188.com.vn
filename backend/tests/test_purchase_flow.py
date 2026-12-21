@@ -102,6 +102,7 @@ def test_stage_transitions(db):
         "shipped": 0,
         "out_of_stock": 1,
         "returned": 0,
+        "awaiting_ship": 2,
     }
 
     # Có mã EMS → đã gửi, rời luồng

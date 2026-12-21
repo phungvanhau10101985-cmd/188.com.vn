@@ -201,6 +201,9 @@ class AdminOrderItemResponse(OrderItemResponse):
     purchased_at: Optional[datetime] = None
     received_at: Optional[datetime] = None
     packing_at: Optional[datetime] = None
+    tq_order_at: Optional[datetime] = None
+    tq_tracking_at: Optional[datetime] = None
+    out_of_stock_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
@@ -443,6 +446,51 @@ class ExternalProductLookupOut(BaseModel):
     short_ems_name: Optional[str] = None
     weight_grams: Optional[int] = None
     source_site: str = "188"
+
+
+class AdminOrderEditItemIn(BaseModel):
+    """Dòng sản phẩm khi admin sửa đơn: có `id` = sửa dòng cũ; không có `id` = thêm dòng mới."""
+    id: Optional[int] = None
+    sku: Optional[str] = Field(None, max_length=100)
+    product_name: Optional[str] = Field(None, max_length=500)
+    product_image: Optional[str] = Field(None, max_length=500)
+    source_url: Optional[str] = Field(None, max_length=2000)
+    shop_name_chinese: Optional[str] = Field(None, max_length=255)
+    color: Optional[str] = Field(None, max_length=500)
+    size: Optional[str] = Field(None, max_length=500)
+    quantity: int = Field(1, ge=1, le=9999)
+    unit_price: Decimal = Field(Decimal("0"), ge=0)
+
+
+class AdminOrderEditIn(BaseModel):
+    """Admin sửa đơn. Trường None/không gửi = giữ nguyên; `items` gửi lên = danh sách dòng mới đầy đủ."""
+    customer_name: Optional[str] = Field(None, max_length=255)
+    customer_phone: Optional[str] = Field(None, max_length=30)
+    customer_email: Optional[str] = Field(None, max_length=255)
+    customer_address: Optional[str] = Field(None, max_length=2000)
+    customer_note: Optional[str] = Field(None, max_length=5000)
+    shipping_fee: Optional[Decimal] = Field(None, ge=0)
+    discount_amount: Optional[Decimal] = Field(None, ge=0)
+    deposit_amount: Optional[Decimal] = Field(None, ge=0)
+    deposit_paid: Optional[Decimal] = Field(None, ge=0)
+    items: Optional[List[AdminOrderEditItemIn]] = Field(None, max_length=100)
+    reason: Optional[str] = Field(None, max_length=2000)
+
+
+class OrderRevisionOut(BaseModel):
+    id: int
+    order_id: int
+    revision_no: int
+    admin_id: Optional[int] = None
+    admin_name: Optional[str] = None
+    reason: Optional[str] = None
+    changes: List[Dict[str, Any]] = Field(default_factory=list)
+    snapshot_before: Dict[str, Any] = Field(default_factory=dict)
+    snapshot_after: Dict[str, Any] = Field(default_factory=dict)
+    created_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
 
 
 class ManualDepositConfirm(BaseModel):

@@ -399,6 +399,10 @@ export interface AdminOrderItem {
   purchased_at?: string | null;
   received_at?: string | null;
   packing_at?: string | null;
+  /** Ngày admin nhập mã đơn TQ / mã VC TQ / báo hết hàng. */
+  tq_order_at?: string | null;
+  tq_tracking_at?: string | null;
+  out_of_stock_at?: string | null;
 }
 
 export type PurchaseStage =
@@ -552,6 +556,102 @@ export interface AdminOrder {
   /** Trọng lượng tự tính từ Product.weight trong DB (gram). */
   auto_weight_grams?: number | null;
   customer_note?: string | null;
+  customer_email?: string | null;
+  subtotal?: number;
+  discount_amount?: number;
+  wallet_amount_used?: number;
+}
+
+/** Dòng sản phẩm khi admin sửa đơn: có `id` = sửa dòng cũ, không có = thêm mới. */
+export interface AdminOrderEditItemInput {
+  id?: number;
+  sku?: string;
+  product_name?: string;
+  product_image?: string;
+  source_url?: string;
+  shop_name_chinese?: string;
+  color?: string;
+  size?: string;
+  quantity: number;
+  unit_price: number;
+}
+
+export interface AdminOrderEditInput {
+  customer_name?: string;
+  customer_phone?: string;
+  customer_email?: string;
+  customer_address?: string;
+  customer_note?: string;
+  shipping_fee?: number;
+  discount_amount?: number;
+  deposit_amount?: number;
+  deposit_paid?: number;
+  items?: AdminOrderEditItemInput[];
+  reason?: string;
+}
+
+export interface AdminOrderSnapshotItem {
+  id: number;
+  product_id?: number | null;
+  product_name: string;
+  product_image?: string | null;
+  product_sku?: string | null;
+  source_url?: string | null;
+  shop_name_chinese?: string | null;
+  selected_size?: string | null;
+  selected_color?: string | null;
+  quantity: number;
+  unit_price: number;
+  total_price: number;
+  purchase_status?: string | null;
+  tq_order_no?: string | null;
+  tq_tracking_no?: string | null;
+}
+
+/** Bản chụp đầy đủ đơn tại một thời điểm (trước/sau một lần sửa). */
+export interface AdminOrderSnapshot {
+  order_code?: string;
+  customer_name?: string;
+  customer_phone?: string;
+  customer_email?: string | null;
+  customer_address?: string | null;
+  customer_note?: string | null;
+  subtotal?: number;
+  shipping_fee?: number;
+  discount_amount?: number;
+  wallet_amount_used?: number;
+  total_amount?: number;
+  requires_deposit?: boolean;
+  deposit_amount?: number;
+  deposit_paid?: number;
+  remaining_amount?: number;
+  status?: string;
+  payment_status?: string;
+  items?: AdminOrderSnapshotItem[];
+}
+
+export interface AdminOrderRevisionChange {
+  scope: 'order' | 'item';
+  action: 'changed' | 'added' | 'removed';
+  field?: string;
+  label: string;
+  item_id?: number;
+  item_name?: string | null;
+  old: unknown;
+  new: unknown;
+}
+
+export interface AdminOrderRevision {
+  id: number;
+  order_id: number;
+  revision_no: number;
+  admin_id?: number | null;
+  admin_name?: string | null;
+  reason?: string | null;
+  changes: AdminOrderRevisionChange[];
+  snapshot_before: AdminOrderSnapshot;
+  snapshot_after: AdminOrderSnapshot;
+  created_at?: string | null;
 }
 
 export interface EmsDispatchParcelInput {
@@ -3529,6 +3629,8 @@ export const adminOrderAPI = {
     tag?: string;
     shop_name_chinese?: string;
     include_external_synced?: boolean;
+    /** Mốc ngày lọc theo dữ liệu admin nhập (Quản lý đơn đặt & gửi). Bỏ trống = ngày khách đặt. */
+    date_basis?: string;
     limit?: number;
     skip?: number;
   }) => {
@@ -3548,6 +3650,7 @@ export const adminOrderAPI = {
     if (params?.date_to) sp.set('date_to', params.date_to);
     if (params?.q?.trim()) sp.set('q', params.q.trim());
     if (params?.include_external_synced) sp.set('include_external_synced', 'true');
+    if (params?.date_basis && (params.date_from || params.date_to)) sp.set('date_basis', params.date_basis);
     sp.set('limit', String(params?.limit ?? 100));
     sp.set('skip', String(params?.skip ?? 0));
     return fetchAdmin<AdminOrderListResponse>(`/orders/admin/all?${sp.toString()}`);
@@ -3592,6 +3695,17 @@ export const adminOrderAPI = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+
+  /** Sửa đơn (người nhận, SĐT, địa chỉ, sản phẩm, tiền) — backend lưu bản đơn cũ vào lịch sử. */
+  editOrder: (orderId: number, data: AdminOrderEditInput) =>
+    fetchAdmin<AdminOrder>(`/orders/admin/${orderId}/edit`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
+  /** Lịch sử sửa đơn (mới nhất trước). */
+  getOrderRevisions: (orderId: number) =>
+    fetchAdmin<AdminOrderRevision[]>(`/orders/admin/${orderId}/revisions`),
 
   listOrderSources: () =>
     fetchAdmin<{ items: ExternalOrderSource[]; interval_seconds: number }>('/orders/admin/order-sources'),
@@ -3639,8 +3753,15 @@ export const adminOrderAPI = {
       method: 'POST',
     }),
 
-  getPurchaseCounts: () =>
-    fetchAdmin<Record<PurchaseStage, number>>('/orders/admin/purchase/counts'),
+  getPurchaseCounts: (range?: { date_from?: string; date_to?: string }) => {
+    const sp = new URLSearchParams();
+    if (range?.date_from) sp.set('date_from', range.date_from);
+    if (range?.date_to) sp.set('date_to', range.date_to);
+    const qs = sp.toString();
+    return fetchAdmin<Record<PurchaseStage | 'awaiting_ship', number>>(
+      `/orders/admin/purchase/counts${qs ? `?${qs}` : ''}`,
+    );
+  },
 
   exportPurchaseExcel: (params?: {
     preset?: 'china_no_deposit' | 'deposited_no_ems' | 'awaiting_ship';
@@ -3651,12 +3772,14 @@ export const adminOrderAPI = {
     tag?: string;
     shop_name_chinese?: string;
     q?: string;
+    date_basis?: string;
   }) => {
     const sp = new URLSearchParams();
     if (params?.preset) sp.set('preset', params.preset);
     if (params?.deposit_preset) sp.set('deposit_preset', params.deposit_preset);
     if (params?.date_from) sp.set('date_from', params.date_from);
     if (params?.date_to) sp.set('date_to', params.date_to);
+    if (params?.date_basis && (params.date_from || params.date_to)) sp.set('date_basis', params.date_basis);
     if (params?.purchase_stage) sp.set('purchase_stage', params.purchase_stage);
     if (params?.tag) sp.set('tag', params.tag);
     if (params?.shop_name_chinese?.trim()) sp.set('shop_name_chinese', params.shop_name_chinese.trim());
@@ -3666,7 +3789,13 @@ export const adminOrderAPI = {
     return downloadAdminGetXlsx(`/orders/admin/purchase/export-excel${qs ? `?${qs}` : ''}`, fallback);
   },
 
-  getOrderTags: () => fetchAdmin<OrderTagUsage[]>('/orders/admin/order-tags'),
+  getOrderTags: (range?: { date_from?: string; date_to?: string }) => {
+    const sp = new URLSearchParams();
+    if (range?.date_from) sp.set('date_from', range.date_from);
+    if (range?.date_to) sp.set('date_to', range.date_to);
+    const qs = sp.toString();
+    return fetchAdmin<OrderTagUsage[]>(`/orders/admin/order-tags${qs ? `?${qs}` : ''}`);
+  },
 
   addOrderTagOption: (name: string) =>
     fetchAdmin<{ id: number; tag: string }>('/orders/admin/order-tags', {

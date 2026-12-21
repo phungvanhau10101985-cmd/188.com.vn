@@ -146,6 +146,8 @@ class Order(Base):
     admin_notes = Column(Text)
     # Tag admin tự gắn cho đơn (theo dõi nội bộ), lưu dạng ",tag 1,tag 2," để lọc bằng LIKE.
     admin_tags = Column(String(500), nullable=True)
+    # Ngày admin gắn từng tag: {"tag thường": "YYYY-MM-DDTHH:MM:SSZ"} (UTC) — lọc theo ngày gắn tag.
+    admin_tag_stamps = Column(JSON, nullable=True)
     # Trọng lượng đóng gói (gram) do người đóng đơn nhập — ưu tiên hơn Product.weight khi gửi EMS.
     shipping_weight_grams = Column(Integer, nullable=True)
     cancelled_reason = Column(Text)
@@ -220,6 +222,10 @@ class OrderItem(Base):
     # Mua hàng TQ (1688/Taobao) cho dòng này — admin nhập; dùng để ghép hàng về đúng khách.
     tq_order_no = Column(String(64), nullable=True, index=True)  # Mã đơn 1688/Taobao
     tq_tracking_no = Column(String(64), nullable=True, index=True)  # Mã vận chuyển TQ
+    # Ngày admin nhập mã đơn TQ / mã vận chuyển TQ / đánh dấu hết hàng (tự ghi khi đổi giá trị).
+    tq_order_at = Column(DateTime(timezone=True), nullable=True)
+    tq_tracking_at = Column(DateTime(timezone=True), nullable=True)
+    out_of_stock_at = Column(DateTime(timezone=True), nullable=True)
     # '' = bình thường | out_of_stock = hết hàng | defect = hàng lỗi | cancelled = khách huỷ dòng
     purchase_status = Column(String(20), nullable=True)
     purchased_at = Column(DateTime(timezone=True), nullable=True)
@@ -344,3 +350,85 @@ class OrderStatusOverride(Base):
     admin_id = Column(Integer, ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True, index=True)
     reason = Column(Text, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class OrderRevision(Base):
+    """Lịch sử admin sửa đơn: lưu bản chụp đầy đủ trước/sau mỗi lần sửa + danh sách thay đổi."""
+
+    __tablename__ = "order_revisions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    order_id = Column(Integer, ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True)
+    revision_no = Column(Integer, nullable=False, default=1)
+    admin_id = Column(Integer, ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True, index=True)
+    admin_name = Column(String(255), nullable=True)
+    reason = Column(Text, nullable=True)
+    # [{scope, action, field, label, item_id, item_name, old, new}]
+    changes = Column(JSON, nullable=False, default=list)
+    snapshot_before = Column(JSON, nullable=False)
+    snapshot_after = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+# ---------------------------------------------------------------------------
+# Tự ghi ngày admin nhập dữ liệu (dùng cho bộ lọc ngày ở Quản lý đơn đặt & gửi).
+# Gắn vào sự kiện gán thuộc tính để mọi nơi ghi (bảng sheet, quét, import...) đều được ghi ngày.
+# ---------------------------------------------------------------------------
+from datetime import datetime as _dt, timezone as _tz  # noqa: E402
+
+from sqlalchemy import event as _sa_event  # noqa: E402
+
+TAG_STAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _utc_now():
+    return _dt.now(_tz.utc)
+
+
+def _str_or_empty(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def tag_stamp_key(tag: str) -> str:
+    return " ".join(str(tag or "").split()).lower()
+
+
+def _tag_keys(raw) -> set:
+    if not isinstance(raw, str):
+        return set()
+    return {tag_stamp_key(t) for t in raw.split(",") if t.strip()}
+
+
+@_sa_event.listens_for(OrderItem.tq_order_no, "set", active_history=True)
+def _stamp_tq_order_no(target, value, oldvalue, initiator):
+    new, old = _str_or_empty(value), _str_or_empty(oldvalue)
+    if new.upper() != old.upper():
+        target.tq_order_at = _utc_now() if new else None
+
+
+@_sa_event.listens_for(OrderItem.tq_tracking_no, "set", active_history=True)
+def _stamp_tq_tracking_no(target, value, oldvalue, initiator):
+    new, old = _str_or_empty(value), _str_or_empty(oldvalue)
+    if new.upper() != old.upper():
+        target.tq_tracking_at = _utc_now() if new else None
+
+
+@_sa_event.listens_for(OrderItem.purchase_status, "set", active_history=True)
+def _stamp_out_of_stock(target, value, oldvalue, initiator):
+    new, old = _str_or_empty(value), _str_or_empty(oldvalue)
+    if new == old:
+        return
+    target.out_of_stock_at = _utc_now() if new == "out_of_stock" else None
+
+
+@_sa_event.listens_for(Order.admin_tags, "set", active_history=True)
+def _stamp_admin_tags(target, value, oldvalue, initiator):
+    new_keys, old_keys = _tag_keys(value), _tag_keys(oldvalue)
+    if new_keys == old_keys:
+        return
+    stamps = dict(target.admin_tag_stamps or {})
+    now = _utc_now().strftime(TAG_STAMP_FORMAT)
+    for key in new_keys - old_keys:
+        stamps[key] = now
+    for key in old_keys - new_keys:
+        stamps.pop(key, None)
+    target.admin_tag_stamps = stamps or None

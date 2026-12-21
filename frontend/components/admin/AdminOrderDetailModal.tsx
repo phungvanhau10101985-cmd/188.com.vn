@@ -2,7 +2,9 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import OrderItemVariantMeta, { orderItemImageLink } from '@/components/orders/OrderItemVariantMeta';
-import { adminOrderAPI, type AdminOrder } from '@/lib/admin-api';
+import AdminOrderEditForm from '@/components/admin/AdminOrderEditForm';
+import AdminOrderRevisionHistory from '@/components/admin/AdminOrderRevisionHistory';
+import { adminOrderAPI, type AdminOrder, type AdminOrderRevision } from '@/lib/admin-api';
 import { cdnUrl, normalizeRemoteImageUrlForDisplay } from '@/lib/cdn-url';
 import { partialDepositAmount } from '@/lib/order-deposit';
 import { productPathSlugFromApi } from '@/lib/product-path-slug';
@@ -160,6 +162,25 @@ export default function AdminOrderDetailModal({
   const [markOutForConfirmBusy, setMarkOutForConfirmBusy] = useState(false);
   const [overrideReason, setOverrideReason] = useState('');
   const [overrideBusy, setOverrideBusy] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [revisions, setRevisions] = useState<AdminOrderRevision[]>([]);
+  const [revisionsLoading, setRevisionsLoading] = useState(false);
+
+  const loadRevisions = useCallback(async (orderId: number) => {
+    setRevisionsLoading(true);
+    try {
+      setRevisions(await adminOrderAPI.getOrderRevisions(orderId));
+    } catch {
+      setRevisions([]);
+    } finally {
+      setRevisionsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setEditing(false);
+    void loadRevisions(order.id);
+  }, [order.id, loadRevisions]);
 
   const loadShipmentTimeline = useCallback(async (orderId: number) => {
     setShipmentLoading(true);
@@ -180,11 +201,18 @@ export default function AdminOrderDetailModal({
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape' && !editing) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [onClose, editing]);
+
+  const handleEditSaved = (updated: AdminOrder) => {
+    applyUpdated(updated);
+    setEditing(false);
+    void loadRevisions(order.id);
+    onRefresh();
+  };
 
   const applyUpdated = (updated: AdminOrder) => {
     const next = mergeOrder(order, updated);
@@ -329,7 +357,9 @@ export default function AdminOrderDetailModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50"
-      onClick={onClose}
+      onClick={() => {
+        if (!editing) onClose();
+      }}
       role="presentation"
     >
       <div
@@ -343,6 +373,27 @@ export default function AdminOrderDetailModal({
           <h2 id="admin-order-detail-title" className="min-w-0 flex-1 text-xl font-bold leading-tight text-gray-900 pr-2">
             Chi tiết đơn hàng
           </h2>
+          {!editing ? (
+            <button
+              type="button"
+              onClick={() => setEditing(true)}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#ea580c] px-3 py-1.5 text-sm font-medium text-[#ea580c] hover:bg-orange-50"
+            >
+              <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={2}
+                  d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"
+                />
+              </svg>
+              Sửa đơn
+            </button>
+          ) : (
+            <span className="shrink-0 rounded-md bg-orange-50 px-2.5 py-1 text-sm font-medium text-[#c2410c]">
+              Đang sửa {order.order_code}
+            </span>
+          )}
           <button
             type="button"
             aria-label="Đóng"
@@ -355,6 +406,15 @@ export default function AdminOrderDetailModal({
           </button>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
+          {editing ? (
+            <AdminOrderEditForm
+              order={order}
+              onCancel={() => setEditing(false)}
+              onSaved={handleEditSaved}
+              notify={notify}
+            />
+          ) : (
+          <>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
             <div>
               <p className="text-gray-500 text-sm">Mã đơn (hiển thị khách)</p>
@@ -656,6 +716,7 @@ export default function AdminOrderDetailModal({
               </div>
             ) : null}
           </div>
+          <AdminOrderRevisionHistory revisions={revisions} loading={revisionsLoading} />
           <div className="flex flex-wrap gap-2 pt-4 border-t">
             {order.status === 'waiting_deposit' && depositRequiredDisplay(order) > 0 && onRequestDepositConfirm ? (
               <button
@@ -730,6 +791,8 @@ export default function AdminOrderDetailModal({
               Đóng
             </button>
           </div>
+          </>
+          )}
         </div>
       </div>
     </div>
