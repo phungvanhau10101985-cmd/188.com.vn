@@ -486,6 +486,80 @@ def test_search_orders_by_tracking_numbers(db):
     assert [o.order_code for o in items] == ["DH3003"]
 
 
+def test_search_orders_by_product_id_and_source_codes(db):
+    """Ô tìm đơn khớp mã SP, ID SP, mã/link 1688-Taobao và mã đơn TQ."""
+    from app.crud import order as crud_order
+
+    product = Product(
+        product_id="A847893495601a188X2941",
+        code="X2941",
+        name="Áo khoác 1688",
+        price=350_000,
+        link_default="https://detail.1688.com/offer/847893495601.html",
+    )
+    db.add(product)
+    db.flush()
+
+    order = _mk_order(
+        db,
+        "DH3101",
+        name="Khách Năm",
+        phone="0955555555",
+        product=product,
+        sku="X2941",
+        total=350_000,
+        deposit=100_000,
+    )
+    order.items[0].source_url = product.link_default
+    order.items[0].tq_order_no = "1688-998877665544"
+    db.commit()
+
+    other = Product(
+        product_id="T712345678901a188B1111",
+        code="B1111",
+        name="Áo Taobao",
+        price=220_000,
+        link_default="https://item.taobao.com/item.htm?id=712345678901",
+    )
+    db.add(other)
+    db.flush()
+    other_order = _mk_order(
+        db,
+        "DH3102",
+        name="Khách Sáu",
+        phone="0966666666",
+        product=other,
+        sku="B1111",
+        total=220_000,
+        deposit=80_000,
+    )
+    other_order.items[0].source_url = other.link_default
+    other_order.items[0].tq_order_no = "TB-5566778899"
+    db.commit()
+
+    def _codes(q: str) -> list[str]:
+        items, total = crud_order.get_orders_admin_paginated(db, q=q)
+        assert total == 1
+        return [o.order_code for o in items]
+
+    assert _codes("X2941") == ["DH3101"]
+    assert _codes("A847893495601a188X2941") == ["DH3101"]
+    items, total = crud_order.get_orders_admin_paginated(db, q=str(product.id))
+    assert total >= 1
+    assert "DH3101" in [o.order_code for o in items]
+    assert _codes("847893495601") == ["DH3101"]
+    assert _codes("893495601") == ["DH3101"]
+    assert _codes("04/893495601") == ["DH3101"]
+    assert _codes("detail.1688.com/offer/847893495601") == ["DH3101"]
+    assert _codes("1688-998877665544") == ["DH3101"]
+    assert _codes("998877665544") == ["DH3101"]
+
+    assert _codes("B1111") == ["DH3102"]
+    assert _codes("712345678901") == ["DH3102"]
+    assert _codes("T712345678901a188B1111") == ["DH3102"]
+    assert _codes("TB-5566778899") == ["DH3102"]
+
+
 def test_partial_packing_blocked_and_out_of_stock_reduces_total_then_dispatches(db, monkeypatch):
     """Đơn 3 SP: mới đóng 2/3 không gửi được; đánh dấu SP thứ 3 Hết hàng → giảm tiền đơn và gửi được 2 SP còn lại."""
     import app.services.ems_tracking_refresh as refresh_mod

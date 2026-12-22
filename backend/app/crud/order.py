@@ -5,6 +5,7 @@ from typing import List, Optional, Dict, Any
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import logging
+import re
 
 from app.core.config import settings
 from app.models.order import (
@@ -290,6 +291,64 @@ def own_shop_orders_clause():
     return Order.external_source_id.is_(None)
 
 
+def order_platform_clause(
+    order_channel: Optional[str] = None,
+    external_source_id: Optional[int] = None,
+):
+    """Điều kiện SQL lọc đơn theo nền tảng (kênh nội bộ hoặc nguồn đối tác ngoài)."""
+    clauses = []
+    if external_source_id is not None:
+        clauses.append(Order.external_source_id == external_source_id)
+    if order_channel == "external":
+        clauses.append(Order.order_channel.in_(["zalo", "facebook", "other", "nanoai"]))
+    elif order_channel == "web":
+        clauses.append(
+            and_(
+                Order.external_source_id.is_(None),
+                or_(Order.order_channel.is_(None), Order.order_channel.in_(["", "web"])),
+            )
+        )
+    elif order_channel:
+        clauses.append(Order.order_channel == order_channel)
+        if order_channel in ("zalo", "facebook", "other"):
+            clauses.append(Order.external_source_id.is_(None))
+    if not clauses:
+        return None
+    return and_(*clauses) if len(clauses) > 1 else clauses[0]
+
+
+_ADMIN_SEARCH_DIGIT_RUN_RE = re.compile(r"\d{6,}")
+_ADMIN_SEARCH_PK_MAX = 2_147_483_647
+
+
+def admin_order_search_needles(tok: str) -> List[str]:
+    """Các cụm cần khớp cho một token tìm đơn: nguyên văn, bản gọn, và dãy số dài (mã 1688/Taobao)."""
+    raw = (tok or "").strip()
+    if not raw:
+        return []
+    needles = [raw]
+    compact = raw.replace("-", "").replace(" ", "")
+    if compact and compact not in needles:
+        needles.append(compact)
+    for match in _ADMIN_SEARCH_DIGIT_RUN_RE.finditer(raw):
+        digits = match.group(0)
+        if digits not in needles:
+            needles.append(digits)
+    return needles
+
+
+def _admin_search_pk(needle: str) -> Optional[int]:
+    if not needle.isdigit():
+        return None
+    try:
+        value = int(needle)
+    except ValueError:
+        return None
+    if 0 < value <= _ADMIN_SEARCH_PK_MAX:
+        return value
+    return None
+
+
 def _admin_orders_filtered_query(
     db: Session,
     *,
@@ -305,6 +364,7 @@ def _admin_orders_filtered_query(
     date_to: Optional[datetime] = None,
     q: Optional[str] = None,
     order_channel: Optional[str] = None,
+    external_source_id: Optional[int] = None,
     purchase_stage: Optional[str] = None,
     tag: Optional[str] = None,
     shop_name_chinese: Optional[str] = None,
@@ -321,6 +381,7 @@ def _admin_orders_filtered_query(
         or bool(tag)
         or bool((shop_name_chinese or "").strip())
         or order_channel in ("external", "nanoai")
+        or external_source_id is not None
     )
     if not show_external_synced:
         query = query.filter(own_shop_orders_clause())
@@ -362,14 +423,9 @@ def _admin_orders_filtered_query(
                 continue
             query = query.filter(purchase_stage_clause(st))
 
-    if order_channel == "external":
-        query = query.filter(Order.order_channel.in_(["zalo", "facebook", "other", "nanoai"]))
-    elif order_channel == "web":
-        query = query.filter(
-            or_(Order.order_channel.is_(None), Order.order_channel.in_(["", "web"]))
-        )
-    elif order_channel:
-        query = query.filter(Order.order_channel == order_channel)
+    platform_clause = order_platform_clause(order_channel, external_source_id)
+    if platform_clause is not None:
+        query = query.filter(platform_clause)
 
     if status:
         status_list = [s.strip() for s in status.split(",") if s.strip()]
@@ -424,43 +480,74 @@ def _admin_orders_filtered_query(
         from app.models.order_shipment import EmsShippingRecord
 
         # Hỗ trợ gõ liền hoặc nhiều cụm số/chữ cách nhau bằng dấu cách: mỗi cụm đều phải khớp để thu hẹp dần kết quả.
+        # Mỗi cụm khớp mã đơn, khách, mã VC, mã SP, ID SP, mã/link 1688-Taobao hoặc mã đơn TQ.
         for tok in [t for t in term.split() if t]:
-            like = f"%{tok}%"
-            compact = tok.replace("-", "").replace(" ", "")
-            compact_like = f"%{compact}%"
+            needles = admin_order_search_needles(tok)
+            item_clauses = []
+            product_clauses = []
+            ems_clauses = []
+            order_clauses = []
+            for needle in needles:
+                like = f"%{needle}%"
+                compact = needle.replace("-", "").replace(" ", "")
+                compact_like = f"%{compact}%"
+                item_clauses.extend(
+                    [
+                        OrderItem.tq_tracking_no.ilike(like),
+                        func.replace(func.coalesce(OrderItem.tq_tracking_no, ""), " ", "").ilike(compact_like),
+                        OrderItem.tq_order_no.ilike(like),
+                        func.replace(func.coalesce(OrderItem.tq_order_no, ""), " ", "").ilike(compact_like),
+                        OrderItem.product_sku_snapshot.ilike(like),
+                        OrderItem.source_url.ilike(like),
+                    ]
+                )
+                product_clauses.extend(
+                    [
+                        Product.code.ilike(like),
+                        Product.product_id.ilike(like),
+                        Product.base_sku.ilike(like),
+                        Product.link_default.ilike(like),
+                    ]
+                )
+                ems_clauses.extend(
+                    [
+                        EmsShippingRecord.ems_tracking_code.ilike(like),
+                        EmsShippingRecord.reference_code.ilike(like),
+                        EmsShippingRecord.tracking_number_saved.ilike(like),
+                    ]
+                )
+                order_clauses.extend(
+                    [
+                        Order.order_code.ilike(like),
+                        Order.customer_name.ilike(like),
+                        Order.customer_phone.ilike(like),
+                        func.replace(func.coalesce(Order.customer_phone, ""), " ", "").ilike(compact_like),
+                        Order.tracking_number.ilike(like),
+                        func.replace(func.coalesce(Order.tracking_number, ""), " ", "").ilike(compact_like),
+                    ]
+                )
+                pk = _admin_search_pk(needle)
+                if pk is not None:
+                    item_clauses.append(OrderItem.product_id == pk)
+                    product_clauses.append(Product.id == pk)
             has_item_match = exists().where(
                 OrderItem.order_id == Order.id,
-                or_(
-                    OrderItem.tq_tracking_no.ilike(like),
-                    func.replace(func.coalesce(OrderItem.tq_tracking_no, ""), " ", "").ilike(compact_like),
-                    OrderItem.tq_order_no.ilike(like),
-                    func.replace(func.coalesce(OrderItem.tq_order_no, ""), " ", "").ilike(compact_like),
-                    OrderItem.product_sku_snapshot.ilike(like),
-                ),
+                or_(*item_clauses),
             )
-            has_product_code_match = exists().where(
+            has_product_match = exists().where(
                 OrderItem.order_id == Order.id,
                 OrderItem.product_id == Product.id,
-                Product.code.ilike(like),
+                or_(*product_clauses),
             )
             has_ems_match = exists().where(
                 EmsShippingRecord.order_id == Order.id,
-                or_(
-                    EmsShippingRecord.ems_tracking_code.ilike(like),
-                    EmsShippingRecord.reference_code.ilike(like),
-                    EmsShippingRecord.tracking_number_saved.ilike(like),
-                ),
+                or_(*ems_clauses),
             )
             query = query.filter(
                 or_(
-                    Order.order_code.ilike(like),
-                    Order.customer_name.ilike(like),
-                    Order.customer_phone.ilike(like),
-                    func.replace(func.coalesce(Order.customer_phone, ""), " ", "").ilike(compact_like),
-                    Order.tracking_number.ilike(like),
-                    func.replace(func.coalesce(Order.tracking_number, ""), " ", "").ilike(compact_like),
+                    *order_clauses,
                     has_item_match,
-                    has_product_code_match,
+                    has_product_match,
                     has_ems_match,
                 )
             )
@@ -591,12 +678,17 @@ def summarize_deposited_without_ems(
     preset: str = "deposited_no_ems",
     *,
     include_external_synced: Optional[bool] = None,
+    order_channel: Optional[str] = None,
+    external_source_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Tổng tiền còn phải thu của đơn chưa có mã EMS (đã cọc; với awaiting_ship gồm cả đơn không cần cọc)."""
     show_ext = (preset == "awaiting_ship") if include_external_synced is None else include_external_synced
     clause = awaiting_ship_clause() if preset == "awaiting_ship" else deposited_without_ems_clause()
-    if not show_ext:
+    if not show_ext and external_source_id is None and order_channel not in ("external", "nanoai"):
         clause = and_(clause, own_shop_orders_clause())
+    platform_clause = order_platform_clause(order_channel, external_source_id)
+    if platform_clause is not None:
+        clause = and_(clause, platform_clause)
     overall = _receivable_totals(db, clause=clause)
     periods = []
     for key, label in (
@@ -662,6 +754,7 @@ def get_orders_admin_paginated(
     date_to: Optional[datetime] = None,
     q: Optional[str] = None,
     order_channel: Optional[str] = None,
+    external_source_id: Optional[int] = None,
     purchase_stage: Optional[str] = None,
     tag: Optional[str] = None,
     shop_name_chinese: Optional[str] = None,
@@ -683,6 +776,7 @@ def get_orders_admin_paginated(
         date_to=date_to,
         q=q,
         order_channel=order_channel,
+        external_source_id=external_source_id,
         purchase_stage=purchase_stage,
         tag=tag,
         shop_name_chinese=shop_name_chinese,

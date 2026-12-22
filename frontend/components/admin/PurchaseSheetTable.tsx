@@ -49,6 +49,18 @@ const LATE_DAYS = 10;
 const PACKING_TAG_NAME = 'Đang đóng hàng';
 const PACKING_TAG_KEY = PACKING_TAG_NAME.toLowerCase();
 
+function searchNeedles(tok: string): string[] {
+  const raw = tok.trim().toLowerCase();
+  if (!raw) return [];
+  const needles = [raw];
+  const compact = raw.replace(/-/g, '');
+  if (compact && !needles.includes(compact)) needles.push(compact);
+  for (const digits of raw.match(/\d{6,}/g) || []) {
+    if (!needles.includes(digits)) needles.push(digits);
+  }
+  return needles;
+}
+
 function matchesSearchCell(value: string | null | undefined, query?: string): boolean {
   const q = (query || '').trim().toLowerCase();
   if (!q) return false;
@@ -58,7 +70,21 @@ function matchesSearchCell(value: string | null | undefined, query?: string): bo
   return q
     .split(/\s+/)
     .filter(Boolean)
-    .every((tok) => hay.includes(tok) || hayCompact.includes(tok.replace(/-/g, '')));
+    .every((tok) =>
+      searchNeedles(tok).some(
+        (needle) => hay.includes(needle) || hayCompact.includes(needle.replace(/-/g, '')),
+      ),
+    );
+}
+
+function itemMatchesSearchHighlight(it: AdminOrderItem, skuDraft: string | undefined, query?: string): boolean {
+  return (
+    matchesSearchCell(skuDraft, query) ||
+    matchesSearchCell(it.product_sku, query) ||
+    matchesSearchCell(it.product_code, query) ||
+    matchesSearchCell(it.product_id != null ? String(it.product_id) : '', query) ||
+    matchesSearchCell(it.product_url, query)
+  );
 }
 
 function getStatusBadge(
@@ -1205,7 +1231,11 @@ export default function PurchaseSheetTable({
                       <td className={`${td} px-1 text-center tabular-nums ${inactiveCls}`}>{it.quantity}</td>
                       <td className={`${td} w-[5.8rem] max-w-[6.5rem] p-0`}>
                         <input
-                          className={`w-full min-w-[5rem] border-0 bg-transparent px-1 py-1 font-mono text-[11px] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#ea580c] disabled:opacity-60 ${inactiveCls}`}
+                          className={`w-full min-w-[5rem] border-0 bg-transparent px-1 py-1 font-mono text-[11px] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#ea580c] disabled:opacity-60 ${inactiveCls}${
+                            itemMatchesSearchHighlight(it, draft[it.id]?.product_sku, searchQuery)
+                              ? ' bg-amber-50 font-semibold text-amber-950 ring-1 ring-inset ring-amber-400'
+                              : ''
+                          }`}
                           value={draft[it.id]?.product_sku ?? ''}
                           onChange={(e) =>
                             setDraft((d) => ({ ...d, [it.id]: { ...d[it.id], product_sku: e.target.value } }))

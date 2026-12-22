@@ -516,9 +516,12 @@ def admin_get_orders(
     ),
     date_from: Optional[datetime] = None,
     date_to: Optional[datetime] = None,
-    q: Optional[str] = Query(None, description="Tra mã vận chuyển (TQ/EMS), mã đơn, mã đơn TQ, tên hoặc SĐT khách"),
+    q: Optional[str] = Query(None, description="Tra mã vận chuyển (TQ/EMS), mã đơn, mã SP, ID SP, mã 1688/Taobao, mã đơn TQ, tên hoặc SĐT khách"),
     order_channel: Optional[str] = Query(
         None, pattern="^(web|external|zalo|facebook|other|nanoai)$", description="Kênh tạo đơn"
+    ),
+    external_source_id: Optional[int] = Query(
+        None, ge=1, description="ID nguồn đơn đối tác ngoài (vd gudo.vn)"
     ),
     purchase_stage: Optional[str] = Query(
         None,
@@ -567,6 +570,7 @@ def admin_get_orders(
             date_to=date_to,
             q=q,
             order_channel=order_channel,
+            external_source_id=external_source_id,
             purchase_stage=purchase_stage,
             tag=tag,
             shop_name_chinese=shop_name_chinese,
@@ -591,6 +595,8 @@ def admin_get_orders(
             db,
             preset,
             include_external_synced=(include_external_synced or preset == "awaiting_ship"),
+            order_channel=order_channel,
+            external_source_id=external_source_id,
         )
     return payload
 
@@ -631,11 +637,23 @@ def admin_purchase_counts(
     current_admin: models.AdminUser = Depends(require_module_permission("orders")),
     date_from: Optional[datetime] = None,
     date_to: Optional[datetime] = None,
+    order_channel: Optional[str] = Query(
+        None, pattern="^(web|external|zalo|facebook|other|nanoai)$", description="Kênh tạo đơn"
+    ),
+    external_source_id: Optional[int] = Query(
+        None, ge=1, description="ID nguồn đơn đối tác ngoài"
+    ),
 ):
     """Số đơn từng mục; có khoảng ngày thì đếm theo ngày admin nhập dữ liệu của mục đó."""
     from app.services import purchase_flow
 
-    return purchase_flow.purchase_stage_counts(db, date_from=date_from, date_to=date_to)
+    return purchase_flow.purchase_stage_counts(
+        db,
+        date_from=date_from,
+        date_to=date_to,
+        order_channel=order_channel,
+        external_source_id=external_source_id,
+    )
 
 
 @router.get("/admin/purchase/export-excel")
@@ -648,10 +666,16 @@ def admin_purchase_export_excel(
     ),
     date_from: Optional[datetime] = None,
     date_to: Optional[datetime] = None,
+    order_channel: Optional[str] = Query(
+        None, pattern="^(web|external|zalo|facebook|other|nanoai)$", description="Kênh tạo đơn"
+    ),
+    external_source_id: Optional[int] = Query(
+        None, ge=1, description="ID nguồn đơn đối tác ngoài"
+    ),
     purchase_stage: Optional[str] = Query(None, max_length=200),
     tag: Optional[str] = Query(None, max_length=400),
     shop_name_chinese: Optional[str] = Query(None, max_length=200),
-    q: Optional[str] = Query(None, description="Tra mã vận chuyển (TQ/EMS), mã đơn, mã đơn TQ, tên hoặc SĐT khách"),
+    q: Optional[str] = Query(None, description="Tra mã vận chuyển (TQ/EMS), mã đơn, mã SP, ID SP, mã 1688/Taobao, mã đơn TQ, tên hoặc SĐT khách"),
     date_basis: Optional[str] = Query(None, max_length=120),
 ):
     """Xuất Excel (.xlsx) danh sách đơn đặt & gửi theo trạng thái / tag / bộ lọc đã chọn."""
@@ -669,6 +693,8 @@ def admin_purchase_export_excel(
             deposit_preset=deposit_preset,
             date_from=date_from,
             date_to=date_to,
+            order_channel=order_channel,
+            external_source_id=external_source_id,
             purchase_stage=purchase_stage,
             tag=tag,
             shop_name_chinese=shop_name_chinese,
@@ -708,11 +734,23 @@ def admin_order_tags(
     current_admin: models.AdminUser = Depends(require_module_permission("orders")),
     date_from: Optional[datetime] = None,
     date_to: Optional[datetime] = None,
+    order_channel: Optional[str] = Query(
+        None, pattern="^(web|external|zalo|facebook|other|nanoai)$", description="Kênh tạo đơn"
+    ),
+    external_source_id: Optional[int] = Query(
+        None, ge=1, description="ID nguồn đơn đối tác ngoài"
+    ),
 ):
     """Danh sách tag có sẵn để gắn cho đơn, kèm số đơn đang gắn (có khoảng ngày = đếm theo ngày gắn tag)."""
     from app.services import purchase_flow
 
-    return purchase_flow.list_tag_options(db, date_from=date_from, date_to=date_to)
+    return purchase_flow.list_tag_options(
+        db,
+        date_from=date_from,
+        date_to=date_to,
+        order_channel=order_channel,
+        external_source_id=external_source_id,
+    )
 
 
 @router.post("/admin/order-tags")

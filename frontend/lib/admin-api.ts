@@ -3627,6 +3627,7 @@ export const adminOrderAPI = {
     date_to?: string;
     q?: string;
     order_channel?: 'web' | 'external' | ExternalOrderChannel;
+    external_source_id?: number;
     purchase_stage?: PurchaseStage | string;
     tag?: string;
     shop_name_chinese?: string;
@@ -3641,6 +3642,7 @@ export const adminOrderAPI = {
     if (params?.shop_name_chinese?.trim()) sp.set('shop_name_chinese', params.shop_name_chinese.trim());
     if (params?.status) sp.set('status', params.status);
     if (params?.order_channel) sp.set('order_channel', params.order_channel);
+    if (params?.external_source_id != null) sp.set('external_source_id', String(params.external_source_id));
     if (params?.purchase_stage) sp.set('purchase_stage', params.purchase_stage);
     if (params?.payment_status) sp.set('payment_status', params.payment_status);
     if (params?.fulfillment_source) sp.set('fulfillment_source', params.fulfillment_source);
@@ -3755,10 +3757,17 @@ export const adminOrderAPI = {
       method: 'POST',
     }),
 
-  getPurchaseCounts: (range?: { date_from?: string; date_to?: string }) => {
+  getPurchaseCounts: (range?: {
+    date_from?: string;
+    date_to?: string;
+    order_channel?: 'web' | 'external' | ExternalOrderChannel;
+    external_source_id?: number;
+  }) => {
     const sp = new URLSearchParams();
     if (range?.date_from) sp.set('date_from', range.date_from);
     if (range?.date_to) sp.set('date_to', range.date_to);
+    if (range?.order_channel) sp.set('order_channel', range.order_channel);
+    if (range?.external_source_id != null) sp.set('external_source_id', String(range.external_source_id));
     const qs = sp.toString();
     return fetchAdmin<Record<PurchaseStage | 'awaiting_ship', number>>(
       `/orders/admin/purchase/counts${qs ? `?${qs}` : ''}`,
@@ -3770,6 +3779,8 @@ export const adminOrderAPI = {
     deposit_preset?: 'today' | 'this_week' | 'last_week' | 'this_month' | 'last_month';
     date_from?: string;
     date_to?: string;
+    order_channel?: 'web' | 'external' | ExternalOrderChannel;
+    external_source_id?: number;
     purchase_stage?: PurchaseStage | string;
     tag?: string;
     shop_name_chinese?: string;
@@ -3781,6 +3792,8 @@ export const adminOrderAPI = {
     if (params?.deposit_preset) sp.set('deposit_preset', params.deposit_preset);
     if (params?.date_from) sp.set('date_from', params.date_from);
     if (params?.date_to) sp.set('date_to', params.date_to);
+    if (params?.order_channel) sp.set('order_channel', params.order_channel);
+    if (params?.external_source_id != null) sp.set('external_source_id', String(params.external_source_id));
     if (params?.date_basis && (params.date_from || params.date_to)) sp.set('date_basis', params.date_basis);
     if (params?.purchase_stage) sp.set('purchase_stage', params.purchase_stage);
     if (params?.tag) sp.set('tag', params.tag);
@@ -3791,10 +3804,17 @@ export const adminOrderAPI = {
     return downloadAdminGetXlsx(`/orders/admin/purchase/export-excel${qs ? `?${qs}` : ''}`, fallback);
   },
 
-  getOrderTags: (range?: { date_from?: string; date_to?: string }) => {
+  getOrderTags: (range?: {
+    date_from?: string;
+    date_to?: string;
+    order_channel?: 'web' | 'external' | ExternalOrderChannel;
+    external_source_id?: number;
+  }) => {
     const sp = new URLSearchParams();
     if (range?.date_from) sp.set('date_from', range.date_from);
     if (range?.date_to) sp.set('date_to', range.date_to);
+    if (range?.order_channel) sp.set('order_channel', range.order_channel);
+    if (range?.external_source_id != null) sp.set('external_source_id', String(range.external_source_id));
     const qs = sp.toString();
     return fetchAdmin<OrderTagUsage[]>(`/orders/admin/order-tags${qs ? `?${qs}` : ''}`);
   },

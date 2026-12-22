@@ -14,6 +14,8 @@ import {
   type DepositedNoEmsReceivable,
   type EmsDispatchDateGroup,
   type EmsDispatchResult,
+  type ExternalOrderChannel,
+  type ExternalOrderSource,
   type OrderTagUsage,
   type PurchaseGoogleSheetSyncStatus,
   type PurchaseStage,
@@ -259,6 +261,22 @@ const AUTO_ONLY_STAGES = new Set<PurchaseStage>([
   'waiting_arrival',
 ]);
 
+/** Cặp lọc đối lập: bấm mục sau cùng thì bỏ mục kia (có mã ↔ chưa có mã). */
+const EXCLUSIVE_STAGE_OPPOSITE: Partial<Record<PurchaseStage, PurchaseStage>> = {
+  has_tq_order: 'no_tq_order',
+  no_tq_order: 'has_tq_order',
+  has_tracking: 'no_tracking',
+  no_tracking: 'has_tracking',
+};
+
+function togglePurchaseStage(prev: PurchaseStage[], key: PurchaseStage): PurchaseStage[] {
+  const clean = prev.filter((x) => x !== 'all_orders');
+  if (clean.includes(key)) return clean.filter((x) => x !== key);
+  const opposite = EXCLUSIVE_STAGE_OPPOSITE[key];
+  const next = opposite ? clean.filter((x) => x !== opposite) : clean;
+  return [...next, key];
+}
+
 type PillPalette = {
   idle: string;
   solid: string;
@@ -319,6 +337,24 @@ const STAGE_PALETTE: Record<StageTab, PillPalette> = {
   },
 };
 
+function searchNeedles(tok: string): string[] {
+  const raw = tok.trim().toLowerCase();
+  if (!raw) return [];
+  const needles = [raw];
+  const compact = raw.replace(/-/g, '');
+  if (compact && !needles.includes(compact)) needles.push(compact);
+  for (const digits of raw.match(/\d{6,}/g) || []) {
+    if (!needles.includes(digits)) needles.push(digits);
+  }
+  return needles;
+}
+
+function haystackMatchesToken(hay: string, hayCompact: string, tok: string): boolean {
+  return searchNeedles(tok).some(
+    (needle) => hay.includes(needle) || hayCompact.includes(needle.replace(/-/g, '')),
+  );
+}
+
 function orderMatchesSearchInstant(order: AdminOrder, rawQuery: string): boolean {
   const q = rawQuery.trim().toLowerCase();
   if (!q) return true;
@@ -332,13 +368,16 @@ function orderMatchesSearchInstant(order: AdminOrder, rawQuery: string): boolean
     if (it.tq_tracking_no) hayParts.push(it.tq_tracking_no);
     if (it.tq_order_no) hayParts.push(it.tq_order_no);
     if (it.product_sku) hayParts.push(it.product_sku);
+    if (it.product_code) hayParts.push(it.product_code);
+    if (it.product_id != null) hayParts.push(String(it.product_id));
+    if (it.product_url) hayParts.push(it.product_url);
   }
   const hay = hayParts.join(' ').toLowerCase();
   const hayCompact = hay.replace(/\s+/g, '');
   return q
     .split(/\s+/)
     .filter(Boolean)
-    .every((tok) => hay.includes(tok) || hayCompact.includes(tok.replace(/-/g, '')));
+    .every((tok) => haystackMatchesToken(hay, hayCompact, tok));
 }
 
 function tagPillPalette(tag: string): PillPalette {
@@ -410,6 +449,9 @@ export default function UnshippedReceivablePage() {
   /** Admin tự đổi «Ngày theo» (null = tự động theo mục bấm sau cùng). */
   const [dateBasisOverride, setDateBasisOverride] = useState<string | null>(null);
   const [shopFilter, setShopFilter] = useState<string | null>(null);
+  /** Lọc theo nền tảng: "" = tất cả, "channel:web|zalo|facebook|other", hoặc "source:<id>". */
+  const [platformFilter, setPlatformFilter] = useState<string>('');
+  const [orderSources, setOrderSources] = useState<ExternalOrderSource[]>([]);
   const [tagUsage, setTagUsage] = useState<OrderTagUsage[]>([]);
   const [newTag, setNewTag] = useState('');
   const [addingTag, setAddingTag] = useState(false);
@@ -455,6 +497,12 @@ export default function UnshippedReceivablePage() {
   }, [dateDropdownOpen]);
 
   const hasAnyFilter = selectedStages.length > 0 || selectedTags.length > 0 || !!shopFilter;
+  const platformOrderChannel: 'web' | ExternalOrderChannel | undefined = platformFilter.startsWith('channel:')
+    ? (platformFilter.slice('channel:'.length) as 'web' | ExternalOrderChannel)
+    : undefined;
+  const platformExternalSourceId: number | undefined = platformFilter.startsWith('source:')
+    ? Number(platformFilter.slice('source:'.length)) || undefined
+    : undefined;
   const dateBounds = getDateFilterBounds(
     dateFilterMode,
     selectedDayYmd,
@@ -530,12 +578,24 @@ export default function UnshippedReceivablePage() {
     ...(shopFilter ? [`Shop TQ: ${shopFilter}`] : []),
   ];
 
+  const refreshOrderSources = useCallback(() => {
+    adminOrderAPI
+      .listOrderSources()
+      .then((res) => setOrderSources(res.items || []))
+      .catch(() => undefined);
+  }, []);
+
   const refreshTags = useCallback(() => {
     adminOrderAPI
-      .getOrderTags({ date_from: dateFromParam, date_to: dateToParam })
+      .getOrderTags({
+        date_from: dateFromParam,
+        date_to: dateToParam,
+        order_channel: platformOrderChannel,
+        external_source_id: platformExternalSourceId,
+      })
       .then(setTagUsage)
       .catch(() => undefined);
-  }, [dateFromParam, dateToParam]);
+  }, [dateFromParam, dateToParam, platformOrderChannel, platformExternalSourceId]);
 
   const refreshDispatchBatches = useCallback((preferDate?: string, preferBatchId?: number) => {
     adminOrderAPI
@@ -565,10 +625,15 @@ export default function UnshippedReceivablePage() {
 
   const refreshCounts = useCallback(() => {
     adminOrderAPI
-      .getPurchaseCounts({ date_from: dateFromParam, date_to: dateToParam })
+      .getPurchaseCounts({
+        date_from: dateFromParam,
+        date_to: dateToParam,
+        order_channel: platformOrderChannel,
+        external_source_id: platformExternalSourceId,
+      })
       .then(setStageCounts)
       .catch(() => undefined);
-  }, [dateFromParam, dateToParam]);
+  }, [dateFromParam, dateToParam, platformOrderChannel, platformExternalSourceId]);
 
   const refreshSheetSyncStatus = useCallback(() => {
     adminOrderAPI
@@ -580,7 +645,8 @@ export default function UnshippedReceivablePage() {
   useEffect(() => {
     refreshDispatchBatches();
     refreshSheetSyncStatus();
-  }, [refreshDispatchBatches, refreshSheetSyncStatus]);
+    refreshOrderSources();
+  }, [refreshDispatchBatches, refreshSheetSyncStatus, refreshOrderSources]);
 
   // Số đếm trên các mục / tag đếm theo khoảng ngày đang chọn (theo ngày admin nhập của từng mục).
   useEffect(() => {
@@ -613,6 +679,8 @@ export default function UnshippedReceivablePage() {
             }
           : { preset: 'awaiting_ship' as const }),
         include_external_synced: true,
+        order_channel: platformOrderChannel,
+        external_source_id: platformExternalSourceId,
         date_from: dateFromParam,
         date_to: dateToParam,
         date_basis: dateBasis,
@@ -646,7 +714,19 @@ export default function UnshippedReceivablePage() {
         setRefreshing(false);
       }
     }
-  }, [appliedSearch, dateBasis, dateFromParam, dateToParam, hasAnyFilter, page, selectedStages, selectedTags, shopFilter]);
+  }, [
+    appliedSearch,
+    dateBasis,
+    dateFromParam,
+    dateToParam,
+    hasAnyFilter,
+    page,
+    platformExternalSourceId,
+    platformOrderChannel,
+    selectedStages,
+    selectedTags,
+    shopFilter,
+  ]);
 
   const handleSyncGoogleSheet = async () => {
     setSyncingSheet(true);
@@ -710,6 +790,8 @@ export default function UnshippedReceivablePage() {
           date_from: dateFromParam,
           date_to: dateToParam,
           date_basis: dateBasis,
+          order_channel: platformOrderChannel,
+          external_source_id: platformExternalSourceId,
           q: appliedSearch || undefined,
         });
       } else if (exportTarget === 'preset:awaiting_ship') {
@@ -1046,10 +1128,14 @@ export default function UnshippedReceivablePage() {
 
       <OrderSourcesModal
         open={sourcesOpen}
-        onClose={() => setSourcesOpen(false)}
+        onClose={() => {
+          setSourcesOpen(false);
+          refreshOrderSources();
+        }}
         onSynced={() => {
           void load();
           refreshCounts();
+          refreshOrderSources();
         }}
       />
 
@@ -1079,10 +1165,7 @@ export default function UnshippedReceivablePage() {
                 } else {
                   const key = t.key as PurchaseStage;
                   noteFilterClicked(`stage:${key}`, !selectedStages.includes(key));
-                  setSelectedStages((prev) => {
-                    const clean: PurchaseStage[] = prev.filter((x) => x !== 'all_orders');
-                    return clean.includes(key) ? clean.filter((x) => x !== key) : [...clean, key];
-                  });
+                  setSelectedStages((prev) => togglePurchaseStage(prev, key));
                 }
                 setPage(1);
               }}
@@ -1090,7 +1173,13 @@ export default function UnshippedReceivablePage() {
               className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors sm:text-sm ${
                 selected ? 'shadow-sm' : pal.idle
               }`}
-              title={t.key === 'all' ? 'Bỏ toàn bộ bộ lọc' : 'Bấm để chọn / bỏ chọn (có thể chọn nhiều mục cùng lúc)'}
+              title={
+                t.key === 'all'
+                  ? 'Bỏ toàn bộ bộ lọc'
+                  : EXCLUSIVE_STAGE_OPPOSITE[t.key as PurchaseStage]
+                    ? 'Bấm để chọn / bỏ chọn. Mục này thay mục đối lập (có mã hoặc chưa có mã).'
+                    : 'Bấm để chọn / bỏ chọn (có thể chọn nhiều mục cùng lúc)'
+              }
             >
               {code != null ? (
                 <span
@@ -1394,7 +1483,7 @@ export default function UnshippedReceivablePage() {
 
       <div className="mt-3">
         <label htmlFor="unshipped-search" className="sr-only">
-          Tìm mã vận chuyển, mã đơn, tên hoặc số điện thoại
+          Tìm mã vận chuyển, mã đơn, mã sản phẩm, ID sản phẩm, mã Taobao hoặc 1688, tên hoặc số điện thoại
         </label>
         <div className="relative">
           <input
@@ -1412,7 +1501,7 @@ export default function UnshippedReceivablePage() {
                 setPage(1);
               }
             }}
-            placeholder="Gõ mã vận chuyển (TQ / EMS), cụm số, mã đơn, mã SP, tên, SĐT — tự lọc ngay không cần Enter"
+            placeholder="Gõ mã VC, mã đơn, mã SP, ID SP, mã 1688/Taobao, mã đơn TQ, tên, SĐT — tự lọc ngay không cần Enter"
             className="w-full rounded-lg border border-gray-300 bg-white py-2 pl-3 pr-36 text-sm focus:border-[#ea580c] focus:outline-none focus:ring-1 focus:ring-[#ea580c]"
           />
           {search.trim() ? (
@@ -1470,13 +1559,14 @@ export default function UnshippedReceivablePage() {
                 </button>
               </span>
             ) : null}
-            {hasAnyFilter ? (
+            {hasAnyFilter || platformFilter ? (
               <button
                 type="button"
                 onClick={() => {
                   setSelectedStages([]);
                   setSelectedTags([]);
                   setShopFilter(null);
+                  setPlatformFilter('');
                   setPage(1);
                 }}
                 className="text-xs font-medium text-gray-500 hover:text-[#ea580c] hover:underline"
@@ -1813,6 +1903,41 @@ export default function UnshippedReceivablePage() {
             >
               <span>{scanOpen ? 'Ẩn quét hàng về' : 'Quét hàng về'}</span>
             </button>
+
+            {/* Ô sổ xuống lọc đơn theo nền tảng / nguồn đơn */}
+            <label
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs transition-colors ${
+                platformFilter
+                  ? 'border-[#ea580c] bg-orange-50 text-[#ea580c]'
+                  : 'border-gray-300 bg-white text-gray-700 hover:border-gray-400'
+              }`}
+              title="Lọc đơn theo nền tảng / nguồn đơn"
+            >
+              <span className="whitespace-nowrap text-gray-500">Nền tảng:</span>
+              <select
+                value={platformFilter}
+                onChange={(e) => {
+                  setPlatformFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="max-w-[11rem] bg-transparent py-0 text-xs font-semibold text-gray-800 focus:outline-none"
+                aria-label="Lọc đơn theo nền tảng"
+              >
+                <option value="">Tất cả nền tảng</option>
+                <option value="channel:web">Web 188.com.vn</option>
+                <option value="channel:zalo">Zalo</option>
+                <option value="channel:facebook">Facebook</option>
+                <option value="channel:other">Đơn ngoài</option>
+                {orderSources.map((src) => {
+                  const label = (src.shop_name || src.name || '').trim() || `Nguồn #${src.id}`;
+                  return (
+                    <option key={src.id} value={`source:${src.id}`}>
+                      {label}
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {refreshing && !initialLoading ? (

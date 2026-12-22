@@ -411,14 +411,19 @@ def purchase_stage_counts(
     db: Session,
     date_from: Optional[datetime] = None,
     date_to: Optional[datetime] = None,
+    order_channel: Optional[str] = None,
+    external_source_id: Optional[int] = None,
 ) -> Dict[str, int]:
     """Số đơn từng mục; có khoảng ngày thì mỗi mục đếm theo mốc ngày admin nhập của mục đó."""
-    from app.crud.order import awaiting_ship_clause
+    from app.crud.order import awaiting_ship_clause, order_platform_clause
 
     has_range = date_from is not None or date_to is not None
+    platform_clause = order_platform_clause(order_channel, external_source_id)
 
     def _count(stage: str, clause) -> int:
         q = db.query(func.count(Order.id)).filter(clause)
+        if platform_clause is not None:
+            q = q.filter(platform_clause)
         if has_range:
             q = q.filter(date_basis_clause(STAGE_DATE_BASIS[stage], date_from, date_to))
         return int(q.scalar() or 0)
@@ -858,8 +863,11 @@ def list_tag_options(
     db: Session,
     date_from: Optional[datetime] = None,
     date_to: Optional[datetime] = None,
+    order_channel: Optional[str] = None,
+    external_source_id: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Tag có sẵn (luôn đảm bảo có bộ mặc định Sửa COD / Đã xác nhận / Đang đóng hàng) + số đơn đang gắn."""
+    from app.crud.order import order_platform_clause
     from app.models.order_tag_option import OrderTagOption
 
     existing = db.query(OrderTagOption).all()
@@ -885,19 +893,22 @@ def list_tag_options(
         .order_by(OrderTagOption.sort_order.asc(), OrderTagOption.id.asc())
         .all()
     )
-    counts = _tag_counts(db)
-    if date_from is not None or date_to is not None:
+    platform_clause = order_platform_clause(order_channel, external_source_id)
+    has_range = date_from is not None or date_to is not None
+    if has_range or platform_clause is not None:
         counts = {}
         for r in rows:
             clause = tag_filter_clause(r.name)
             if clause is None:
                 continue
-            counts[r.name.lower()] = int(
-                db.query(func.count(Order.id))
-                .filter(clause, date_basis_clause(f"{TAG_BASIS_PREFIX}{r.name}", date_from, date_to))
-                .scalar()
-                or 0
-            )
+            q = db.query(func.count(Order.id)).filter(clause)
+            if platform_clause is not None:
+                q = q.filter(platform_clause)
+            if has_range:
+                q = q.filter(date_basis_clause(f"{TAG_BASIS_PREFIX}{r.name}", date_from, date_to))
+            counts[r.name.lower()] = int(q.scalar() or 0)
+    else:
+        counts = _tag_counts(db)
     return [
         {
             "id": r.id,
