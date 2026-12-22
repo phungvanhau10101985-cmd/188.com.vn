@@ -220,6 +220,7 @@ class AdminOrderResponse(OrderResponse):
     admin_tags: List[str] = Field(default_factory=list)
     shipping_weight_grams: Optional[int] = None
     auto_weight_grams: Optional[int] = None
+    packing_seq: Optional[int] = None
     cancelled_reason: Optional[str]
     updated_at: Optional[datetime]
     staff_consultation_contacted: bool = False

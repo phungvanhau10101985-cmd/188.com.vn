@@ -580,6 +580,10 @@ def update_items(
                         order.admin_tags = tags_to_db(
                             [t for t in cur_tags if t.strip().lower() != PACKING_TAG_KEY]
                         )
+            sync_packing_seq(
+                db,
+                sorted((o for o in orders if o.id in packing_sync_order_ids), key=lambda o: o.id),
+            )
         db.query(Order).filter(Order.id.in_(affected_order_ids)).update(
             {Order.updated_at: now}, synchronize_session=False
         )
@@ -799,8 +803,41 @@ def set_order_tags(db: Session, order_id: int, tags: Sequence[str]) -> Order:
         for it in order.items or []:
             if it.packing_at is not None:
                 it.packing_at = None
+    sync_packing_seq(db, [order])
     db.flush()
     return order
+
+
+def _order_has_packing_tag(order: Order) -> bool:
+    return any(t.strip().lower() == PACKING_TAG_KEY for t in tags_from_db(order.admin_tags))
+
+
+def _next_packing_seq(db: Session) -> int:
+    """STT kế tiếp trong đợt đóng hàng: max STT của các đơn còn «Đang đóng hàng» (chưa gửi) + 1.
+
+    Khi mọi đơn của đợt đã gửi EMS / gỡ đóng hàng thì không còn STT nào → đợt mới bắt đầu lại từ 1.
+    """
+    # packing_seq luôn được xoá khi đơn rời «Đang đóng hàng» nên chỉ cần lọc STT còn + chưa gửi
+    # (không lọc theo LIKE tag vì lower() của SQLite không hạ chữ «Đ»).
+    q = db.query(func.max(Order.packing_seq)).filter(
+        Order.packing_seq.isnot(None),
+        Order.shipped_at.is_(None),
+    )
+    return int(q.scalar() or 0) + 1
+
+
+def sync_packing_seq(db: Session, orders: Sequence[Order]) -> None:
+    """Gán STT đợt đóng hàng cho đơn vừa vào «Đang đóng hàng»; xoá STT khi đơn rời trạng thái này."""
+    for order in orders:
+        if order is None:
+            continue
+        has_tag = _order_has_packing_tag(order)
+        if has_tag and order.packing_seq is None:
+            db.flush()
+            order.packing_seq = _next_packing_seq(db)
+            db.flush()
+        elif not has_tag and order.packing_seq is not None:
+            order.packing_seq = None
 
 
 def _tag_counts(db: Session) -> Dict[str, int]:

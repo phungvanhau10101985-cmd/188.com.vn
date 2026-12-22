@@ -553,6 +553,8 @@ export interface AdminOrder {
   admin_tags?: string[];
   /** Trọng lượng đóng gói (gram) do người đóng nhập. */
   shipping_weight_grams?: number | null;
+  /** STT đơn trong đợt đóng hàng hiện tại (1, 2, 3…); null khi không «Đang đóng hàng». */
+  packing_seq?: number | null;
   /** Trọng lượng tự tính từ Product.weight trong DB (gram). */
   auto_weight_grams?: number | null;
   customer_note?: string | null;

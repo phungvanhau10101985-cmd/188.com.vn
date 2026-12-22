@@ -16,7 +16,13 @@ from app.models.order import (
     DepositType as DepositTypeEnum,
     PaymentStatus as PaymentStatusEnum,
 )
-from app.core.security import get_current_user, get_current_user_optional, require_module_permission, verify_recent_admin_auth
+from app.core.security import (
+    get_current_user,
+    get_current_user_optional,
+    require_module_permission,
+    require_module_permission_with_destructive_step_up,
+    verify_recent_admin_auth,
+)
 from app.core.config import settings
 from app.core.secret_hygiene import secret_equals
 from app.services.email_service import (
@@ -731,7 +737,8 @@ def admin_add_order_tag(
 def admin_delete_order_tag(
     option_id: int,
     db: Session = Depends(get_db),
-    current_admin: models.AdminUser = Depends(require_module_permission("orders")),
+    # Xoá tag cần OTP quản trị (step-up); thêm tag thì không.
+    current_admin: models.AdminUser = Depends(require_module_permission_with_destructive_step_up("orders")),
 ):
     """Xoá tag khỏi danh sách và gỡ khỏi mọi đơn đang gắn."""
     from app.services import purchase_flow

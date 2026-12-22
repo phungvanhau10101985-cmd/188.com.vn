@@ -553,6 +553,9 @@ def dispatch_orders_to_ems(
             rem_tags = [t for t in cur_tags if t.strip().lower() != PACKING_TAG_KEY]
             if len(rem_tags) != len(cur_tags):
                 o.admin_tags = tags_to_db(rem_tags)
+            # Rời đợt đóng hàng → xoá STT để đợt sau đánh lại từ 1
+            if getattr(o, "packing_seq", None) is not None:
+                o.packing_seq = None
             for it in o.items or []:
                 if getattr(it, "packing_at", None) is not None:
                     it.packing_at = None

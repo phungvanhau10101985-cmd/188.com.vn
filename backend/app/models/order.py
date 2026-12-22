@@ -150,6 +150,9 @@ class Order(Base):
     admin_tag_stamps = Column(JSON, nullable=True)
     # Trọng lượng đóng gói (gram) do người đóng đơn nhập — ưu tiên hơn Product.weight khi gửi EMS.
     shipping_weight_grams = Column(Integer, nullable=True)
+    # STT đơn trong đợt đóng hàng hiện tại (gõ «8 Đang đóng hàng» lần đầu = 1, lần 2 = 2…).
+    # Tự xoá khi đơn rời «Đang đóng hàng» (gỡ tag / gửi EMS) → đợt sau đánh lại từ 1.
+    packing_seq = Column(Integer, nullable=True)
     cancelled_reason = Column(Text)
     processed_by = Column(Integer, ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True)
     # Nhân viên chốt đơn đã liên hệ tư vấn khách

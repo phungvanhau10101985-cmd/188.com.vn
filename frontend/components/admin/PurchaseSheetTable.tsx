@@ -1040,6 +1040,14 @@ export default function PurchaseSheetTable({
                         </span>
                       ) : null}
                       <span>{PACKING_TAG_NAME}</span>
+                      {order.packing_seq != null ? (
+                        <span
+                          className="inline-flex h-3.5 min-w-[1.2rem] items-center justify-center rounded bg-violet-700 px-1 font-mono text-[10px] font-bold text-white"
+                          title={`Đơn thứ ${order.packing_seq} của đợt đóng hàng hiện tại`}
+                        >
+                          {String(order.packing_seq).padStart(2, '0')}
+                        </span>
+                      ) : null}
                       <button
                         type="button"
                         disabled={busyIds.has(busyKey)}
