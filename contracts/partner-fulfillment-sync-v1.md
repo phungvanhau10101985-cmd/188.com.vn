@@ -50,6 +50,39 @@ Ví dụ: `POST https://nanoai.vn/api/shop-orders/export/<ox_token>/fulfillment-
     "data": [ /* danh sách FulfillmentOrderSyncItem */ ]
   }
   ```
+- Mỗi lần POST tối đa **500** đơn (NanoAI trả `400` nếu vượt); 188 tự chia lô **200 đơn/POST** khi
+  đẩy hàng loạt (nút «Đẩy toàn bộ»).
+- Response `200`: `{ "success": true, "shop": {...}, "stats": { received, updated, unchanged, ems_imported, notified, skipped, errors[] } }`.
+  Push lỗi không cần retry riêng: NanoAI tự kéo cổng 1A định kỳ (~15 phút) nên không mất trạng thái.
+
+### 1C. Báo đơn thay đổi (Notify — NanoAI gọi sang 188 để 188 kéo đơn ngay)
+
+```
+POST https://admin.188.com.vn/api/v1/orders/partner-fulfillment/export/<token>/notify
+```
+
+- Dùng chính `<token>` `fs_...` của cổng 1A (NanoAI đã lưu khi dán link cổng đơn đã gửi) — không cần
+  cấu hình thêm.
+- NanoAI tự gọi (chạy nền, gộp các thay đổi trong 2 giây) khi:
+  - Đơn **vừa đủ điều kiện xuất**: khách cọc đủ / shop xác nhận cọc / đơn sản phẩm **không cần cọc** vừa tạo.
+  - Đơn **bị huỷ**.
+- Body (tuỳ chọn, 188 không dùng dữ liệu đơn trong body):
+  `{ "contract": "deposited-orders-export", "version": 1, "event": "orders_changed", "sent_at": "..." }`
+- 188 trả `202` `{ "success": true, "accepted": true, "queued": "started" | "merged" }` rồi kéo
+  `deposited-orders-export` của nguồn đó ngay ở luồng nền (báo dồn dập chỉ chạy 1 luồng + 1 lượt bù).
+  Vì 188 luôn tự kéo lại nên gọi lặp hay giả mạo cũng chỉ làm 188 kéo thêm một lần.
+- Lỗi: token sai → `404`; cổng hoặc nguồn đang tắt → `403`.
+- Notify hỏng (mạng, 188 bảo trì…) không ảnh hưởng: 188 vẫn kéo định kỳ 10 phút/lần.
+- Tắt: NanoAI `PARTNER_HUB_ORDER_NOTIFY_ENABLED=false`; 188 `EXTERNAL_ORDER_NOTIFY_ENABLED=false`.
+
+### Bản đồ cổng API hai chiều
+
+| # | Chiều | Cổng | Ai gọi | Khi nào |
+|---|---|---|---|---|
+| 1 | NanoAI → 188 (kéo) | `GET nanoai.vn/api/shop-orders/export/<ox_token>` | 188 | 10 phút/lần + «Đồng bộ ngay» + khi nhận Notify |
+| 2 | NanoAI → 188 (báo) | `POST admin.188.com.vn/api/v1/orders/partner-fulfillment/export/<fs_token>/notify` | NanoAI | Đơn vừa đã cọc / không cần cọc / huỷ |
+| 3 | 188 → NanoAI (đẩy) | `POST nanoai.vn/api/shop-orders/export/<ox_token>/fulfillment-sync` | 188 | Bấm Gửi hàng EMS, đổi trạng thái mua TQ / về kho / đóng hàng / tracking EMS / giao / hoàn / huỷ |
+| 4 | 188 → NanoAI (kéo) | `GET admin.188.com.vn/api/v1/orders/partner-fulfillment/export/<fs_token>` | NanoAI | ~15 phút/lần + «Đồng bộ ngay / Kéo lại toàn bộ» |
 
 ## 2. Cấu trúc một bản ghi đơn trong `data[]`
 
@@ -122,3 +155,5 @@ Ví dụ: `POST https://nanoai.vn/api/shop-orders/export/<ox_token>/fulfillment-
 
 - Mọi thao tác bên NanoAI là **idempotent** theo `(partner_id, external_order_id)` và `(partner_id, reference_code)`: gọi Push hay Pull nhiều lần không tạo bản ghi EMS trùng và không gửi email trùng cho khách nếu trạng thái/mã vận đơn không đổi.
 - Khi NanoAI cập nhật `shipping_status = 'shipping'` / `delivered`, 188 khi kéo lại cổng `deposited-orders-export` sẽ giữ nguyên đơn đã gửi trên 188 (`unchanged`) — không gây vòng lặp đồng bộ.
+- Nếu NanoAI báo `shipping` / `delivered` / `returned` mà **188 chưa gửi** đơn đó (shop tự gửi), 188 gắn tag
+  **«Shop đã tự gửi»** + ghi chú một lần để không đặt TQ / gửi trùng; không tự huỷ hay đổi trạng thái đơn 188.

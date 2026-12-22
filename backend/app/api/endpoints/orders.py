@@ -1260,6 +1260,27 @@ def partner_fulfillment_export_portal(
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
+@router.post("/partner-fulfillment/export/{token}/notify", status_code=202)
+def partner_order_notify(
+    token: str,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    """NanoAI báo đơn đã cọc / không cần cọc / huỷ vừa thay đổi → 188 kéo cổng xuất đơn của nguồn ngay.
+
+    Không nhận dữ liệu đơn từ body (188 luôn tự kéo lại qua cổng deposited-orders-export),
+    nên gọi lặp hay giả mạo cũng chỉ làm 188 kéo thêm một lần. Hợp đồng: contracts/partner-fulfillment-sync-v1.md §1C.
+    """
+    from app.services import partner_fulfillment_export as partner_sync_svc
+
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Robots-Tag"] = "noindex"
+    try:
+        return partner_sync_svc.handle_partner_order_notify(db, token)
+    except partner_sync_svc.PartnerFulfillmentExportError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
 @router.post("/admin/external", response_model=schemas.AdminOrderResponse)
 def admin_create_external_order(
     body: schemas.order.ExternalOrderCreate,

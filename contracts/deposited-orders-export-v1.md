@@ -100,5 +100,9 @@ Quy ước:
 - Đơn đã có → cập nhật thông tin khách, tiền cọc, trạng thái huỷ. Dòng hàng chỉ thay khi 188
   **chưa** nhập mã đơn TQ / mã VC / đã nhận cho đơn đó (không ghi đè việc đã làm).
 - `status = "cancelled"` → huỷ đơn trên 188 nếu chưa gửi EMS.
+- `status` = `shipping` / `delivered` / `returned` với đơn đã có mà 188 chưa gửi → gắn tag «Shop đã tự gửi»
+  (shop tự gửi, 188 không đặt TQ / gửi trùng). Đơn mới ở các trạng thái này không tạo trên 188.
+- Ngoài chu kỳ 10 phút, NanoAI gọi `POST …/partner-fulfillment/export/<fs_token>/notify` (xem
+  `partner-fulfillment-sync-v1.md` §1C) ngay khi đơn vừa đã cọc / không cần cọc / huỷ để 188 kéo liền.
 - Mốc `updated_since` lần sau = `server_time` của lần chạy thành công trước (lưu sau khi xử lý hết
   mọi trang).

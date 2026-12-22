@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit, urlunsplit
@@ -37,6 +38,8 @@ MAX_EXPORT_LIMIT = 200
 OUTBOUND_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{24,80}$")
 _PARTNER_CODE_RE = re.compile(r"Mã bên shop:\s*([A-Za-z0-9_-]{2,64})", re.IGNORECASE)
 _PUSH_TIMEOUT_SECONDS = 15.0
+# NanoAI nhận tối đa 500 đơn / lần POST — chia lô nhỏ hơn để «Push toàn bộ» không bị 400.
+PUSH_BATCH_SIZE = 200
 _PACKING_TAG = "đang đóng hàng"
 
 PostFn = Callable[[str, Dict[str, Any]], Tuple[int, str]]
@@ -519,32 +522,36 @@ def push_orders_to_partner_sync(
         if not push_url:
             continue
         touched_sources += 1
-        payload = {
-            "contract": FULFILLMENT_SYNC_CONTRACT,
-            "version": FULFILLMENT_SYNC_VERSION,
-            "hub_name": "188.com.vn",
-            "sent_at": _iso_utc(now_utc),
-            "data": [serialize_fulfillment_order(o, ems_by_oid.get(o.id)) for o in src_orders],
-        }
-        try:
-            status_code, body_text = sender(push_url, payload)
-            src.last_push_at = now_utc
-            if 200 <= status_code < 300:
-                src.last_push_ok = True
-                src.last_push_error = None
-                pushed_count += len(src_orders)
-            else:
-                err_msg = f"HTTP {status_code}: {body_text[:200]}"
-                src.last_push_ok = False
-                src.last_push_error = err_msg[:1000]
-                errors.append(f"{src.name}: {err_msg}")
-        except Exception as exc:  # noqa: BLE001
-            err_msg = f"{exc.__class__.__name__}: {exc}"
-            src.last_push_at = now_utc
+        src_errors: List[str] = []
+        src_pushed = 0
+        for start in range(0, len(src_orders), PUSH_BATCH_SIZE):
+            chunk = src_orders[start : start + PUSH_BATCH_SIZE]
+            payload = {
+                "contract": FULFILLMENT_SYNC_CONTRACT,
+                "version": FULFILLMENT_SYNC_VERSION,
+                "hub_name": "188.com.vn",
+                "sent_at": _iso_utc(now_utc),
+                "data": [serialize_fulfillment_order(o, ems_by_oid.get(o.id)) for o in chunk],
+            }
+            try:
+                status_code, body_text = sender(push_url, payload)
+                if 200 <= status_code < 300:
+                    src_pushed += len(chunk)
+                else:
+                    src_errors.append(f"HTTP {status_code}: {body_text[:200]}")
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"{exc.__class__.__name__}: {exc}"
+                src_errors.append(err_msg)
+                logger.warning("partner fulfillment push failed (source=%s): %s", sid, err_msg)
+        src.last_push_at = now_utc
+        pushed_count += src_pushed
+        if not src_errors:
+            src.last_push_ok = True
+            src.last_push_error = None
+        else:
             src.last_push_ok = False
-            src.last_push_error = err_msg[:1000]
-            errors.append(f"{src.name}: {err_msg}")
-            logger.warning("partner fulfillment push failed (source=%s): %s", sid, err_msg)
+            src.last_push_error = src_errors[0][:1000]
+            errors.extend(f"{src.name}: {e}" for e in src_errors)
 
     db.commit()
     return {"pushed": pushed_count, "sources": touched_sources, "errors": errors}
@@ -608,3 +615,112 @@ def enqueue_partner_fulfillment_push(order_ids: Sequence[int]) -> None:
             db.close()
 
     threading.Thread(target=_worker, name="partner-fulfillment-push", daemon=True).start()
+
+
+# ---------- Cổng báo đơn thay đổi (NanoAI → 188, kéo ngay thay vì chờ 10 phút) ----------
+
+_NOTIFY_RETRY_SECONDS = 5.0
+_NOTIFY_MAX_LOCK_RETRIES = 3
+_notify_guard = threading.Lock()
+_notify_state: Dict[int, Dict[str, bool]] = {}
+
+SyncRunner = Callable[[int], None]
+
+
+def resolve_notify_source(db: Session, token: str) -> ExternalOrderSource:
+    """Tra nguồn đơn theo token cổng (fs_...). 404 token sai, 403 nguồn/cổng đang tắt."""
+    tok = (token or "").strip()
+    if not tok or not OUTBOUND_TOKEN_RE.match(tok):
+        raise PartnerFulfillmentExportError("Link cổng không tồn tại hoặc đã bị thay.", status_code=404)
+    src = db.query(ExternalOrderSource).filter(ExternalOrderSource.outbound_token == tok).first()
+    if src is None:
+        raise PartnerFulfillmentExportError("Link cổng không tồn tại hoặc đã bị thay.", status_code=404)
+    if not src.outbound_enabled:
+        raise PartnerFulfillmentExportError("188 đang tạm tắt cổng đồng bộ cho nguồn này.", status_code=403)
+    if not src.enabled:
+        raise PartnerFulfillmentExportError("188 đang tắt kéo đơn từ nguồn này.", status_code=403)
+    return src
+
+
+def _default_sync_runner(source_id: int) -> None:
+    from app.db.session import SessionLocal
+    from app.services import external_order_sync as sync_svc
+
+    for attempt in range(_NOTIFY_MAX_LOCK_RETRIES + 1):
+        db = SessionLocal()
+        try:
+            src = db.get(ExternalOrderSource, source_id)
+            if src is None or not src.enabled:
+                return
+            sync_svc.sync_source(db, src)
+            return
+        except sync_svc.OrderSourceError as exc:
+            # Nguồn đang đồng bộ (daemon/tiến trình khác) → thử lại để không sót đơn vừa báo.
+            if "đang đồng bộ" in str(exc) and attempt < _NOTIFY_MAX_LOCK_RETRIES:
+                time.sleep(_NOTIFY_RETRY_SECONDS)
+                continue
+            logger.warning("order source notify sync %s: %s", source_id, exc)
+            return
+        finally:
+            db.close()
+
+
+def enqueue_source_sync(source_id: int, *, runner: Optional[SyncRunner] = None, background: bool = True) -> bool:
+    """Xếp hàng kéo đơn ngay cho 1 nguồn. Gọi dồn dập chỉ chạy tối đa 1 luồng + 1 lượt bù.
+
+    Trả True nếu bắt đầu luồng mới, False nếu đã gộp vào luồng đang chạy.
+    """
+    run = runner or _default_sync_runner
+    sid = int(source_id)
+    with _notify_guard:
+        st = _notify_state.setdefault(sid, {"running": False, "pending": False})
+        if st["running"]:
+            st["pending"] = True
+            return False
+        st["running"] = True
+        st["pending"] = False
+
+    def _loop() -> None:
+        try:
+            while True:
+                try:
+                    run(sid)
+                except Exception:  # noqa: BLE001
+                    logger.exception("order source notify sync failed (source=%s)", sid)
+                with _notify_guard:
+                    st = _notify_state[sid]
+                    if not st["pending"]:
+                        st["running"] = False
+                        return
+                    st["pending"] = False
+        except BaseException:
+            with _notify_guard:
+                _notify_state[sid]["running"] = False
+            raise
+
+    if background:
+        threading.Thread(target=_loop, name=f"order-source-notify-{sid}", daemon=True).start()
+    else:
+        _loop()
+    return True
+
+
+def handle_partner_order_notify(
+    db: Session,
+    token: str,
+    *,
+    runner: Optional[SyncRunner] = None,
+    background: bool = True,
+) -> Dict[str, Any]:
+    """NanoAI báo có đơn đã cọc / không cần cọc / huỷ vừa đổi → 188 kéo ngay cổng xuất của nguồn."""
+    if (os.getenv("EXTERNAL_ORDER_NOTIFY_ENABLED", "true") or "").strip().lower() in ("0", "false", "no", "off"):
+        raise PartnerFulfillmentExportError("188 đang tắt nhận báo đơn tức thời.", status_code=403)
+    src = resolve_notify_source(db, token)
+    started = enqueue_source_sync(int(src.id), runner=runner, background=background)
+    return {
+        "success": True,
+        "accepted": True,
+        "source": {"id": src.id, "name": src.shop_name or src.name},
+        "queued": "started" if started else "merged",
+        "server_time": _iso_utc(datetime.now(timezone.utc)),
+    }

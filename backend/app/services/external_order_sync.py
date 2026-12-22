@@ -39,6 +39,9 @@ HTTP_TIMEOUT_SECONDS = 25.0
 CONTRACT_NAME = "deposited-orders-export"
 # Đơn bên nguồn đã giao/đang giao: shop tự gửi rồi — không kéo về luồng đặt TQ của 188.
 _REMOTE_DONE_STATUSES = {"shipping", "delivered", "completed", "returned"}
+# Đơn đã có trên 188 nhưng shop báo đã tự gửi (188 chưa gửi) → gắn tag cảnh báo, không mua/gửi trùng.
+SHOP_SELF_SHIPPED_TAG = "Shop đã tự gửi"
+_LOCAL_SHIPPED_STATUSES = {"shipping", "delivered", "completed", "returned"}
 
 FetchFn = Callable[[str], Dict[str, Any]]
 
@@ -359,6 +362,36 @@ def _status_val(order: Order) -> str:
     return str(getattr(order.status, "value", order.status) or "")
 
 
+def _shipped_on_188(db: Session, order: Order) -> bool:
+    """188 đã gửi đơn này chưa (trạng thái, mã vận đơn, ngày gửi hoặc bản ghi Vận chuyển EMS)."""
+    if _shipped(order) or _status_val(order).lower() in _LOCAL_SHIPPED_STATUSES:
+        return True
+    from app.services import partner_fulfillment_export as out_svc
+
+    ems = out_svc._load_ems_records_for_orders(db, [order]).get(order.id)
+    return out_svc._is_shipped_order(order, ems)
+
+
+def _flag_shop_self_shipped(order: Order, source: ExternalOrderSource, code: str, remote_status: str) -> bool:
+    """Gắn tag «Shop đã tự gửi» + ghi chú một lần. Trả True nếu vừa gắn."""
+    from app.services.purchase_flow import MAX_TAGS, tags_from_db, tags_to_db
+
+    cur = tags_from_db(order.admin_tags)
+    key = SHOP_SELF_SHIPPED_TAG.lower()
+    if any(t.strip().lower() == key for t in cur):
+        return False
+    if len(cur) < MAX_TAGS:
+        order.admin_tags = tags_to_db([*cur, SHOP_SELF_SHIPPED_TAG])
+    shop = source.shop_name or source.name or "Shop ngoài"
+    label = {"delivered": "giao xong", "completed": "giao xong", "returned": "bị hoàn"}.get(remote_status, "tự gửi")
+    line = (
+        f"[{shop}] Shop báo đơn {code} đã {label} (trạng thái bên shop: {remote_status}) lúc "
+        f"{datetime.now().strftime('%d/%m/%Y %H:%M')} — kiểm tra lại trước khi đặt TQ / gửi EMS."
+    )
+    order.admin_notes = f"{order.admin_notes}\n{line}" if (order.admin_notes or "").strip() else line
+    return True
+
+
 # ---------- Upsert ----------
 
 
@@ -437,6 +470,12 @@ def upsert_remote_order(db: Session, source: ExternalOrderSource, row: Dict[str,
         return "cancelled"
     if st == OrderStatus.CANCELLED.value:
         return "unchanged"  # 188 đã huỷ tay — giữ nguyên.
+    if remote_status in _REMOTE_DONE_STATUSES and not _shipped_on_188(db, order):
+        # Shop đã tự gửi (188 chưa gửi): cảnh báo để không đặt TQ / gửi trùng; không sửa gì thêm.
+        if _flag_shop_self_shipped(order, source, code, remote_status):
+            order.updated_at = datetime.now(timezone.utc)
+            return "updated"
+        return "unchanged"
 
     changed = False
     if remote_created_at is not None and order.created_at is not None:
