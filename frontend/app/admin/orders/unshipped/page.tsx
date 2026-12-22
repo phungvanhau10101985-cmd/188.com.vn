@@ -261,19 +261,38 @@ const AUTO_ONLY_STAGES = new Set<PurchaseStage>([
   'waiting_arrival',
 ]);
 
-/** Cặp lọc đối lập: bấm mục sau cùng thì bỏ mục kia (có mã ↔ chưa có mã). */
-const EXCLUSIVE_STAGE_OPPOSITE: Partial<Record<PurchaseStage, PurchaseStage>> = {
-  has_tq_order: 'no_tq_order',
-  no_tq_order: 'has_tq_order',
-  has_tracking: 'no_tracking',
-  no_tracking: 'has_tracking',
+/** Mục luồng chưa gửi — không đứng cùng «Đã gửi». */
+const CHINA_OPEN_STAGES: PurchaseStage[] = [
+  'need_purchase',
+  'purchased',
+  'has_tq_order',
+  'no_tq_order',
+  'no_tracking',
+  'has_tracking',
+  'waiting_arrival',
+  'ready_to_ship',
+];
+
+/** Cặp lọc đối lập: bấm mục sau cùng thì bỏ các mục mâu thuẫn. */
+const EXCLUSIVE_STAGE_CONFLICTS: Partial<Record<PurchaseStage, PurchaseStage[]>> = {
+  purchased: ['shipped'],
+  has_tq_order: ['no_tq_order', 'shipped'],
+  no_tq_order: ['has_tq_order', 'has_tracking', 'shipped'],
+  has_tracking: ['no_tracking', 'no_tq_order', 'shipped'],
+  no_tracking: ['has_tracking', 'ready_to_ship', 'shipped'],
+  waiting_arrival: ['ready_to_ship', 'shipped'],
+  ready_to_ship: ['waiting_arrival', 'no_tracking', 'shipped'],
+  shipped: CHINA_OPEN_STAGES,
 };
 
 function togglePurchaseStage(prev: PurchaseStage[], key: PurchaseStage): PurchaseStage[] {
   const clean: PurchaseStage[] = prev.filter((x) => x !== 'all_orders');
   if (clean.includes(key)) return clean.filter((x) => x !== key);
-  const opposite = EXCLUSIVE_STAGE_OPPOSITE[key];
-  const next = opposite ? clean.filter((x) => x !== opposite) : clean;
+  // Chưa đặt hàng: các mục sau (đã đặt, mã TQ, mã VC, chờ gửi…) không thể cùng tồn tại.
+  if (key === 'need_purchase') return ['need_purchase'];
+  const withoutNeedPurchase = clean.filter((x) => x !== 'need_purchase');
+  const conflicts = new Set(EXCLUSIVE_STAGE_CONFLICTS[key] || []);
+  const next = conflicts.size > 0 ? withoutNeedPurchase.filter((x) => !conflicts.has(x)) : withoutNeedPurchase;
   return [...next, key];
 }
 
@@ -429,7 +448,7 @@ export default function UnshippedReceivablePage() {
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
-  const [dateFilterMode, setDateFilterMode] = useState<OrderDateFilterMode>('week');
+  const [dateFilterMode, setDateFilterMode] = useState<OrderDateFilterMode>('all');
   const [selectedDayYmd, setSelectedDayYmd] = useState<string>(() => formatYmd(new Date()));
   const [selectedWeekMondayYmd, setSelectedWeekMondayYmd] = useState<string>(() => getCurrentWeekYmd().fromYmd);
   const [selectedMonthYm, setSelectedMonthYm] = useState<string>(() => formatYm(new Date()));
@@ -439,7 +458,7 @@ export default function UnshippedReceivablePage() {
   const [scanOpen, setScanOpen] = useState(false);
   const [detailOrder, setDetailOrder] = useState<AdminOrder | null>(null);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
-  const [selectedStages, setSelectedStages] = useState<PurchaseStage[]>([]);
+  const [selectedStages, setSelectedStages] = useState<PurchaseStage[]>(['all_orders']);
   const [stageCounts, setStageCounts] = useState<Record<PurchaseStage | 'awaiting_ship', number> | null>(null);
   const [externalOpen, setExternalOpen] = useState(false);
   const [sourcesOpen, setSourcesOpen] = useState(false);
@@ -1164,8 +1183,10 @@ export default function UnshippedReceivablePage() {
                   setSelectedStages((prev) => (prev.includes('all_orders') ? [] : ['all_orders']));
                 } else {
                   const key = t.key as PurchaseStage;
-                  noteFilterClicked(`stage:${key}`, !selectedStages.includes(key));
+                  const selecting = !selectedStages.includes(key);
+                  noteFilterClicked(`stage:${key}`, selecting);
                   setSelectedStages((prev) => togglePurchaseStage(prev, key));
+                  if (key === 'need_purchase' && selecting) setSelectedTags([]);
                 }
                 setPage(1);
               }}
@@ -1176,9 +1197,13 @@ export default function UnshippedReceivablePage() {
               title={
                 t.key === 'all'
                   ? 'Bỏ toàn bộ bộ lọc'
-                  : EXCLUSIVE_STAGE_OPPOSITE[t.key as PurchaseStage]
-                    ? 'Bấm để chọn / bỏ chọn. Mục này thay mục đối lập (có mã hoặc chưa có mã).'
-                    : 'Bấm để chọn / bỏ chọn (có thể chọn nhiều mục cùng lúc)'
+                  : t.key === 'need_purchase'
+                    ? 'Bấm để chọn / bỏ chọn. Chưa đặt hàng thì bỏ hết các mục và tag khác.'
+                    : t.key === 'shipped'
+                      ? 'Bấm để chọn / bỏ chọn. Đã gửi thì bỏ các mục luồng chưa gửi.'
+                      : EXCLUSIVE_STAGE_CONFLICTS[t.key as PurchaseStage]
+                        ? 'Bấm để chọn / bỏ chọn. Mục này thay các mục mâu thuẫn đang bật.'
+                        : 'Bấm để chọn / bỏ chọn (có thể chọn nhiều mục cùng lúc)'
               }
             >
               {code != null ? (
@@ -1229,6 +1254,9 @@ export default function UnshippedReceivablePage() {
                       ? prev.filter((x) => x.toLowerCase() !== t.tag.toLowerCase())
                       : [...prev, t.tag],
                   );
+                  if (!selected) {
+                    setSelectedStages((prev) => prev.filter((x) => x !== 'need_purchase'));
+                  }
                   setPage(1);
                 }}
                 className={`inline-flex items-center gap-1.5 py-1.5 pl-2 ${isLocked ? 'pr-2.5' : 'pr-1'}`}
@@ -1559,14 +1587,24 @@ export default function UnshippedReceivablePage() {
                 </button>
               </span>
             ) : null}
-            {hasAnyFilter || platformFilter ? (
+            {!(
+              selectedStages.length === 1 &&
+              selectedStages[0] === 'all_orders' &&
+              selectedTags.length === 0 &&
+              !shopFilter &&
+              !platformFilter &&
+              dateFilterMode === 'all'
+            ) ? (
               <button
                 type="button"
                 onClick={() => {
-                  setSelectedStages([]);
+                  setSelectedStages(['all_orders']);
                   setSelectedTags([]);
                   setShopFilter(null);
                   setPlatformFilter('');
+                  setDateFilterMode('all');
+                  setDateBasisOverride(null);
+                  setLastFilterKey(null);
                   setPage(1);
                 }}
                 className="text-xs font-medium text-gray-500 hover:text-[#ea580c] hover:underline"

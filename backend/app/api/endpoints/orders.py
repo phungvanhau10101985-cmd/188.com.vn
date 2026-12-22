@@ -590,11 +590,15 @@ def admin_get_orders(
             "filtered_total": filtered_total,
         },
     }
-    if preset in ("deposited_no_ems", "awaiting_ship") and not (q or "").strip():
+    if (
+        preset in ("deposited_no_ems", "awaiting_ship")
+        or (include_external_synced and bool(purchase_stage))
+    ) and not (q or "").strip():
+        rec_preset = preset if preset in ("deposited_no_ems", "awaiting_ship") else "awaiting_ship"
         payload["receivable"] = crud.order.summarize_deposited_without_ems(
             db,
-            preset,
-            include_external_synced=(include_external_synced or preset == "awaiting_ship"),
+            rec_preset,
+            include_external_synced=(include_external_synced or rec_preset == "awaiting_ship"),
             order_channel=order_channel,
             external_source_id=external_source_id,
         )
