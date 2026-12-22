@@ -270,7 +270,7 @@ const EXCLUSIVE_STAGE_OPPOSITE: Partial<Record<PurchaseStage, PurchaseStage>> = 
 };
 
 function togglePurchaseStage(prev: PurchaseStage[], key: PurchaseStage): PurchaseStage[] {
-  const clean = prev.filter((x) => x !== 'all_orders');
+  const clean: PurchaseStage[] = prev.filter((x) => x !== 'all_orders');
   if (clean.includes(key)) return clean.filter((x) => x !== key);
   const opposite = EXCLUSIVE_STAGE_OPPOSITE[key];
   const next = opposite ? clean.filter((x) => x !== opposite) : clean;
