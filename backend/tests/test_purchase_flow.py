@@ -8,7 +8,7 @@ from sqlalchemy.orm import sessionmaker
 from app.db.base import Base
 from app.models.category import Category
 from app.models.order import Order, OrderItem
-from app.models.order_shipment import EmsShippingRecord, OrderShipmentEvent
+from app.models.order_shipment import EmsShippingImportBatchRow, EmsShippingRecord, OrderShipmentEvent
 from app.models.order_tag_option import OrderTagOption
 from app.models.product import Product
 from app.services import purchase_flow as pf
@@ -26,6 +26,7 @@ def db():
             OrderItem.__table__,
             OrderShipmentEvent.__table__,
             EmsShippingRecord.__table__,
+            EmsShippingImportBatchRow.__table__,
             OrderTagOption.__table__,
         ],
     )

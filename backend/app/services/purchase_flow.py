@@ -15,7 +15,7 @@ Một dòng «đã mua» khi đã đánh dấu đã mua (purchased_at) hoặc đ
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -66,6 +66,10 @@ _OPEN_STATUSES = [
     OrderStatus.PROCESSING.value,
     OrderStatus.SHIPPING.value,
 ]
+
+
+# Khoá advisory PostgreSQL dùng chung khi cấp số gói / mã EMS trong ngày.
+_PACKAGE_NUMBER_LOCK_KEY = 188_080_001
 
 
 class PurchaseFlowError(ValueError):
@@ -553,6 +557,8 @@ def update_items(
         if received is not None:
             it.received_at = (it.received_at or now) if received else None
         if packing is not None:
+            if packing and it.packing_at is None:
+                _assert_item_can_be_packed(db, it)
             it.packing_at = (it.packing_at or now) if packing else None
             if it.order_id is not None:
                 packing_sync_order_ids.add(int(it.order_id))
@@ -803,8 +809,11 @@ def set_order_tags(db: Session, order_id: int, tags: Sequence[str]) -> Order:
     if order is None:
         raise PurchaseFlowError("Không tìm thấy đơn")
     clean = normalize_tags(tags)
+    adds_packing = any(t.strip().lower() == PACKING_TAG_KEY for t in clean)
+    if adds_packing and not _order_has_packing_tag(order):
+        _assert_order_can_be_packed(db, order)
     order.admin_tags = tags_to_db(clean)
-    if not any(t.strip().lower() == PACKING_TAG_KEY for t in clean):
+    if not adds_packing:
         for it in order.items or []:
             if it.packing_at is not None:
                 it.packing_at = None
@@ -817,32 +826,125 @@ def _order_has_packing_tag(order: Order) -> bool:
     return any(t.strip().lower() == PACKING_TAG_KEY for t in tags_from_db(order.admin_tags))
 
 
-def _next_packing_seq(db: Session) -> int:
-    """STT kế tiếp trong đợt đóng hàng: max STT của các đơn còn «Đang đóng hàng» (chưa gửi) + 1.
+def _order_is_shipped(db: Session, order: Order) -> bool:
+    """Đơn đang hiện «Đã gửi» (cùng điều kiện với nhãn trên bảng và shipped_orders_clause)."""
+    status = getattr(order.status, "value", order.status) or ""
+    if status in (OrderStatus.SHIPPING.value, OrderStatus.DELIVERED.value, OrderStatus.COMPLETED.value):
+        return True
+    if order.shipped_at is not None or (order.tracking_number or "").strip():
+        return True
+    return bool(db.query(Order.id).filter(Order.id == order.id, _ems_code_exists()).first())
 
-    Khi mọi đơn của đợt đã gửi EMS / gỡ đóng hàng thì không còn STT nào → đợt mới bắt đầu lại từ 1.
-    """
-    # packing_seq luôn được xoá khi đơn rời «Đang đóng hàng» nên chỉ cần lọc STT còn + chưa gửi
-    # (không lọc theo LIKE tag vì lower() của SQLite không hạ chữ «Đ»).
-    q = db.query(func.max(Order.packing_seq)).filter(
-        Order.packing_seq.isnot(None),
-        Order.shipped_at.is_(None),
+
+def _assert_order_can_be_packed(db: Session, order: Order) -> None:
+    status = getattr(order.status, "value", order.status) or ""
+    if status == OrderStatus.RETURNED.value:
+        raise PurchaseFlowError(f"Đơn {order.order_code} đã hoàn — không gắn «{PACKING_TAG_NAME}» được")
+    if status == OrderStatus.CANCELLED.value:
+        raise PurchaseFlowError(f"Đơn {order.order_code} đã huỷ — không gắn «{PACKING_TAG_NAME}» được")
+    if _order_is_shipped(db, order):
+        raise PurchaseFlowError(f"Đơn {order.order_code} đã gửi — không gắn «{PACKING_TAG_NAME}» được")
+
+
+def _assert_item_can_be_packed(db: Session, item: OrderItem) -> None:
+    if (item.purchase_status or "").strip():
+        raise PurchaseFlowError(
+            f"«{(item.product_name or '')[:40]}» đã hết hàng / lỗi / huỷ — không gắn «{PACKING_TAG_NAME}» được"
+        )
+    if item.order is not None:
+        _assert_order_can_be_packed(db, item.order)
+
+
+def clear_order_packing(order: Order) -> None:
+    """Gỡ «Đang đóng hàng» khỏi đơn, từng dòng hàng và số gói."""
+    cur_tags = tags_from_db(order.admin_tags)
+    rem_tags = [t for t in cur_tags if t.strip().lower() != PACKING_TAG_KEY]
+    if len(rem_tags) != len(cur_tags):
+        order.admin_tags = tags_to_db(rem_tags)
+    order.packing_seq = None
+    order.packing_seq_date = None
+    for it in order.items or []:
+        if it.packing_at is not None:
+            it.packing_at = None
+
+
+def lock_package_numbers(db: Session) -> None:
+    """Khoá cấp số gói tới hết transaction để 2 người gõ cùng lúc không trùng số (chỉ PostgreSQL)."""
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(select(func.pg_advisory_xact_lock(_PACKAGE_NUMBER_LOCK_KEY)))
+
+
+def max_reserved_packing_seq(db: Session, day: date) -> int:
+    """Số gói lớn nhất của ngày đang được giữ bởi đơn «Đang đóng hàng»."""
+    return int(
+        db.query(func.max(Order.packing_seq)).filter(Order.packing_seq_date == day).scalar() or 0
     )
-    return int(q.scalar() or 0) + 1
+
+
+def _next_packing_seq(db: Session, day: date) -> int:
+    """Số gói kế tiếp trong ngày = lớn nhất (mã EMS đã cấp trong ngày, số đang giữ) + 1."""
+    from app.services.purchase_ems_dispatch import used_ems_ref_numbers
+
+    return max(max(used_ems_ref_numbers(db, day), default=0), max_reserved_packing_seq(db, day)) + 1
+
+
+def _stale_packing_filter(day: date):
+    return and_(
+        Order.packing_seq.isnot(None),
+        or_(Order.packing_seq_date.is_(None), Order.packing_seq_date != day),
+    )
+
+
+def roll_over_packing_seq(db: Session) -> bool:
+    """Sang ngày mới: đơn đóng dở từ hôm trước được đánh lại số theo ngày hôm nay, giữ thứ tự cũ.
+
+    Trả True nếu có thay đổi (caller commit).
+    """
+    from app.services.purchase_ems_dispatch import vn_today
+
+    today = vn_today()
+    if db.query(Order.id).filter(_stale_packing_filter(today)).first() is None:
+        return False
+    lock_package_numbers(db)
+    stale = (
+        db.query(Order)
+        .filter(_stale_packing_filter(today))
+        .populate_existing()
+        .all()
+    )
+    stale.sort(key=lambda o: (o.packing_seq_date or date.min, o.packing_seq, o.id))
+    next_seq = _next_packing_seq(db, today)
+    for order in stale:
+        if order.shipped_at is not None:
+            order.packing_seq = None
+            order.packing_seq_date = None
+            continue
+        order.packing_seq = next_seq
+        order.packing_seq_date = today
+        next_seq += 1
+    db.flush()
+    return True
 
 
 def sync_packing_seq(db: Session, orders: Sequence[Order]) -> None:
-    """Gán STT đợt đóng hàng cho đơn vừa vào «Đang đóng hàng»; xoá STT khi đơn rời trạng thái này."""
+    """Cấp số gói trong ngày cho đơn vừa vào «Đang đóng hàng»; xoá số khi đơn rời trạng thái này."""
+    from app.services.purchase_ems_dispatch import vn_today
+
     for order in orders:
         if order is None:
             continue
         has_tag = _order_has_packing_tag(order)
         if has_tag and order.packing_seq is None:
             db.flush()
-            order.packing_seq = _next_packing_seq(db)
+            roll_over_packing_seq(db)
+            lock_package_numbers(db)
+            today = vn_today()
+            order.packing_seq = _next_packing_seq(db, today)
+            order.packing_seq_date = today
             db.flush()
         elif not has_tag and order.packing_seq is not None:
             order.packing_seq = None
+            order.packing_seq_date = None
 
 
 def _tag_counts(db: Session) -> Dict[str, int]:

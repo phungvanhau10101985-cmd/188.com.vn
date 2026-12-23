@@ -314,7 +314,7 @@ export default function EmsDispatchModal({ open, orders, sourceLabel, skippedWar
               />
             </label>
             <span className="rounded bg-blue-50 px-2 py-0.5 font-mono text-[11px] font-medium text-blue-700">
-              Mã tự tăng: {refPrefix}01…
+              Mã EMS: {refPrefix} + số gói
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -356,12 +356,19 @@ export default function EmsDispatchModal({ open, orders, sourceLabel, skippedWar
 
         {skippedWarnings && skippedWarnings.length > 0 ? (
           <div className="mx-4 mt-2 shrink-0 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900" role="status">
-            <p className="font-semibold">Đã chặn {skippedWarnings.length} đơn chưa đóng đủ sản phẩm (chưa đưa vào gói gửi):</p>
+            <p className="font-semibold">
+              {skippedWarnings.length} đơn dưới đây KHÔNG gửi lần này vì chưa đóng đủ sản phẩm (đơn vẫn ở lại bảng, chưa chuyển «Đã gửi»):
+            </p>
             <ul className="mt-1 list-disc space-y-0.5 pl-4">
               {skippedWarnings.map((msg, i) => (
                 <li key={i}>{msg}</li>
               ))}
             </ul>
+            {parcels.length > 0 ? (
+              <p className="mt-1">
+                <strong>{parcels.length} gói trong danh sách bên dưới đã đóng đủ</strong> — bấm xác nhận thì chỉ các gói này được gửi.
+              </p>
+            ) : null}
           </div>
         ) : null}
 
@@ -390,6 +397,10 @@ export default function EmsDispatchModal({ open, orders, sourceLabel, skippedWar
               {parcels.map((p) => {
                 const isMerged = p.orders.length > 1;
                 const checked = mergeSelected.has(p.key);
+                // Số gói chỉ đúng khi gửi trong ngày đóng; gói ghép dùng số nhỏ nhất
+                const packingNumbers = p.orders.flatMap((o) => (o.packing_seq != null ? [o.packing_seq] : []));
+                const packageNumber =
+                  dispatchDate === todayYmd() && packingNumbers.length > 0 ? Math.min(...packingNumbers) : null;
                 return (
                   <tr key={p.key} className={isMerged ? 'bg-violet-50/40' : 'bg-white'}>
                     <td className="border border-gray-200 px-1 py-1.5 text-center align-top">
@@ -416,6 +427,11 @@ export default function EmsDispatchModal({ open, orders, sourceLabel, skippedWar
                           </span>
                         ))}
                       </div>
+                      {packageNumber != null ? (
+                        <span className="mt-1 inline-block rounded bg-violet-700 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
+                          Gói {String(packageNumber).padStart(2, '0')}
+                        </span>
+                      ) : null}
                       {isMerged ? (
                         <div className="mt-1 flex items-center gap-1.5">
                           <span className="rounded bg-violet-100 px-1 py-0.5 text-[10px] font-medium text-violet-700">

@@ -6,6 +6,12 @@
       "runtimeExecutable": "node",
       "runtimeArgs": ["frontend/scripts/next-dev.cjs"],
       "port": 3001
+    },
+    {
+      "name": "188-api-local",
+      "runtimeExecutable": "backend/.venv/Scripts/python.exe",
+      "runtimeArgs": ["backend/dev_local_app.py"],
+      "port": 8001
     }
   ]
 }

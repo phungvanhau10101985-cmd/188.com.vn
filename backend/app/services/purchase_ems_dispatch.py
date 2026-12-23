@@ -26,10 +26,17 @@ from app.models.order_shipment import (
 )
 from app.services import ems_shipment_import as ems_imp
 from app.services import order_shipment_timeline as shipment_svc
-from app.services.purchase_flow import INACTIVE_PURCHASE_STATUSES, tags_from_db, tags_to_db
+from app.services.purchase_flow import (
+    INACTIVE_PURCHASE_STATUSES,
+    clear_order_packing,
+    lock_package_numbers,
+    max_reserved_packing_seq,
+    roll_over_packing_seq,
+    tags_from_db,
+    tags_to_db,
+)
 
 VN_TZ = timezone(timedelta(hours=7))
-PACKING_TAG_KEY = "đang đóng hàng"
 DEFAULT_SERVICE_NAME = "DVT-Dịch vụ thường"
 DEFAULT_WEIGHT_PER_ITEM_GRAMS = 500
 NOTE_HAS_DEPOSIT = "Cho khách xem hàng khách đã cọc 30% đơn hàng"
@@ -203,16 +210,21 @@ def order_cod_amount(order: Order) -> int:
     return max(0, int(round(total - dep)))
 
 
-def generate_next_ems_ref_codes(db: Session, dispatch_date: date, count: int) -> List[str]:
-    """
-    Sinh `count` mã MA_DON_HANG dạng H<DDMMYY><STT 2+ chữ số> (vd H17122601)
-    không trùng với mọi mã đã tồn tại trong ngày đó.
-    """
-    if count <= 0:
-        return []
-    prefix = f"H{dispatch_date.strftime('%d%m%y')}"
+def _ems_ref_prefix(day: date) -> str:
+    return f"H{day.strftime('%d%m%y')}"
+
+
+def package_number_from_ref(raw: Optional[str]) -> Optional[int]:
+    """Số gói trong ngày từ mã H<DDMMYY><số> (H23122624 → 24)."""
+    m = re.fullmatch(r"H\d{6}(\d+)", str(raw or "").strip().upper())
+    return int(m.group(1)) if m else None
+
+
+def used_ems_ref_numbers(db: Session, day: date) -> set[int]:
+    """Mọi số gói đã cấp mã EMS H<DDMMYY><số> trong ngày."""
+    prefix = _ems_ref_prefix(day)
     plen = len(prefix)
-    max_seq = 0
+    used: set[int] = set()
 
     existing_refs = [
         r[0]
@@ -235,9 +247,51 @@ def generate_next_ems_ref_codes(db: Session, dispatch_date: date, count: int) ->
             continue
         tail = code[plen:]
         if tail.isdigit():
-            max_seq = max(max_seq, int(tail))
+            used.add(int(tail))
+    return used
 
-    return [f"{prefix}{max_seq + i:02d}" for i in range(1, count + 1)]
+
+def assign_package_numbers(
+    db: Session,
+    dispatch_date: date,
+    parcels: Sequence[Tuple[Dict[str, Any], List[Order]]],
+) -> List[Tuple[int, Dict[str, Any], List[Order]]]:
+    """
+    Gắn số gói trong ngày cho từng gói gửi, trả về theo thứ tự số tăng dần:
+    - Đơn đã có số lúc «Đang đóng hàng» của đúng ngày gửi → giữ nguyên số đó (gói ghép lấy số nhỏ nhất).
+    - Đơn chưa có số (hoặc số đã bị mã khác dùng) → nối tiếp sau số lớn nhất của ngày.
+    """
+    used = used_ems_ref_numbers(db, dispatch_date)
+    next_number = max(max(used, default=0), max_reserved_packing_seq(db, dispatch_date)) + 1
+
+    def _own_numbers(orders: Sequence[Order]) -> List[int]:
+        return sorted(
+            int(o.packing_seq)
+            for o in orders
+            if o.packing_seq is not None and o.packing_seq_date == dispatch_date
+        )
+
+    def _pack_order(orders: Sequence[Order]) -> Tuple[date, int]:
+        # Gửi khác ngày đóng → vẫn giữ thứ tự đóng khi cấp số mới; đơn không có số xếp cuối.
+        return min(
+            (
+                (o.packing_seq_date or date.min, int(o.packing_seq))
+                for o in orders
+                if o.packing_seq is not None
+            ),
+            default=(date.max, 0),
+        )
+
+    numbered: List[Tuple[int, Dict[str, Any], List[Order]]] = []
+    for spec, orders in sorted(parcels, key=lambda p: _pack_order(p[1])):
+        number = next((n for n in _own_numbers(orders) if n not in used), None)
+        if number is None:
+            number = next_number
+            next_number += 1
+        used.add(number)
+        numbered.append((number, spec, orders))
+    numbered.sort(key=lambda row: row[0])
+    return numbered
 
 
 def update_order_packing(
@@ -458,13 +512,17 @@ def dispatch_orders_to_ems(
         f"HÀNG GỬI NGÀY {send_date.strftime('%d-%m-%Y')} - ĐỢT {dispatch_seq} ({len(valid_parcels)} ĐƠN).xlsx"
     )
 
-    ref_codes = generate_next_ems_ref_codes(db, send_date, len(valid_parcels))
+    # Số gói lúc đóng hàng = đuôi mã EMS; các gói đi theo thứ tự số tăng dần.
+    roll_over_packing_seq(db)
+    lock_package_numbers(db)
+    numbered_parcels = assign_package_numbers(db, send_date, valid_parcels)
+    ref_codes = [f"{_ems_ref_prefix(send_date)}{number:02d}" for number, _, _ in numbered_parcels]
 
     created = updated = orders_synced = 0
     imported_record_ids: List[int] = []
     batch_rows_payload: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
 
-    for idx, ((spec, p_orders), ref_code) in enumerate(zip(valid_parcels, ref_codes), start=1):
+    for idx, ((_, spec, p_orders), ref_code) in enumerate(zip(numbered_parcels, ref_codes), start=1):
         primary = p_orders[0]
         order_codes = [o.order_code for o in p_orders]
 
@@ -548,17 +606,8 @@ def dispatch_orders_to_ems(
                 OrderStatus.CANCELLED.value,
             ):
                 o.status = OrderStatus.SHIPPING
-            # Chuyển sang Đã gửi → tự gỡ tag «Đang đóng hàng» khỏi đơn và từng dòng sản phẩm
-            cur_tags = tags_from_db(o.admin_tags)
-            rem_tags = [t for t in cur_tags if t.strip().lower() != PACKING_TAG_KEY]
-            if len(rem_tags) != len(cur_tags):
-                o.admin_tags = tags_to_db(rem_tags)
-            # Rời đợt đóng hàng → xoá STT để đợt sau đánh lại từ 1
-            if getattr(o, "packing_seq", None) is not None:
-                o.packing_seq = None
-            for it in o.items or []:
-                if getattr(it, "packing_at", None) is not None:
-                    it.packing_at = None
+            # Chuyển sang Đã gửi → tự gỡ «Đang đóng hàng» (số gói đã nằm trong mã EMS)
+            clear_order_packing(o)
 
         if any_synced:
             orders_synced += 1
@@ -807,6 +856,26 @@ def _safe_excel_str(val: Any) -> str:
     return s
 
 
+def _rows_in_package_order(
+    batches: Sequence[EmsShippingImportBatch],
+    rows: Sequence[EmsShippingImportBatchRow],
+) -> List[EmsShippingImportBatchRow]:
+    """Dòng xuất file theo số gói tăng dần từ trên xuống; dòng không có mã H xếp cuối theo đợt."""
+    batch_pos = {b.id: i for i, b in enumerate(batches)}
+
+    def _key(r: EmsShippingImportBatchRow):
+        number = package_number_from_ref(r.reference_code)
+        return (
+            number is None,
+            number or 0,
+            batch_pos.get(r.batch_id, len(batch_pos)),
+            int(r.excel_row_number or 0),
+            int(r.id),
+        )
+
+    return sorted(rows, key=_key)
+
+
 def export_ems_dispatch_excel(
     db: Session,
     *,
@@ -843,7 +912,6 @@ def export_ems_dispatch_excel(
         raise EmsDispatchError("Chọn ngày gửi hoặc đợt gửi cần xuất")
 
     batch_ids = [b.id for b in batches]
-    rows_by_batch: Dict[int, List[EmsShippingImportBatchRow]] = {bid: [] for bid in batch_ids}
     all_rows = (
         db.query(EmsShippingImportBatchRow)
         .filter(EmsShippingImportBatchRow.batch_id.in_(batch_ids))
@@ -854,41 +922,40 @@ def export_ems_dispatch_excel(
         )
         .all()
     )
-    for r in all_rows:
-        rows_by_batch.setdefault(r.batch_id, []).append(r)
 
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Sheet1"
     ws.append(EMS_EXPORT_HEADERS)
 
-    stt = 0
-    for b in batches:
-        for r in rows_by_batch.get(b.id, []):
-            stt += 1
-            p = r.ems_export_payload if isinstance(r.ems_export_payload, dict) else _fallback_export_payload(db, r)
-            phone_raw = format_ems_phone(p.get("dien_thoai"))
-            phone_val: Any = int(phone_raw) if phone_raw.isdigit() else phone_raw
-            ws.append(
-                [
-                    stt,
-                    _safe_excel_str(p.get("dich_vu") or DEFAULT_SERVICE_NAME),
-                    _safe_excel_str(p.get("dich_vu_cong_them") or ""),
-                    _safe_excel_str(p.get("ma_don_hang") or r.reference_code or ""),
-                    _safe_excel_str(p.get("ten_san_pham") or ""),
-                    int(p.get("khoi_luong") or DEFAULT_WEIGHT_PER_ITEM_GRAMS),
-                    int(p.get("so_luong") or 1),
-                    int(p.get("tong_tien_hang") or 0),
-                    _safe_excel_str(p.get("ghi_chu") or ""),
-                    _safe_excel_str(p.get("ten_nguoi_nhan") or r.recipient_label or ""),
-                    phone_val,
-                    _safe_excel_str(p.get("tinh_thanh") or ""),
-                    _safe_excel_str(p.get("quan_huyen") or ""),
-                    _safe_excel_str(p.get("buu_chinh") or ""),
-                    _safe_excel_str(p.get("so_nha_ten_duong") or ""),
-                    int(p.get("tong_tien_thu_ho") or 0),
-                ]
-            )
+    last_stt = 0
+    for r in _rows_in_package_order(batches, all_rows):
+        # Cột STT = đúng số gói đã đánh lúc đóng hàng (đợt 2 nối tiếp đợt 1)
+        stt = package_number_from_ref(r.reference_code) or last_stt + 1
+        last_stt = stt
+        p = r.ems_export_payload if isinstance(r.ems_export_payload, dict) else _fallback_export_payload(db, r)
+        phone_raw = format_ems_phone(p.get("dien_thoai"))
+        phone_val: Any = int(phone_raw) if phone_raw.isdigit() else phone_raw
+        ws.append(
+            [
+                stt,
+                _safe_excel_str(p.get("dich_vu") or DEFAULT_SERVICE_NAME),
+                _safe_excel_str(p.get("dich_vu_cong_them") or ""),
+                _safe_excel_str(p.get("ma_don_hang") or r.reference_code or ""),
+                _safe_excel_str(p.get("ten_san_pham") or ""),
+                int(p.get("khoi_luong") or DEFAULT_WEIGHT_PER_ITEM_GRAMS),
+                int(p.get("so_luong") or 1),
+                int(p.get("tong_tien_hang") or 0),
+                _safe_excel_str(p.get("ghi_chu") or ""),
+                _safe_excel_str(p.get("ten_nguoi_nhan") or r.recipient_label or ""),
+                phone_val,
+                _safe_excel_str(p.get("tinh_thanh") or ""),
+                _safe_excel_str(p.get("quan_huyen") or ""),
+                _safe_excel_str(p.get("buu_chinh") or ""),
+                _safe_excel_str(p.get("so_nha_ten_duong") or ""),
+                int(p.get("tong_tien_thu_ho") or 0),
+            ]
+        )
 
     col_widths = [6, 20, 18, 14, 28, 12, 10, 16, 44, 28, 14, 12, 12, 12, 54, 16]
     for idx, width in enumerate(col_widths, start=1):
@@ -960,11 +1027,9 @@ def export_ems_shipping_import_excel(
         )
         .all()
     )
-    rows_by_batch: Dict[int, List[EmsShippingImportBatchRow]] = {bid: [] for bid in batch_ids}
     rec_ids = set()
     order_ids = set()
     for r in all_rows:
-        rows_by_batch.setdefault(r.batch_id, []).append(r)
         if r.ems_shipping_record_id:
             rec_ids.add(int(r.ems_shipping_record_id))
         if r.order_id:
@@ -1006,68 +1071,67 @@ def export_ems_shipping_import_excel(
     ws.freeze_panes = "A2"
 
     row_num = 1
-    for b in batches:
-        for r in rows_by_batch.get(b.id, []):
-            row_num += 1
-            p = r.ems_export_payload if isinstance(r.ems_export_payload, dict) else _fallback_export_payload(db, r)
-            rec = records_by_id.get(int(r.ems_shipping_record_id)) if r.ems_shipping_record_id else None
-            order = orders_by_id.get(int(r.order_id)) if r.order_id else None
+    for r in _rows_in_package_order(batches, all_rows):
+        row_num += 1
+        p = r.ems_export_payload if isinstance(r.ems_export_payload, dict) else _fallback_export_payload(db, r)
+        rec = records_by_id.get(int(r.ems_shipping_record_id)) if r.ems_shipping_record_id else None
+        order = orders_by_id.get(int(r.order_id)) if r.order_id else None
 
-            ma_van_don = (
-                ((rec.ems_tracking_code or "").strip() if rec else "")
-                or (r.reference_code or "").strip()
-                or str(p.get("ma_don_hang") or "").strip()
-            )
-            ten_sp_raw = str(p.get("ten_san_pham") or "").strip()
-            ten_sp = re.sub(r"\s*\(đồng\s*kiểm\)\s*$", "", ten_sp_raw, flags=re.IGNORECASE).strip() or ten_sp_raw
-            khoi_luong_g = int(p.get("khoi_luong") or DEFAULT_WEIGHT_PER_ITEM_GRAMS)
-            trong_luong_kg = round(khoi_luong_g / 1000.0, 3)
+        ma_van_don = (
+            ((rec.ems_tracking_code or "").strip() if rec else "")
+            or (r.reference_code or "").strip()
+            or str(p.get("ma_don_hang") or "").strip()
+        )
+        ten_sp_raw = str(p.get("ten_san_pham") or "").strip()
+        ten_sp = re.sub(r"\s*\(đồng\s*kiểm\)\s*$", "", ten_sp_raw, flags=re.IGNORECASE).strip() or ten_sp_raw
+        khoi_luong_g = int(p.get("khoi_luong") or DEFAULT_WEIGHT_PER_ITEM_GRAMS)
+        trong_luong_kg = round(khoi_luong_g / 1000.0, 3)
 
-            ten_kh = (
-                str(p.get("ten_khach") or "").strip()
-                or ((order.customer_name or "").strip() if order else "")
-                or str(p.get("ten_nguoi_nhan") or r.recipient_label or "").strip()
-            )
-            dia_chi = (
-                str(p.get("so_nha_ten_duong") or "").strip()
-                or ((order.customer_address or "").strip() if order else "")
-            )
-            sdt_kh = _format_vn_phone_full(
-                p.get("sdt_day_du")
-                or ((order.customer_phone or "") if order else "")
-                or p.get("dien_thoai")
-            )
-            if rec is not None and rec.cod_amount is not None:
-                cod_val = int(rec.cod_amount)
-            elif p.get("tong_tien_thu_ho") is not None:
-                cod_val = int(p.get("tong_tien_thu_ho") or 0)
-            else:
-                cod_val = int(r.cod_amount or 0)
+        ten_kh = (
+            str(p.get("ten_khach") or "").strip()
+            or ((order.customer_name or "").strip() if order else "")
+            or str(p.get("ten_nguoi_nhan") or r.recipient_label or "").strip()
+        )
+        dia_chi = (
+            str(p.get("so_nha_ten_duong") or "").strip()
+            or ((order.customer_address or "").strip() if order else "")
+        )
+        sdt_kh = _format_vn_phone_full(
+            p.get("sdt_day_du")
+            or ((order.customer_phone or "") if order else "")
+            or p.get("dien_thoai")
+        )
+        if rec is not None and rec.cod_amount is not None:
+            cod_val = int(rec.cod_amount)
+        elif p.get("tong_tien_thu_ho") is not None:
+            cod_val = int(p.get("tong_tien_thu_ho") or 0)
+        else:
+            cod_val = int(r.cod_amount or 0)
 
-            ma_sp = (
-                str(p.get("ma_sp") or "").strip()
-                or ((rec.product_code or "").strip() if rec else "")
-                or (_primary_sku_for_orders([order]) if order else "")
-                or ""
-            )
-            merged_codes = [str(c).strip() for c in (p.get("merged_order_codes") or []) if str(c).strip()]
-            don_hang = ", ".join(merged_codes) or (r.order_code or (order.order_code if order else "") or "")
+        ma_sp = (
+            str(p.get("ma_sp") or "").strip()
+            or ((rec.product_code or "").strip() if rec else "")
+            or (_primary_sku_for_orders([order]) if order else "")
+            or ""
+        )
+        merged_codes = [str(c).strip() for c in (p.get("merged_order_codes") or []) if str(c).strip()]
+        don_hang = ", ".join(merged_codes) or (r.order_code or (order.order_code if order else "") or "")
 
-            ws.append(
-                [
-                    _safe_excel_str(ma_van_don),
-                    _safe_excel_str(ten_sp),
-                    trong_luong_kg,
-                    _safe_excel_str(ten_kh),
-                    _safe_excel_str(dia_chi),
-                    _safe_excel_str(sdt_kh),
-                    cod_val,
-                    _safe_excel_str(ma_sp),
-                    _safe_excel_str(don_hang),
-                ]
-            )
-            ws.cell(row=row_num, column=6).number_format = "@"
-            ws.cell(row=row_num, column=7).number_format = "#,##0"
+        ws.append(
+            [
+                _safe_excel_str(ma_van_don),
+                _safe_excel_str(ten_sp),
+                trong_luong_kg,
+                _safe_excel_str(ten_kh),
+                _safe_excel_str(dia_chi),
+                _safe_excel_str(sdt_kh),
+                cod_val,
+                _safe_excel_str(ma_sp),
+                _safe_excel_str(don_hang),
+            ]
+        )
+        ws.cell(row=row_num, column=6).number_format = "@"
+        ws.cell(row=row_num, column=7).number_format = "#,##0"
 
     col_widths = [18, 30, 14, 24, 46, 15, 14, 18, 16]
     for idx, width in enumerate(col_widths, start=1):

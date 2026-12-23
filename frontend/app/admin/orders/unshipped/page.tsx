@@ -907,6 +907,8 @@ export default function UnshippedReceivablePage() {
     if (blocked.length > 0) {
       notify('err', blocked[0]);
     }
+    // Danh sách gửi theo số gói đã đánh lúc đóng hàng (đơn chưa có số xếp cuối)
+    ready.sort((a, b) => (a.packing_seq ?? Infinity) - (b.packing_seq ?? Infinity) || 0);
     setDispatchOrders(ready);
     setDispatchSkippedWarnings(blocked);
     setDispatchSourceLabel(`${ready.length} ${labelPrefix}`);
@@ -1062,6 +1064,7 @@ export default function UnshippedReceivablePage() {
         onDispatched={(res) => {
           setDispatchOpen(false);
           setDispatchOrders([]);
+          const notSentCount = dispatchSkippedWarnings.length;
           setDispatchSkippedWarnings([]);
           setSelectedOrderIds(new Set());
           setLastDispatch(res);
@@ -1071,7 +1074,9 @@ export default function UnshippedReceivablePage() {
               : '';
           notify(
             'ok',
-            `Đã gửi ${res.parcel_count} gói sang Vận chuyển EMS (Đợt ${res.dispatch_seq} · ${res.reference_codes[0]}…)${skippedMsg}`,
+            `Đã gửi ${res.parcel_count} gói sang Vận chuyển EMS (Đợt ${res.dispatch_seq} · ${res.reference_codes[0]}…)${skippedMsg}${
+              notSentCount > 0 ? ` — ${notSentCount} đơn chưa đóng đủ nên chưa gửi` : ''
+            }`,
           );
           refreshDispatchBatches(res.dispatch_date, res.batch_id);
           refreshCounts();

@@ -886,6 +886,17 @@ def admin_update_order(
     for field, value in update_data.items():
         if hasattr(order, field):
             setattr(order, field, value)
+    if 'status' in update_data and new_status_val in {
+        OrderStatus.SHIPPING.value,
+        OrderStatus.DELIVERED.value,
+        OrderStatus.COMPLETED.value,
+        OrderStatus.RETURNED.value,
+        OrderStatus.CANCELLED.value,
+    }:
+        # Đơn đã gửi / hoàn / huỷ thì không còn «Đang đóng hàng»
+        from app.services.purchase_flow import clear_order_packing
+
+        clear_order_packing(order)
     if status_was_overridden:
         audit_note = (
             f"[Ghi đè trạng thái] {old_status} → {new_status_val}; lý do: {override_reason}"

@@ -4,6 +4,7 @@ import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from 'react
 import { adminOrderAPI, type AdminOrder, type AdminOrderItem, type PurchaseStage } from '@/lib/admin-api';
 import { resolveDisplayImageUrl } from '@/lib/cdn-url';
 import { isItemLevelDateBasis, itemMatchesDateBasis, type DateBasisFilter } from '@/lib/purchase-date-basis';
+import { getQuickCodeConflict, isOrderShipped, PACKING_TAG_KEY, PACKING_TAG_NAME } from '@/lib/purchase-quick-codes';
 
 export type QuickStatusCode =
   | { code: number; kind: 'stage'; stage: PurchaseStage; label: string }
@@ -46,8 +47,6 @@ type Field = 'product_sku' | 'tq_order_no' | 'tq_tracking_no';
 type SheetCol = Field | 'status_code' | 'weight_grams' | 'cod_amount';
 
 const LATE_DAYS = 10;
-const PACKING_TAG_NAME = 'Đang đóng hàng';
-const PACKING_TAG_KEY = PACKING_TAG_NAME.toLowerCase();
 
 function searchNeedles(tok: string): string[] {
   const raw = tok.trim().toLowerCase();
@@ -125,13 +124,7 @@ function getStatusBadge(
       numCls: 'bg-rose-600 text-white',
     };
   }
-  if (
-    order.status === 'shipping' ||
-    order.status === 'delivered' ||
-    order.status === 'completed' ||
-    order.shipped_at ||
-    order.tracking_number
-  ) {
+  if (isOrderShipped(order)) {
     return {
       code: stageCodeMap.get('shipped') ?? null,
       label: 'Đã gửi',
@@ -222,6 +215,33 @@ function parseMoneyInput(raw: string): number | null {
 
 function isInactive(it: AdminOrderItem) {
   return ['out_of_stock', 'cancelled'].includes(it.purchase_status || '');
+}
+
+const PACKED_BADGE_CLS = 'border-violet-700 bg-violet-700 font-semibold text-white';
+const PACKED_BADGE_NUM_CLS = 'bg-white text-violet-800';
+
+/** Màu nhóm cho đơn nhiều sản phẩm đang đóng hàng: mọi dòng của một đơn dùng chung một màu. */
+const PACKING_GROUP_COLORS = [
+  { row: 'bg-sky-50', bar: 'border-l-4 border-l-sky-500', chip: 'bg-sky-100 text-sky-900', num: 'bg-sky-600 text-white', todo: 'border-sky-400 text-sky-800' },
+  { row: 'bg-lime-50', bar: 'border-l-4 border-l-lime-600', chip: 'bg-lime-100 text-lime-900', num: 'bg-lime-700 text-white', todo: 'border-lime-500 text-lime-800' },
+  { row: 'bg-pink-50', bar: 'border-l-4 border-l-pink-500', chip: 'bg-pink-100 text-pink-900', num: 'bg-pink-600 text-white', todo: 'border-pink-400 text-pink-800' },
+  { row: 'bg-yellow-50', bar: 'border-l-4 border-l-yellow-500', chip: 'bg-yellow-100 text-yellow-900', num: 'bg-yellow-700 text-white', todo: 'border-yellow-500 text-yellow-800' },
+  { row: 'bg-indigo-50', bar: 'border-l-4 border-l-indigo-500', chip: 'bg-indigo-100 text-indigo-900', num: 'bg-indigo-600 text-white', todo: 'border-indigo-400 text-indigo-800' },
+  { row: 'bg-teal-50', bar: 'border-l-4 border-l-teal-500', chip: 'bg-teal-100 text-teal-900', num: 'bg-teal-600 text-white', todo: 'border-teal-400 text-teal-800' },
+] as const;
+
+/** Nhóm đóng hàng của đơn nhiều sản phẩm; null nếu đơn 1 sản phẩm hoặc không «Đang đóng hàng». */
+function getPackingGroup(order: AdminOrder) {
+  if (order.items.length < 2) return null;
+  if (!(order.admin_tags ?? []).some((t) => t.trim().toLowerCase() === PACKING_TAG_KEY)) return null;
+  // Các dòng hết hàng / lỗi / huỷ không phải đóng (cùng luật với lúc gửi EMS)
+  const toPack = order.items.filter((x) => !['out_of_stock', 'defect', 'cancelled'].includes(x.purchase_status || ''));
+  return {
+    // Theo số gói → hai gói liền nhau luôn khác màu
+    color: PACKING_GROUP_COLORS[(order.packing_seq ?? order.id) % PACKING_GROUP_COLORS.length],
+    packed: toPack.filter((x) => Boolean(x.packing_at)).length,
+    total: toPack.length,
+  };
 }
 
 function orderCodDue(order: AdminOrder): number {
@@ -353,6 +373,7 @@ export default function PurchaseSheetTable({
   const [busyIds, setBusyIds] = useState<Set<number>>(new Set());
   const [busyOrderIds, setBusyOrderIds] = useState<Set<number>>(new Set());
   const [copiedShopItemId, setCopiedShopItemId] = useState<number | null>(null);
+  const [copiedCodeKey, setCopiedCodeKey] = useState<string | null>(null);
   const [copiedCustomerField, setCopiedCustomerField] = useState<string | null>(null);
   const [hoveredCustomer, setHoveredCustomer] = useState<{
     order: AdminOrder;
@@ -618,6 +639,13 @@ export default function PurchaseSheetTable({
       matched.push(entry);
     }
 
+    const conflict = getQuickCodeConflict(order, it, matched, resetToUnpurchased);
+    if (conflict) {
+      inFlightCodeKeysRef.current.delete(key);
+      onError(conflict);
+      return;
+    }
+
     let itemPatch: {
       purchase_status?: string;
       purchased?: boolean;
@@ -710,7 +738,7 @@ export default function PurchaseSheetTable({
           );
           const anyItemPacking = order.items.some((x) => Boolean(x.packing_at));
           // Đơn cũ đang hiện [8] Đang đóng hàng ở dòng đầu (chưa có packing_at) → giữ lại dòng đầu khi đánh 8 dòng khác.
-          if (hadOrderPackingTag && !anyItemPacking && order.items[0].id !== it.id) {
+          if (hadOrderPackingTag && !anyItemPacking && order.items[0].id !== it.id && !order.items[0].purchase_status) {
             targetIds = [order.items[0].id, it.id];
           }
         }
@@ -762,6 +790,35 @@ export default function PurchaseSheetTable({
       setCopiedShopItemId((cur) => (cur === itemId ? null : cur));
     }, 1500);
     onCopied?.(`Đã copy shop TQ: ${shopName}`);
+  };
+
+  const handleCopyCode = async (itemId: number, field: 'tq_order_no' | 'tq_tracking_no', value: string, label: string) => {
+    const code = value.trim();
+    if (!code) return;
+    const ok = await copyText(code);
+    if (!ok) {
+      onError(`Không copy được ${label}`);
+      return;
+    }
+    const key = `${field}-${itemId}`;
+    setCopiedCodeKey(key);
+    window.setTimeout(() => {
+      setCopiedCodeKey((cur) => (cur === key ? null : cur));
+    }, 1500);
+    onCopied?.(`Đã copy ${label}: ${code}`);
+  };
+
+  const copyCodeIfFilled = (
+    e: { currentTarget: HTMLInputElement },
+    itemId: number,
+    field: 'tq_order_no' | 'tq_tracking_no',
+    label: string,
+  ) => {
+    const input = e.currentTarget;
+    if (document.activeElement === input) return;
+    const code = (input.value || '').trim();
+    if (!code) return;
+    void handleCopyCode(itemId, field, code, label);
   };
 
   const handleCopyCustomer = async (fieldKey: string, value: string, label: string) => {
@@ -900,9 +957,13 @@ export default function PurchaseSheetTable({
             const channel =
               (order.external_source_name || '').trim() ||
               (order.order_channel ? channelLabel[order.order_channel] : '');
-            const zebra = oi % 2 === 1 ? 'bg-gray-50/70' : 'bg-white';
+            const packingGroup = getPackingGroup(order);
+            const zebra = packingGroup ? packingGroup.color.row : oi % 2 === 1 ? 'bg-gray-50/70' : 'bg-white';
             const orderCells = (
-              <td className={`${td} w-[5.8rem] max-w-[6.2rem] whitespace-nowrap`} rowSpan={span}>
+              <td
+                className={`${td} w-[5.8rem] max-w-[6.2rem] whitespace-nowrap ${packingGroup ? packingGroup.color.bar : ''}`}
+                rowSpan={span}
+              >
                 <button
                   type="button"
                   onClick={() => onOpenOrder(order)}
@@ -940,6 +1001,16 @@ export default function PurchaseSheetTable({
                     </span>
                   ) : null}
                 </div>
+                {packingGroup ? (
+                  <p
+                    className={`mt-0.5 inline-block rounded px-1 text-[10px] font-bold ${packingGroup.color.num}`}
+                    title={`Đã đóng ${packingGroup.packed}/${packingGroup.total} sản phẩm của đơn ${order.order_code}`}
+                  >
+                    {order.packing_seq != null ? `Gói ${String(order.packing_seq).padStart(2, '0')} · ` : 'Đóng '}
+                    {packingGroup.packed}/{packingGroup.total}
+                    {packingGroup.total > 0 && packingGroup.packed === packingGroup.total ? ' ✓' : ''}
+                  </p>
+                ) : null}
                 {days != null ? (
                   <p className={`mt-0.5 ${days >= LATE_DAYS ? 'font-semibold text-red-600' : 'text-amber-700'}`}>
                     {days} ngày
@@ -1040,6 +1111,10 @@ export default function PurchaseSheetTable({
             );
             const packingCode = tagCodeMap.get(PACKING_TAG_KEY);
 
+            // Dòng đang đóng hàng; đơn cũ chỉ có tag cấp đơn thì tính ở dòng đầu
+            const isItemPacking = (item: AdminOrderItem, isFirstRow: boolean) =>
+              Boolean(item.packing_at) || (!anyItemHasPackingAt && orderHasPackingTag && isFirstRow);
+
             const renderTagChips = (busyKey: number, item?: AdminOrderItem, isFirstRow = true) => {
               const allOrderTags = order.admin_tags ?? [];
               const otherOrderTags = item
@@ -1047,29 +1122,44 @@ export default function PurchaseSheetTable({
                   ? allOrderTags.filter((t) => t.trim().toLowerCase() !== PACKING_TAG_KEY)
                   : []
                 : allOrderTags;
-              const showItemPacking = Boolean(
-                item && (Boolean(item.packing_at) || (!anyItemHasPackingAt && orderHasPackingTag && isFirstRow)),
-              );
-              if (!showItemPacking && otherOrderTags.length === 0) return null;
+              const showItemPacking = Boolean(item && isItemPacking(item, isFirstRow));
+              const showNotPacked = Boolean(packingGroup && item && !showItemPacking && !item.purchase_status);
+              if (!showItemPacking && !showNotPacked && otherOrderTags.length === 0) return null;
               return (
                 <div className="mt-1 flex flex-wrap items-center gap-1">
+                  {showNotPacked && packingGroup ? (
+                    <span
+                      className={`inline-flex items-center gap-1 rounded border border-dashed bg-white px-1.5 py-0.5 text-[10px] font-medium ${packingGroup.color.todo}`}
+                      title={`Sản phẩm này của đơn ${order.order_code} chưa đóng — gõ ${packingCode ?? 'mã đóng hàng'} khi đóng xong`}
+                    >
+                      Chưa đóng · <span className="font-mono font-bold">{order.order_code}</span>
+                    </span>
+                  ) : null}
                   {showItemPacking && item ? (
                     <span
                       key={`packing-${item.id}`}
-                      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${tagColorClass(PACKING_TAG_NAME)}`}
+                      className={`inline-flex items-center rounded py-0.5 text-[10px] font-medium ${packingGroup ? 'gap-0.5 px-1' : 'gap-1 px-1.5'} ${packingGroup ? packingGroup.color.chip : tagColorClass(PACKING_TAG_NAME)}`}
                     >
                       {packingCode != null ? (
                         <span
-                          className={`inline-flex h-3.5 min-w-[0.9rem] items-center justify-center rounded px-0.5 font-mono text-[9px] font-bold ${tagNumColorClass(PACKING_TAG_NAME)}`}
+                          className={`inline-flex h-3.5 min-w-[0.9rem] items-center justify-center rounded px-0.5 font-mono text-[9px] font-bold ${packingGroup ? packingGroup.color.num : tagNumColorClass(PACKING_TAG_NAME)}`}
                         >
                           {packingCode}
                         </span>
                       ) : null}
-                      <span>{PACKING_TAG_NAME}</span>
+                      {packingGroup ? (
+                        <span className="whitespace-nowrap" title={PACKING_TAG_NAME}>
+                          Đóng · <span className="font-mono font-bold">{order.order_code}</span>
+                        </span>
+                      ) : (
+                        <span>{PACKING_TAG_NAME}</span>
+                      )}
                       {order.packing_seq != null ? (
                         <span
-                          className="inline-flex h-3.5 min-w-[1.2rem] items-center justify-center rounded bg-violet-700 px-1 font-mono text-[10px] font-bold text-white"
-                          title={`Đơn thứ ${order.packing_seq} của đợt đóng hàng hiện tại`}
+                          className={`inline-flex h-3.5 min-w-[1.2rem] items-center justify-center rounded px-1 font-mono text-[10px] font-bold ${
+                            packingGroup ? packingGroup.color.num : 'bg-violet-700 text-white'
+                          }`}
+                          title={`Gói số ${order.packing_seq} trong ngày`}
                         >
                           {String(order.packing_seq).padStart(2, '0')}
                         </span>
@@ -1174,9 +1264,18 @@ export default function PurchaseSheetTable({
                   const siblingsToFill = typedOrderNo
                     ? unpurchased.filter((x) => x.id !== it.id && !(draft[x.id]?.tq_order_no || '').trim())
                     : [];
-                  const badge = getStatusBadge(order, it, stageCodeMap);
+                  const stageBadge = getStatusBadge(order, it, stageCodeMap);
+                  // Dòng đã đóng: nhãn trạng thái nền tím đậm để khác hẳn dòng chưa đóng
+                  const badge =
+                    isItemPacking(it, ii === 0) && !inactive && !isOrderShipped(order) && order.status !== 'returned'
+                      ? { ...stageBadge, cls: PACKED_BADGE_CLS, numCls: PACKED_BADGE_NUM_CLS }
+                      : stageBadge;
                   const shopCn = (it.shop_name_chinese || '').trim();
                   const isShopCopied = copiedShopItemId === it.id;
+                  const tqOrderNo = (draft[it.id]?.tq_order_no || '').trim();
+                  const tqTrackingNo = (draft[it.id]?.tq_tracking_no || '').trim();
+                  const isTqOrderCopied = copiedCodeKey === `tq_order_no-${it.id}`;
+                  const isTqTrackingCopied = copiedCodeKey === `tq_tracking_no-${it.id}`;
                   const productImageUrl = resolveDisplayImageUrl(it.product_image);
 
                   return (
@@ -1320,21 +1419,31 @@ export default function PurchaseSheetTable({
                       <td className={`${td} w-[6.8rem] p-0`}>
                         <input
                           className={`${cellInput}${
-                            matchesSearchCell(draft[it.id]?.tq_order_no, searchQuery)
-                              ? ' bg-amber-50 font-semibold text-amber-950 ring-1 ring-inset ring-amber-400'
-                              : ''
-                          }`}
+                            isTqOrderCopied
+                              ? ' bg-emerald-50 font-semibold text-emerald-800 ring-1 ring-inset ring-emerald-400'
+                              : matchesSearchCell(draft[it.id]?.tq_order_no, searchQuery)
+                                ? ' bg-amber-50 font-semibold text-amber-950 ring-1 ring-inset ring-amber-400'
+                                : ''
+                          }${tqOrderNo ? ' cursor-pointer focus:cursor-text' : ''}`}
                           value={draft[it.id]?.tq_order_no ?? ''}
                           onChange={(e) =>
                             setDraft((d) => ({ ...d, [it.id]: { ...d[it.id], tq_order_no: e.target.value } }))
                           }
+                          onMouseDown={(e) => copyCodeIfFilled(e, it.id, 'tq_order_no', 'mã đơn TQ')}
                           onBlur={() => saveField(order, it, 'tq_order_no')}
                           onKeyDown={(e) => onCellKey(e, 'tq_order_no', r)}
                           data-sheet-col="tq_order_no"
                           data-sheet-row={r}
                           placeholder="Mã đơn 1688"
                           disabled={busy}
-                          aria-label={`Mã đơn TQ — ${order.order_code} — ${it.product_name}`}
+                          title={
+                            isTqOrderCopied
+                              ? 'Đã copy mã đơn TQ'
+                              : tqOrderNo
+                                ? `Bấm để copy: ${tqOrderNo}`
+                                : undefined
+                          }
+                          aria-label={`Mã đơn TQ — ${order.order_code} — ${it.product_name}${tqOrderNo ? ' — bấm để copy' : ''}`}
                         />
                         {siblingsToFill.length > 0 ? (
                           <button
@@ -1359,24 +1468,34 @@ export default function PurchaseSheetTable({
                       <td className={`${td} w-[6.5rem] p-0`}>
                         <input
                           className={`${cellInput}${
-                            matchesSearchCell(draft[it.id]?.tq_tracking_no, searchQuery)
-                              ? ' bg-amber-50 font-semibold text-amber-950 ring-1 ring-inset ring-amber-400'
-                              : ''
-                          }`}
+                            isTqTrackingCopied
+                              ? ' bg-emerald-50 font-semibold text-emerald-800 ring-1 ring-inset ring-emerald-400'
+                              : matchesSearchCell(draft[it.id]?.tq_tracking_no, searchQuery)
+                                ? ' bg-amber-50 font-semibold text-amber-950 ring-1 ring-inset ring-amber-400'
+                                : ''
+                          }${tqTrackingNo ? ' cursor-pointer focus:cursor-text' : ''}`}
                           value={draft[it.id]?.tq_tracking_no ?? ''}
                           onChange={(e) =>
                             setDraft((d) => ({ ...d, [it.id]: { ...d[it.id], tq_tracking_no: e.target.value } }))
                           }
+                          onMouseDown={(e) => copyCodeIfFilled(e, it.id, 'tq_tracking_no', 'mã VC TQ')}
                           onBlur={() => saveField(order, it, 'tq_tracking_no')}
                           onKeyDown={(e) => onCellKey(e, 'tq_tracking_no', r)}
                           data-sheet-col="tq_tracking_no"
                           data-sheet-row={r}
                           placeholder="YT…, SF…"
                           disabled={busy}
-                          aria-label={`Mã vận chuyển TQ — ${order.order_code} — ${it.product_name}`}
+                          title={
+                            isTqTrackingCopied
+                              ? 'Đã copy mã VC TQ'
+                              : tqTrackingNo
+                                ? `Bấm để copy: ${tqTrackingNo}`
+                                : undefined
+                          }
+                          aria-label={`Mã vận chuyển TQ — ${order.order_code} — ${it.product_name}${tqTrackingNo ? ' — bấm để copy' : ''}`}
                         />
                       </td>
-                      <td className={`${td} w-[8.2rem]`}>
+                      <td className={`${td} w-[8.2rem] ${packingGroup ? packingGroup.color.bar : ''}`}>
                         <div className="flex items-center gap-1">
                           <span
                             className={`inline-flex shrink-0 items-center gap-1 rounded border px-1 py-0.5 text-[11px] leading-tight ${badge.cls}`}

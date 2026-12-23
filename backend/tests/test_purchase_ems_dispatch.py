@@ -723,3 +723,123 @@ def test_ems_cod_edit_and_return_sync_between_shipping_and_unshipped(db, monkeyp
     )
     assert ret_total == 1 and [o.order_code for o in ret_orders] == ["DH602"]
     assert pf.purchase_stage_counts(db)["returned"] == 1
+
+
+def _pack(db, order):
+    from app.services import purchase_flow as pf
+
+    pf.update_items(db, [order.items[0].id], packing=True)
+    db.commit()
+    db.refresh(order)
+    return order.packing_seq
+
+
+def _set_today(monkeypatch, day):
+    monkeypatch.setattr(svc, "vn_today", lambda: day)
+
+
+def test_package_number_continues_within_day_and_matches_ems_code(db, monkeypatch):
+    import app.services.ems_tracking_refresh as refresh_mod
+
+    monkeypatch.setattr(refresh_mod, "enqueue_tracking_refresh", lambda *a, **k: "job-test")
+    day = date(2026, 12, 23)
+    _set_today(monkeypatch, day)
+    a, b, c, d, e = [_mk_order(db, f"DH30{i}") for i in range(1, 6)]
+    db.commit()
+
+    assert [_pack(db, a), _pack(db, b)] == [1, 2]
+    # Danh sách gửi đảo ngược → mã EMS vẫn theo đúng số gói đã đánh
+    res1 = svc.dispatch_orders_to_ems(db, parcels=[{"order_ids": [b.id]}, {"order_ids": [a.id]}])
+    assert res1["reference_codes"] == ["H23122601", "H23122602"]
+    for o, ref in ((a, "H23122601"), (b, "H23122602")):
+        db.refresh(o)
+        assert (o.tracking_number, o.packing_seq, o.packing_seq_date) == (ref, None, None)
+
+    # Đợt 2 cùng ngày: nối tiếp 3, 4; đơn chưa gõ 8 lấy số sau cùng
+    assert [_pack(db, c), _pack(db, d)] == [3, 4]
+    res2 = svc.dispatch_orders_to_ems(
+        db, parcels=[{"order_ids": [e.id]}, {"order_ids": [d.id]}, {"order_ids": [c.id]}]
+    )
+    assert res2["reference_codes"] == ["H23122603", "H23122604", "H23122605"]
+
+    ws = openpyxl.load_workbook(BytesIO(svc.export_ems_dispatch_excel(db, batch_id=res2["batch_id"])[0])).active
+    assert [(ws.cell(r, 1).value, ws.cell(r, 4).value) for r in range(2, ws.max_row + 1)] == [
+        (3, "H23122603"), (4, "H23122604"), (5, "H23122605"),
+    ]
+    imp = openpyxl.load_workbook(BytesIO(svc.export_ems_shipping_import_excel(db, batch_id=res2["batch_id"])[0])).active
+    assert [imp.cell(r, 9).value for r in range(2, imp.max_row + 1)] == ["DH303", "DH304", "DH305"]
+
+
+def test_late_batch_with_lower_number_is_exported_in_number_order(db, monkeypatch):
+    import app.services.ems_tracking_refresh as refresh_mod
+
+    monkeypatch.setattr(refresh_mod, "enqueue_tracking_refresh", lambda *a, **k: "job-test")
+    day = date(2026, 12, 23)
+    _set_today(monkeypatch, day)
+    a, b, c = [_mk_order(db, f"DH31{i}") for i in range(1, 4)]
+    db.commit()
+    assert [_pack(db, o) for o in (a, b, c)] == [1, 2, 3]
+
+    # Gói 1 để lại gửi sau; đơn ghép 2+3 giữ số nhỏ nhất
+    r1 = svc.dispatch_orders_to_ems(db, parcels=[{"order_ids": [c.id, b.id]}])
+    assert r1["reference_codes"] == ["H23122602"]
+    r2 = svc.dispatch_orders_to_ems(db, parcels=[{"order_ids": [a.id]}])
+    assert r2["reference_codes"] == ["H23122601"]
+    ws = openpyxl.load_workbook(BytesIO(svc.export_ems_dispatch_excel(db, dispatch_date=day)[0])).active
+    assert [ws.cell(r, 1).value for r in range(2, ws.max_row + 1)] == [1, 2]
+    assert [ws.cell(r, 4).value for r in range(2, ws.max_row + 1)] == ["H23122601", "H23122602"]
+
+
+def test_new_day_restarts_numbers_and_renumbers_leftovers(db, monkeypatch):
+    from app.services import purchase_flow as pf
+
+    _set_today(monkeypatch, date(2026, 12, 23))
+    db.add(EmsShippingRecord(reference_code="H23122624"))
+    a, b, c, legacy = [_mk_order(db, f"DH32{i}") for i in range(1, 5)]
+    db.commit()
+    assert [_pack(db, a), _pack(db, b)] == [25, 26]
+
+    # Đơn đang đóng từ trước khi có packing_seq_date (số 1) → được đánh lại nối tiếp ngày hôm nay
+    legacy.admin_tags, legacy.packing_seq = ",Đang đóng hàng,", 1
+    db.commit()
+    assert pf.roll_over_packing_seq(db) is True
+    assert legacy.packing_seq == 27
+    assert pf.roll_over_packing_seq(db) is False
+
+    _set_today(monkeypatch, date(2026, 12, 24))
+    assert _pack(db, c) == 4
+    db.refresh(a), db.refresh(b), db.refresh(legacy)
+    assert [a.packing_seq, b.packing_seq, legacy.packing_seq] == [1, 2, 3]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("status", "shipping"), ("status", "returned"), ("status", "cancelled"), ("tracking_number", "EE1VN"),
+])
+def test_cannot_mark_packing_when_already_sent_or_closed(db, field, value):
+    from app.services import purchase_flow as pf
+
+    o = _mk_order(db, "DH330")
+    setattr(o, field, value)
+    db.commit()
+    with pytest.raises(pf.PurchaseFlowError):
+        pf.update_items(db, [o.items[0].id], packing=True)
+    db.rollback()
+    with pytest.raises(pf.PurchaseFlowError):
+        pf.set_order_tags(db, o.id, ["Đang đóng hàng"])
+    db.rollback()
+    # Tag khác vẫn gắn được
+    pf.set_order_tags(db, o.id, ["Đã xác nhận"])
+    assert o.packing_seq is None
+
+
+def test_cannot_pack_out_of_stock_line_or_order_with_ems_code(db):
+    from app.services import purchase_flow as pf
+
+    o, p = _mk_order(db, "DH340"), _mk_order(db, "DH341")
+    o.items[0].purchase_status = "out_of_stock"
+    db.add(EmsShippingRecord(reference_code="X1", order_id=p.id, ems_tracking_code="EE2VN"))
+    db.commit()
+    for order in (o, p):
+        with pytest.raises(pf.PurchaseFlowError):
+            pf.update_items(db, [order.items[0].id], packing=True)
+        db.rollback()
