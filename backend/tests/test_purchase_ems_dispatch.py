@@ -790,26 +790,35 @@ def test_late_batch_with_lower_number_is_exported_in_number_order(db, monkeypatc
     assert [ws.cell(r, 4).value for r in range(2, ws.max_row + 1)] == ["H23122601", "H23122602"]
 
 
-def test_new_day_restarts_numbers_and_renumbers_leftovers(db, monkeypatch):
-    from app.services import purchase_flow as pf
+def test_unsent_packages_keep_number_overnight_and_restart_only_when_empty(db, monkeypatch):
+    import app.services.ems_tracking_refresh as refresh_mod
 
+    monkeypatch.setattr(refresh_mod, "enqueue_tracking_refresh", lambda *a, **k: "job-test")
     _set_today(monkeypatch, date(2026, 12, 23))
-    db.add(EmsShippingRecord(reference_code="H23122624"))
-    a, b, c, legacy = [_mk_order(db, f"DH32{i}") for i in range(1, 5)]
+    a, b, c, d, e, f, g = [_mk_order(db, f"DH32{i}") for i in range(1, 8)]
     db.commit()
-    assert [_pack(db, a), _pack(db, b)] == [25, 26]
+    assert [_pack(db, o) for o in (a, b, c)] == [1, 2, 3]
+    assert svc.dispatch_orders_to_ems(db, parcels=[{"order_ids": [a.id]}])["reference_codes"] == ["H23122601"]
 
-    # Đơn đang đóng từ trước khi có packing_seq_date (số 1) → được đánh lại nối tiếp ngày hôm nay
-    legacy.admin_tags, legacy.packing_seq = ",Đang đóng hàng,", 1
-    db.commit()
-    assert pf.roll_over_packing_seq(db) is True
-    assert legacy.packing_seq == 27
-    assert pf.roll_over_packing_seq(db) is False
-
+    # Hôm sau: kiện 2, 3 còn trong kho giữ số cũ, đơn mới đếm tiếp 4 (không có hai kiện trùng số)
     _set_today(monkeypatch, date(2026, 12, 24))
-    assert _pack(db, c) == 4
-    db.refresh(a), db.refresh(b), db.refresh(legacy)
-    assert [a.packing_seq, b.packing_seq, legacy.packing_seq] == [1, 2, 3]
+    assert _pack(db, d) == 4
+    db.refresh(b), db.refresh(c)
+    assert [b.packing_seq, c.packing_seq] == [2, 3]
+
+    # Mã EMS theo ngày gửi + đúng số ghi trên kiện; đơn chưa gõ 8 không lấy số của kiện còn trong kho
+    res = svc.dispatch_orders_to_ems(db, parcels=[{"order_ids": [d.id]}, {"order_ids": [e.id]}, {"order_ids": [b.id]}])
+    assert res["reference_codes"] == ["H24122602", "H24122604", "H24122605"]
+    assert _pack(db, f) == 6
+
+    # Kho hết kiện dở nhưng vẫn trong ngày → đếm tiếp; sang ngày mới → về 1
+    svc.dispatch_orders_to_ems(db, parcels=[{"order_ids": [c.id]}, {"order_ids": [f.id]}])
+    assert _pack(db, g) == 7
+    svc.dispatch_orders_to_ems(db, parcels=[{"order_ids": [g.id]}])
+    _set_today(monkeypatch, date(2026, 12, 25))
+    h = _mk_order(db, "DH328")
+    db.commit()
+    assert _pack(db, h) == 1
 
 
 @pytest.mark.parametrize("field,value", [

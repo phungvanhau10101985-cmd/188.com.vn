@@ -31,7 +31,6 @@ from app.services.purchase_flow import (
     clear_order_packing,
     lock_package_numbers,
     max_reserved_packing_seq,
-    roll_over_packing_seq,
     tags_from_db,
     tags_to_db,
 )
@@ -257,30 +256,24 @@ def assign_package_numbers(
     parcels: Sequence[Tuple[Dict[str, Any], List[Order]]],
 ) -> List[Tuple[int, Dict[str, Any], List[Order]]]:
     """
-    Gắn số gói trong ngày cho từng gói gửi, trả về theo thứ tự số tăng dần:
-    - Đơn đã có số lúc «Đang đóng hàng» của đúng ngày gửi → giữ nguyên số đó (gói ghép lấy số nhỏ nhất).
+    Gắn số gói cho từng gói gửi, trả về theo thứ tự số tăng dần:
+    - Đơn đã có số lúc «Đang đóng hàng» (kể cả đóng từ hôm trước) → giữ nguyên số đã ghi trên kiện
+      (gói ghép lấy số nhỏ nhất).
     - Đơn chưa có số (hoặc số đã bị mã khác dùng) → nối tiếp sau số lớn nhất của ngày.
     """
     used = used_ems_ref_numbers(db, dispatch_date)
-    next_number = max(max(used, default=0), max_reserved_packing_seq(db, dispatch_date)) + 1
+    next_number = max(max(used, default=0), max_reserved_packing_seq(db)) + 1
 
     def _own_numbers(orders: Sequence[Order]) -> List[int]:
         return sorted(
             int(o.packing_seq)
             for o in orders
-            if o.packing_seq is not None and o.packing_seq_date == dispatch_date
+            if o.packing_seq is not None
         )
 
-    def _pack_order(orders: Sequence[Order]) -> Tuple[date, int]:
-        # Gửi khác ngày đóng → vẫn giữ thứ tự đóng khi cấp số mới; đơn không có số xếp cuối.
-        return min(
-            (
-                (o.packing_seq_date or date.min, int(o.packing_seq))
-                for o in orders
-                if o.packing_seq is not None
-            ),
-            default=(date.max, 0),
-        )
+    def _pack_order(orders: Sequence[Order]) -> float:
+        # Đơn không có số xếp cuối
+        return min(_own_numbers(orders), default=float("inf"))
 
     numbered: List[Tuple[int, Dict[str, Any], List[Order]]] = []
     for spec, orders in sorted(parcels, key=lambda p: _pack_order(p[1])):
@@ -513,7 +506,6 @@ def dispatch_orders_to_ems(
     )
 
     # Số gói lúc đóng hàng = đuôi mã EMS; các gói đi theo thứ tự số tăng dần.
-    roll_over_packing_seq(db)
     lock_package_numbers(db)
     numbered_parcels = assign_package_numbers(db, send_date, valid_parcels)
     ref_codes = [f"{_ems_ref_prefix(send_date)}{number:02d}" for number, _, _ in numbered_parcels]

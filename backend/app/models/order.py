@@ -150,10 +150,11 @@ class Order(Base):
     admin_tag_stamps = Column(JSON, nullable=True)
     # Trọng lượng đóng gói (gram) do người đóng đơn nhập — ưu tiên hơn Product.weight khi gửi EMS.
     shipping_weight_grams = Column(Integer, nullable=True)
-    # Số gói trong ngày (giờ VN): nối tiếp mã EMS H<DDMMYY><số> đã cấp trong ngày, sang ngày mới đánh lại từ 1.
+    # Số gói ghi trên kiện: nối tiếp mã EMS H<DDMMYY><số> đã cấp trong ngày và các kiện chưa gửi; giữ nguyên qua ngày,
+    # chỉ về 1 khi sang ngày mới và không còn kiện nào chờ gửi.
     # Tự xoá khi đơn rời «Đang đóng hàng»; lúc gửi EMS số này thành đuôi mã H của gói.
     packing_seq = Column(Integer, nullable=True)
-    # Ngày (giờ VN) mà packing_seq thuộc về.
+    # Ngày (giờ VN) đánh số gói.
     packing_seq_date = Column(Date, nullable=True)
     cancelled_reason = Column(Text)
     processed_by = Column(Integer, ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True)

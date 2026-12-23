@@ -1,6 +1,5 @@
 # backend/app/api/endpoints/orders.py - COMPLETE ORDER API WITH DEPOSIT
 import io
-import logging
 import re
 from fastapi import APIRouter, Depends, HTTPException, Query, Body, status, BackgroundTasks, Header, UploadFile, File, Form, Request
 from fastapi.responses import Response, StreamingResponse
@@ -552,16 +551,7 @@ def admin_get_orders(
     """
     Admin: Get all orders with filters + pagination
     """
-    from app.services.purchase_flow import PurchaseFlowError, roll_over_packing_seq
-
-    if include_external_synced:
-        # Sang ngày mới: đánh lại số gói cho đơn đóng dở để bảng luôn hiện số của hôm nay
-        try:
-            if roll_over_packing_seq(db):
-                db.commit()
-        except Exception:
-            db.rollback()
-            logging.getLogger(__name__).exception("Không đánh lại được số gói đóng hàng cho ngày mới")
+    from app.services.purchase_flow import PurchaseFlowError
 
     try:
         items, filtered_total = crud.order.get_orders_admin_paginated(

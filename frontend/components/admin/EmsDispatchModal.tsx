@@ -397,7 +397,7 @@ export default function EmsDispatchModal({ open, orders, sourceLabel, skippedWar
               {parcels.map((p) => {
                 const isMerged = p.orders.length > 1;
                 const checked = mergeSelected.has(p.key);
-                // Số gói chỉ đúng khi gửi trong ngày đóng; gói ghép dùng số nhỏ nhất
+                // Chọn ngày gửi khác hôm nay thì số có thể đã dùng nên không hiện; gói ghép dùng số nhỏ nhất
                 const packingNumbers = p.orders.flatMap((o) => (o.packing_seq != null ? [o.packing_seq] : []));
                 const packageNumber =
                   dispatchDate === todayYmd() && packingNumbers.length > 0 ? Math.min(...packingNumbers) : null;

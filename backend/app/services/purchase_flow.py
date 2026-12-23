@@ -874,60 +874,27 @@ def lock_package_numbers(db: Session) -> None:
         db.execute(select(func.pg_advisory_xact_lock(_PACKAGE_NUMBER_LOCK_KEY)))
 
 
-def max_reserved_packing_seq(db: Session, day: date) -> int:
-    """Số gói lớn nhất của ngày đang được giữ bởi đơn «Đang đóng hàng»."""
+def max_reserved_packing_seq(db: Session) -> int:
+    """Số gói lớn nhất đang nằm trong kho chờ gửi, kể cả gói đóng dở từ hôm trước."""
     return int(
-        db.query(func.max(Order.packing_seq)).filter(Order.packing_seq_date == day).scalar() or 0
+        db.query(func.max(Order.packing_seq)).filter(Order.shipped_at.is_(None)).scalar() or 0
     )
 
 
 def _next_packing_seq(db: Session, day: date) -> int:
-    """Số gói kế tiếp trong ngày = lớn nhất (mã EMS đã cấp trong ngày, số đang giữ) + 1."""
+    """
+    Số gói kế tiếp = lớn nhất (mã EMS đã cấp trong ngày, số các gói chưa gửi) + 1.
+
+    Số đã ghi lên kiện hàng không bao giờ đổi: còn gói chưa gửi từ hôm trước thì đếm tiếp,
+    chỉ về 1 khi sang ngày mới và trong kho không còn gói nào đang giữ số.
+    """
     from app.services.purchase_ems_dispatch import used_ems_ref_numbers
 
-    return max(max(used_ems_ref_numbers(db, day), default=0), max_reserved_packing_seq(db, day)) + 1
-
-
-def _stale_packing_filter(day: date):
-    return and_(
-        Order.packing_seq.isnot(None),
-        or_(Order.packing_seq_date.is_(None), Order.packing_seq_date != day),
-    )
-
-
-def roll_over_packing_seq(db: Session) -> bool:
-    """Sang ngày mới: đơn đóng dở từ hôm trước được đánh lại số theo ngày hôm nay, giữ thứ tự cũ.
-
-    Trả True nếu có thay đổi (caller commit).
-    """
-    from app.services.purchase_ems_dispatch import vn_today
-
-    today = vn_today()
-    if db.query(Order.id).filter(_stale_packing_filter(today)).first() is None:
-        return False
-    lock_package_numbers(db)
-    stale = (
-        db.query(Order)
-        .filter(_stale_packing_filter(today))
-        .populate_existing()
-        .all()
-    )
-    stale.sort(key=lambda o: (o.packing_seq_date or date.min, o.packing_seq, o.id))
-    next_seq = _next_packing_seq(db, today)
-    for order in stale:
-        if order.shipped_at is not None:
-            order.packing_seq = None
-            order.packing_seq_date = None
-            continue
-        order.packing_seq = next_seq
-        order.packing_seq_date = today
-        next_seq += 1
-    db.flush()
-    return True
+    return max(max(used_ems_ref_numbers(db, day), default=0), max_reserved_packing_seq(db)) + 1
 
 
 def sync_packing_seq(db: Session, orders: Sequence[Order]) -> None:
-    """Cấp số gói trong ngày cho đơn vừa vào «Đang đóng hàng»; xoá số khi đơn rời trạng thái này."""
+    """Cấp số gói cho đơn vừa vào «Đang đóng hàng»; xoá số khi đơn rời trạng thái này."""
     from app.services.purchase_ems_dispatch import vn_today
 
     for order in orders:
@@ -936,7 +903,6 @@ def sync_packing_seq(db: Session, orders: Sequence[Order]) -> None:
         has_tag = _order_has_packing_tag(order)
         if has_tag and order.packing_seq is None:
             db.flush()
-            roll_over_packing_seq(db)
             lock_package_numbers(db)
             today = vn_today()
             order.packing_seq = _next_packing_seq(db, today)

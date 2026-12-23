@@ -1159,7 +1159,7 @@ export default function PurchaseSheetTable({
                           className={`inline-flex h-3.5 min-w-[1.2rem] items-center justify-center rounded px-1 font-mono text-[10px] font-bold ${
                             packingGroup ? packingGroup.color.num : 'bg-violet-700 text-white'
                           }`}
-                          title={`Gói số ${order.packing_seq} trong ngày`}
+                          title={`Gói số ${order.packing_seq} — giữ nguyên tới khi gửi`}
                         >
                           {String(order.packing_seq).padStart(2, '0')}
                         </span>
