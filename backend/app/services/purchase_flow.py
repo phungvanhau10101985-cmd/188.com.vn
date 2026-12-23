@@ -46,7 +46,6 @@ PACKING_TAG_KEY = PACKING_TAG_NAME.lower()
 # Tự gắn khi đơn thiếu SĐT / địa chỉ nhận hàng (admin tạo đơn trước, bổ sung sau); tự gỡ khi đủ.
 INCOMPLETE_INFO_TAG_NAME = "Chưa đủ thông tin"
 INCOMPLETE_INFO_TAG_KEY = INCOMPLETE_INFO_TAG_NAME.lower()
-PROTECTED_TAG_KEYS = {t.lower() for t in DEFAULT_TAG_OPTIONS}
 # Giống shipping_operations._is_ems_return_pending_shop (bản SQL để lọc + phân trang)
 _EMS_RETURN_MARKERS = (
     "phát hoàn",
@@ -982,13 +981,13 @@ def list_tag_options(
             "id": r.id,
             "tag": r.name,
             "count": counts.get(r.name.lower(), 0),
-            "locked": r.name.strip().lower() in PROTECTED_TAG_KEYS,
         }
         for r in rows
     ]
 
 
 def add_tag_option(db: Session, name: str) -> Dict[str, Any]:
+    """Thêm tag vào danh sách. Tag đã thêm là cố định, không xoá được (chỉ gỡ khỏi từng đơn)."""
     from app.models.order_tag_option import OrderTagOption
 
     tags = normalize_tags([name])
@@ -1008,27 +1007,6 @@ def add_tag_option(db: Session, name: str) -> Dict[str, Any]:
     db.add(row)
     db.flush()
     return {"id": row.id, "tag": row.name}
-
-
-def delete_tag_option(db: Session, option_id: int) -> int:
-    """Xoá tag khỏi danh sách và gỡ khỏi mọi đơn đang gắn. Trả về số đơn đã gỡ."""
-    from app.models.order_tag_option import OrderTagOption
-
-    row = db.query(OrderTagOption).filter(OrderTagOption.id == option_id).first()
-    if row is None or row.is_deleted:
-        raise PurchaseFlowError("Không tìm thấy tag")
-    if row.name.strip().lower() in PROTECTED_TAG_KEYS:
-        raise PurchaseFlowError(f"Tag mặc định «{row.name}» không được xoá")
-    row.is_deleted = True
-    clause = tag_filter_clause(row.name)
-    removed = 0
-    if clause is not None:
-        key = row.name.lower()
-        for order in db.query(Order).filter(clause).all():
-            order.admin_tags = tags_to_db([t for t in tags_from_db(order.admin_tags) if t.lower() != key])
-            removed += 1
-    db.flush()
-    return removed
 
 
 # ---------- Xuất Excel danh sách đơn đặt và gửi ----------

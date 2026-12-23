@@ -1,6 +1,6 @@
 """Danh sách tag có sẵn để gắn cho đơn (trang Quản lý đơn đặt và gửi).
 
-Admin tự thêm / xoá. Xoá = đánh dấu is_deleted (để không tự tạo lại bộ tag mặc định).
+Admin tự thêm; tag đã thêm là cố định, không xoá. is_deleted chỉ còn ở các tag xoá từ trước.
 """
 from sqlalchemy import Boolean, Column, DateTime, Integer, String
 from sqlalchemy.sql import func

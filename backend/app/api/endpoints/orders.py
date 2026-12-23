@@ -20,7 +20,6 @@ from app.core.security import (
     get_current_user,
     get_current_user_optional,
     require_module_permission,
-    require_module_permission_with_destructive_step_up,
     verify_recent_admin_auth,
 )
 from app.core.config import settings
@@ -773,26 +772,6 @@ def admin_add_order_tag(
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return out
-
-
-@router.delete("/admin/order-tags/{option_id}")
-def admin_delete_order_tag(
-    option_id: int,
-    db: Session = Depends(get_db),
-    # Xoá tag cần OTP quản trị (step-up); thêm tag thì không.
-    current_admin: models.AdminUser = Depends(require_module_permission_with_destructive_step_up("orders")),
-):
-    """Xoá tag khỏi danh sách và gỡ khỏi mọi đơn đang gắn."""
-    from app.services import purchase_flow
-
-    try:
-        removed = purchase_flow.delete_tag_option(db, option_id)
-        db.commit()
-    except purchase_flow.PurchaseFlowError as exc:
-        db.rollback()
-        status = 404 if "Không tìm thấy" in str(exc) else 400
-        raise HTTPException(status_code=status, detail=str(exc)) from exc
-    return {"removed_from_orders": removed}
 
 
 @router.put("/admin/{order_id}/tags", response_model=schemas.AdminOrderResponse)

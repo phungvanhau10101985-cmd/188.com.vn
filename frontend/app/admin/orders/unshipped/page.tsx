@@ -247,9 +247,6 @@ const STAGE_TABS: { key: StageTab; label: string; hint: string }[] = [
 /** Các tag mặc định cũ đã trùng với trạng thái sẵn có — ẩn đi nếu không có đơn nào gắn. */
 const STAGE_DUPLICATE_TAGS = new Set(['đã mua', 'đã gửi', 'hết hàng']);
 
-/** Các tag cố định không được xoá (ẩn nút ×). */
-const LOCKED_TAGS = new Set(['sửa cod', 'đã xác nhận', 'đang đóng hàng', 'chưa đủ thông tin']);
-
 /** Mục mặc định / tự động — chỉ dùng để lọc, không đánh số để gõ. */
 const AUTO_ONLY_STAGES = new Set<PurchaseStage>([
   'all_orders',
@@ -474,7 +471,6 @@ export default function UnshippedReceivablePage() {
   const [tagUsage, setTagUsage] = useState<OrderTagUsage[]>([]);
   const [newTag, setNewTag] = useState('');
   const [addingTag, setAddingTag] = useState(false);
-  const [confirmDeleteTagId, setConfirmDeleteTagId] = useState<number | null>(null);
   const [tagBusy, setTagBusy] = useState(false);
   const [exportTarget, setExportTarget] = useState<string>('current');
   const [exporting, setExporting] = useState(false);
@@ -1236,8 +1232,6 @@ export default function UnshippedReceivablePage() {
 
         {visibleTags.map((t, idx) => {
           const selected = selectedTags.some((x) => x.toLowerCase() === t.tag.toLowerCase());
-          const confirming = confirmDeleteTagId === t.id;
-          const isLocked = Boolean(t.locked) || LOCKED_TAGS.has(t.tag.trim().toLowerCase());
           const code = stageCodeTabs.length + idx + 1;
           const pal = tagPillPalette(t.tag);
           return (
@@ -1252,7 +1246,6 @@ export default function UnshippedReceivablePage() {
                 type="button"
                 aria-pressed={selected}
                 onClick={() => {
-                  setConfirmDeleteTagId(null);
                   noteFilterClicked(`tag:${t.tag}`, !selected);
                   setSelectedTags((prev) =>
                     selected
@@ -1264,7 +1257,7 @@ export default function UnshippedReceivablePage() {
                   }
                   setPage(1);
                 }}
-                className={`inline-flex items-center gap-1.5 py-1.5 pl-2 ${isLocked ? 'pr-2.5' : 'pr-1'}`}
+                className="inline-flex items-center gap-1.5 py-1.5 pl-2 pr-2.5"
                 title={`Mã ${code} — Bấm để chọn / bỏ chọn tag «${t.tag}» (có thể chọn nhiều mục & tag cùng lúc)`}
               >
                 <span
@@ -1281,49 +1274,6 @@ export default function UnshippedReceivablePage() {
                   {t.tag} ({t.count})
                 </span>
               </button>
-              {isLocked ? null : confirming ? (
-                <button
-                  type="button"
-                  disabled={tagBusy}
-                  onClick={async () => {
-                    setTagBusy(true);
-                    try {
-                      await adminOrderAPI.deleteOrderTagOption(t.id);
-                      if (selected) {
-                        setSelectedTags((prev) => prev.filter((x) => x.toLowerCase() !== t.tag.toLowerCase()));
-                      }
-                      setConfirmDeleteTagId(null);
-                      refreshTags();
-                      void load();
-                      notify('ok', `Đã xoá tag «${t.tag}»`);
-                    } catch (err: unknown) {
-                      notify('err', err instanceof Error ? err.message : 'Không xoá được tag');
-                    } finally {
-                      setTagBusy(false);
-                    }
-                  }}
-                  className="mr-1 rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-red-700"
-                  aria-label={`Xác nhận xoá tag ${t.tag}`}
-                >
-                  Xoá?
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={tagBusy}
-                  onClick={() => {
-                    setConfirmDeleteTagId(t.id);
-                    window.setTimeout(() => {
-                      setConfirmDeleteTagId((cur) => (cur === t.id ? null : cur));
-                    }, 4000);
-                  }}
-                  className="py-1.5 pl-0.5 pr-2 opacity-50 hover:text-red-600 hover:opacity-100"
-                  aria-label={`Xoá tag ${t.tag}`}
-                  title="Bấm để xoá tag"
-                >
-                  ×
-                </button>
-              )}
             </span>
           );
         })}
@@ -1387,6 +1337,7 @@ export default function UnshippedReceivablePage() {
           <button
             type="button"
             onClick={() => setAddingTag(true)}
+            title="Tag đã thêm là cố định, không xoá khỏi danh sách được"
             className="rounded-lg border border-dashed border-gray-300 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-600 hover:border-violet-400 hover:text-violet-700"
           >
             + Thêm tag

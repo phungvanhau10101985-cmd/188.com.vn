@@ -424,7 +424,6 @@ export interface OrderTagUsage {
   id: number;
   tag: string;
   count: number;
-  locked?: boolean;
 }
 
 export interface PurchaseOrderProgress {
@@ -3824,10 +3823,6 @@ export const adminOrderAPI = {
       method: 'POST',
       body: JSON.stringify({ name }),
     }),
-
-  /** Xoá tag khỏi danh sách và gỡ khỏi mọi đơn đang gắn. */
-  deleteOrderTagOption: (id: number) =>
-    fetchAdmin<{ removed_from_orders: number }>(`/orders/admin/order-tags/${id}`, { method: 'DELETE' }),
 
   /** Thay toàn bộ tag của đơn ([] = gỡ hết). */
   setOrderTags: (orderId: number, tags: string[]) =>

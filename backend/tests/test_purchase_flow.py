@@ -230,25 +230,27 @@ def test_order_tags(db):
     assert tagged("gấp_1") == ["DH31"]
     assert tagged("%") == []
 
-    # Bộ tag mặc định được tạo tự động và khoá không cho xoá; đếm số đơn đang gắn
+    # Bộ tag mặc định được tạo tự động; đếm số đơn đang gắn
     opts = pf.list_tag_options(db)
     assert [o["tag"] for o in opts] == ["Sửa COD", "Đã xác nhận", "Đang đóng hàng", "Chưa đủ thông tin"]
-    assert all(o["locked"] is True for o in opts)
-    gap = pf.add_tag_option(db, "Gấp")
+    pf.add_tag_option(db, "Gấp")
     with pytest.raises(pf.PurchaseFlowError):
         pf.add_tag_option(db, "gấp")
     db.commit()
     assert {o["tag"]: o["count"] for o in pf.list_tag_options(db)}["Gấp"] == 1
 
-    # Xoá tag tự thêm → gỡ khỏi đơn; tag mặc định bị chặn xoá
-    assert pf.delete_tag_option(db, gap["id"]) == 1
-    assert a.admin_tags == ",Khách VIP,a b,"
-    for o in opts:
-        with pytest.raises(pf.PurchaseFlowError, match="không được xoá"):
-            pf.delete_tag_option(db, o["id"])
+    # Gỡ tag khỏi đơn không làm mất tag trong danh sách
+    pf.set_order_tags(db, a.id, ["Khách VIP", "a b"])
     db.commit()
-    assert [o["tag"] for o in pf.list_tag_options(db)] == ["Sửa COD", "Đã xác nhận", "Đang đóng hàng", "Chưa đủ thông tin"]
-    assert pf.add_tag_option(db, "gấp")["tag"] == "gấp"  # thêm lại tag tự thêm đã xoá
+    assert {o["tag"]: o["count"] for o in pf.list_tag_options(db)}["Gấp"] == 0
+
+    # Tag đã xoá từ trước (is_deleted) thêm lại được
+    from app.models.order_tag_option import OrderTagOption
+
+    db.add(OrderTagOption(name="Cũ", sort_order=99, is_deleted=True))
+    db.commit()
+    assert "Cũ" not in [o["tag"] for o in pf.list_tag_options(db)]
+    assert pf.add_tag_option(db, "cũ")["tag"] == "cũ"
 
     pf.set_order_tags(db, a.id, [])
     assert a.admin_tags is None
