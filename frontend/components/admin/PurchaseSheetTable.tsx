@@ -33,6 +33,8 @@ type Props = {
   searchQuery?: string;
   /** Bấm kính lúp cạnh tên shop TQ để lọc toàn bộ đơn của shop đó. */
   onFilterShop?: (shopName: string) => void;
+  /** Bấm kính lúp ở ô Mã đơn TQ / Mã VC TQ để tìm các đơn có cùng mã. */
+  onSearchCode?: (code: string) => void;
   /** Các đơn đang được tích chọn để gửi hàng EMS. */
   selectedOrderIds?: Set<number>;
   /** Bật/tắt tích chọn 1 đơn. */
@@ -342,6 +344,38 @@ const td = 'border border-gray-200 px-1.5 py-1 align-top';
 const cellInput =
   'w-full min-w-[6rem] border-0 bg-transparent px-1 py-0.5 font-mono text-[11px] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#ea580c] disabled:opacity-60';
 
+/** Kính lúp trong ô: lọc các đơn cùng shop / mã đơn TQ / mã VC, bấm lần nữa để bỏ lọc. Mờ khi ô chưa có mã. */
+function FilterIconButton({
+  active = false,
+  disabled = false,
+  what,
+  onClick,
+}: {
+  active?: boolean;
+  disabled?: boolean;
+  what: string;
+  onClick: () => void;
+}) {
+  const label = disabled ? `Chưa có ${what} để lọc` : active ? `Đang lọc ${what} — bấm để bỏ lọc` : `Xem các đơn của ${what}`;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors ${
+        active ? 'bg-[#ea580c] text-white' : disabled ? 'text-gray-300' : 'text-gray-400 hover:bg-orange-50 hover:text-[#ea580c]'
+      }`}
+      title={label}
+      aria-label={label}
+    >
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2" className="h-3.5 w-3.5" aria-hidden="true">
+        <circle cx="9" cy="9" r="5.5" />
+        <path d="M13.5 13.5L17 17" strokeLinecap="round" />
+      </svg>
+    </button>
+  );
+}
+
 /**
  * Bảng dạng Google Sheet: mỗi dòng một sản phẩm; ô mã SP / mã đơn TQ / mã vận chuyển / số trạng thái gõ là lưu
  * (rời ô hoặc Enter — Enter nhảy xuống dòng dưới cùng cột, như sheet).
@@ -361,12 +395,15 @@ export default function PurchaseSheetTable({
   activeDateFilter,
   searchQuery,
   onFilterShop,
+  onSearchCode,
   selectedOrderIds,
   onToggleOrderSelect,
   onToggleSelectAll,
   onTagsChanged,
 }: Props) {
   const [draft, setDraft] = useState<Record<number, Record<Field, string>>>({});
+  const isSearchingCode = (code?: string | null) =>
+    Boolean(code?.trim()) && code?.trim().toLowerCase() === searchQuery?.trim().toLowerCase();
   const [codeDraft, setCodeDraft] = useState<Record<number, string>>({});
   const [weightDraft, setWeightDraft] = useState<Record<number, string>>({});
   const [codDraft, setCodDraft] = useState<Record<number, string>>({});
@@ -933,8 +970,8 @@ export default function PurchaseSheetTable({
             <th className={`${th} w-[6.2rem] whitespace-nowrap`}>Mã SP</th>
             <th className={`${th} w-[3.2rem] whitespace-nowrap`}>Link</th>
             <th className={`${th} w-[6.2rem] whitespace-nowrap`}>Shop TQ</th>
-            <th className={`${th} w-[7.2rem] whitespace-nowrap`}>Mã đơn TQ</th>
-            <th className={`${th} w-[7rem] whitespace-nowrap`}>Mã VC TQ</th>
+            <th className={`${th} w-[8.2rem] whitespace-nowrap`}>Mã đơn TQ</th>
+            <th className={`${th} w-[8rem] whitespace-nowrap`}>Mã VC TQ</th>
             <th className={`${th} w-[8.2rem] whitespace-nowrap`}>Trạng thái</th>
             <th className={`${th} w-[3.8rem] whitespace-nowrap text-center`} title="Trọng lượng đóng gói (gram) — ưu tiên số nhập tay, để trống tự lấy theo DB sản phẩm">
               KL (g)
@@ -1383,40 +1420,19 @@ export default function PurchaseSheetTable({
                               {isShopCopied ? '✓ Copy' : shopCn}
                             </button>
                             {onFilterShop ? (
-                              <button
-                                type="button"
+                              <FilterIconButton
+                                active={activeShopFilter?.toLowerCase() === shopCn.toLowerCase()}
+                                what={`shop «${shopCn}»`}
                                 onClick={() => onFilterShop(shopCn)}
-                                className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors ${
-                                  activeShopFilter?.toLowerCase() === shopCn.toLowerCase()
-                                    ? 'bg-[#ea580c] text-white'
-                                    : 'text-gray-400 hover:bg-orange-50 hover:text-[#ea580c]'
-                                }`}
-                                title={
-                                  activeShopFilter?.toLowerCase() === shopCn.toLowerCase()
-                                    ? `Đang lọc shop «${shopCn}» — bấm để bỏ lọc`
-                                    : `Xem toàn bộ đơn của shop «${shopCn}»`
-                                }
-                                aria-label={`Lọc đơn của shop TQ ${shopCn}`}
-                              >
-                                <svg
-                                  viewBox="0 0 20 20"
-                                  fill="none"
-                                  stroke="currentColor"
-                                  strokeWidth="2"
-                                  className="h-3.5 w-3.5"
-                                  aria-hidden="true"
-                                >
-                                  <circle cx="9" cy="9" r="5.5" />
-                                  <path d="M13.5 13.5L17 17" strokeLinecap="round" />
-                                </svg>
-                              </button>
+                              />
                             ) : null}
                           </div>
                         ) : (
                           <span className="text-gray-400">—</span>
                         )}
                       </td>
-                      <td className={`${td} w-[6.8rem] p-0`}>
+                      <td className={`${td} w-[7.8rem] p-0`}>
+                        <div className="flex items-center pr-0.5">
                         <input
                           className={`${cellInput}${
                             isTqOrderCopied
@@ -1445,6 +1461,15 @@ export default function PurchaseSheetTable({
                           }
                           aria-label={`Mã đơn TQ — ${order.order_code} — ${it.product_name}${tqOrderNo ? ' — bấm để copy' : ''}`}
                         />
+                          {onSearchCode ? (
+                            <FilterIconButton
+                              active={isSearchingCode(it.tq_order_no)}
+                              disabled={!(it.tq_order_no || '').trim()}
+                              what={`mã đơn TQ${(it.tq_order_no || '').trim() ? ` «${(it.tq_order_no || '').trim()}»` : ''}`}
+                              onClick={() => onSearchCode((it.tq_order_no || '').trim())}
+                            />
+                          ) : null}
+                        </div>
                         {siblingsToFill.length > 0 ? (
                           <button
                             type="button"
@@ -1465,7 +1490,8 @@ export default function PurchaseSheetTable({
                           </p>
                         ) : null}
                       </td>
-                      <td className={`${td} w-[6.5rem] p-0`}>
+                      <td className={`${td} w-[7.6rem] p-0`}>
+                        <div className="flex items-center pr-0.5">
                         <input
                           className={`${cellInput}${
                             isTqTrackingCopied
@@ -1494,6 +1520,15 @@ export default function PurchaseSheetTable({
                           }
                           aria-label={`Mã vận chuyển TQ — ${order.order_code} — ${it.product_name}${tqTrackingNo ? ' — bấm để copy' : ''}`}
                         />
+                          {onSearchCode ? (
+                            <FilterIconButton
+                              active={isSearchingCode(it.tq_tracking_no)}
+                              disabled={!(it.tq_tracking_no || '').trim()}
+                              what={`mã VC${(it.tq_tracking_no || '').trim() ? ` «${(it.tq_tracking_no || '').trim()}»` : ''}`}
+                              onClick={() => onSearchCode((it.tq_tracking_no || '').trim())}
+                            />
+                          ) : null}
+                        </div>
                       </td>
                       <td className={`${td} w-[8.2rem] ${packingGroup ? packingGroup.color.bar : ''}`}>
                         <div className="flex items-center gap-1">

@@ -768,6 +768,9 @@ def test_package_number_continues_within_day_and_matches_ems_code(db, monkeypatc
     ]
     imp = openpyxl.load_workbook(BytesIO(svc.export_ems_shipping_import_excel(db, batch_id=res2["batch_id"])[0])).active
     assert [imp.cell(r, 9).value for r in range(2, imp.max_row + 1)] == ["DH303", "DH304", "DH305"]
+    # COD vẫn là số, hiển thị liền không dấu phẩy
+    for r in range(2, imp.max_row + 1):
+        assert isinstance(imp.cell(r, 7).value, int) and imp.cell(r, 7).number_format == "0"
 
 
 def test_late_batch_with_lower_number_is_exported_in_number_order(db, monkeypatch):

@@ -1123,7 +1123,7 @@ def export_ems_shipping_import_excel(
             ]
         )
         ws.cell(row=row_num, column=6).number_format = "@"
-        ws.cell(row=row_num, column=7).number_format = "#,##0"
+        ws.cell(row=row_num, column=7).number_format = "0"  # COD số liền, không dấu phẩy
 
     col_widths = [18, 30, 14, 24, 46, 15, 14, 18, 16]
     for idx, width in enumerate(col_widths, start=1):

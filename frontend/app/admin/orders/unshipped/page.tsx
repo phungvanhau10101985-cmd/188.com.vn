@@ -2173,6 +2173,10 @@ export default function UnshippedReceivablePage() {
                 setShopFilter((cur) => (cur?.toLowerCase() === shopName.toLowerCase() ? null : shopName));
                 setPage(1);
               }}
+              onSearchCode={(code) => {
+                setSearch((cur) => (cur.trim().toLowerCase() === code.toLowerCase() ? '' : code));
+                setPage(1);
+              }}
               selectedOrderIds={selectedOrderIds}
               onToggleOrderSelect={handleToggleOrderSelect}
               onToggleSelectAll={handleToggleSelectAll}
