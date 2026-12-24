@@ -40,6 +40,8 @@ http_ok() {
   [[ "${code}" == "200" || "${code}" == "301" || "${code}" == "302" || "${code}" == "307" || "${code}" == "308" ]]
 }
 
+recovered_any=0
+
 # Cổng còn listen = process sống. Không restart chỉ vì HTTP chậm
 # (trang chủ Next / shop HTML > 8s → SIGKILL → 502). Chỉ cứu khi mất cổng.
 ensure_app() {
@@ -58,6 +60,7 @@ ensure_app() {
     return 0
   fi
 
+  recovered_any=1
   echo "${LOG_PREFIX} RECOVER ${name} (port down) → pm2 start ${ecosystem} --only ${only}"
   if pm2 describe "${name}" &>/dev/null; then
     pm2 restart "${name}" --update-env 2>/dev/null || pm2 start "${name}" --update-env 2>/dev/null || true
@@ -96,10 +99,25 @@ else
   echo "${LOG_PREFIX} skip nanoai — không thấy ${NANOAI_DIR}/ecosystem.config.cjs"
 fi
 
-# Chỉ save khi cả hai cổng chính đang listen — tránh dump thiếu app.
+# Chỉ save khi vừa recover hoặc dump cũ > 6 giờ, và cả hai cổng chính đang listen — tránh ghi đĩa mỗi 2 phút.
+PM2_DUMP_FILE="${HOME:-/root}/.pm2/dump.pm2"
 if port_ok "${WEB_PORT}" && port_ok "${NANOAI_PORT}"; then
-  pm2 save 2>/dev/null || true
-  echo "${LOG_PREFIX} pm2 save (web+nanoai listen OK)"
+  need_save="${recovered_any}"
+  if [[ "${need_save}" -eq 0 ]]; then
+    if [[ ! -f "${PM2_DUMP_FILE}" ]]; then
+      need_save=1
+    else
+      dump_mtime=$(stat -c %Y "${PM2_DUMP_FILE}" 2>/dev/null || echo 0)
+      now_ts=$(date +%s)
+      if [[ $((now_ts - dump_mtime)) -ge 21600 ]]; then
+        need_save=1
+      fi
+    fi
+  fi
+  if [[ "${need_save}" -eq 1 ]]; then
+    pm2 save 2>/dev/null || true
+    echo "${LOG_PREFIX} pm2 save (web+nanoai listen OK)"
+  fi
 else
   echo "${LOG_PREFIX} skip pm2 save — còn app thiếu (web=$(port_ok ${WEB_PORT} && echo up || echo down) nanoai=$(port_ok ${NANOAI_PORT} && echo up || echo down))"
 fi

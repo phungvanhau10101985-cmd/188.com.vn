@@ -514,6 +514,9 @@ def push_orders_to_partner_sync(
     errors: List[str] = []
     now_utc = datetime.now(timezone.utc)
 
+    # Chuẩn bị toàn bộ payload trước rồi trả transaction đọc trước khi gọi HTTP ra đối tác,
+    # tránh giữ kết nối PostgreSQL ở trạng thái idle-in-transaction trong lúc chờ mạng.
+    prepared_batches: List[Tuple[int, str, str, List[Dict[str, Any]]]] = []
     for sid, src_orders in by_source.items():
         src = source_map.get(sid)
         if src is None or not src.enabled:
@@ -521,37 +524,56 @@ def push_orders_to_partner_sync(
         push_url = build_push_url_from_source_url(src.url)
         if not push_url:
             continue
+        src_name = src.name or str(sid)
+        payloads: List[Dict[str, Any]] = []
+        for start in range(0, len(src_orders), PUSH_BATCH_SIZE):
+            chunk = src_orders[start : start + PUSH_BATCH_SIZE]
+            payloads.append(
+                {
+                    "contract": FULFILLMENT_SYNC_CONTRACT,
+                    "version": FULFILLMENT_SYNC_VERSION,
+                    "hub_name": "188.com.vn",
+                    "sent_at": _iso_utc(now_utc),
+                    "data": [serialize_fulfillment_order(o, ems_by_oid.get(o.id)) for o in chunk],
+                }
+            )
+        prepared_batches.append((sid, src_name, push_url, payloads))
+
+    from app.db.session import release_read_transaction
+
+    release_read_transaction(db)
+
+    results_by_source: List[Tuple[int, str, int, List[str]]] = []
+    for sid, src_name, push_url, payloads in prepared_batches:
         touched_sources += 1
         src_errors: List[str] = []
         src_pushed = 0
-        for start in range(0, len(src_orders), PUSH_BATCH_SIZE):
-            chunk = src_orders[start : start + PUSH_BATCH_SIZE]
-            payload = {
-                "contract": FULFILLMENT_SYNC_CONTRACT,
-                "version": FULFILLMENT_SYNC_VERSION,
-                "hub_name": "188.com.vn",
-                "sent_at": _iso_utc(now_utc),
-                "data": [serialize_fulfillment_order(o, ems_by_oid.get(o.id)) for o in chunk],
-            }
+        for payload in payloads:
             try:
                 status_code, body_text = sender(push_url, payload)
                 if 200 <= status_code < 300:
-                    src_pushed += len(chunk)
+                    src_pushed += len(payload["data"])
                 else:
                     src_errors.append(f"HTTP {status_code}: {body_text[:200]}")
             except Exception as exc:  # noqa: BLE001
                 err_msg = f"{exc.__class__.__name__}: {exc}"
                 src_errors.append(err_msg)
                 logger.warning("partner fulfillment push failed (source=%s): %s", sid, err_msg)
-        src.last_push_at = now_utc
         pushed_count += src_pushed
+        results_by_source.append((sid, src_name, src_pushed, src_errors))
+
+    for sid, src_name, _src_pushed, src_errors in results_by_source:
+        src = db.get(ExternalOrderSource, sid)
+        if src is None:
+            continue
+        src.last_push_at = now_utc
         if not src_errors:
             src.last_push_ok = True
             src.last_push_error = None
         else:
             src.last_push_ok = False
             src.last_push_error = src_errors[0][:1000]
-            errors.extend(f"{src.name}: {e}" for e in src_errors)
+            errors.extend(f"{src_name}: {e}" for e in src_errors)
 
     db.commit()
     return {"pushed": pushed_count, "sources": touched_sources, "errors": errors}
@@ -604,15 +626,15 @@ def enqueue_partner_fulfillment_push(order_ids: Sequence[int]) -> None:
         return
 
     def _worker() -> None:
-        from app.db.session import SessionLocal
+        from app.db.export_session import close_export_session, get_export_db_session
 
-        db = SessionLocal()
+        db = get_export_db_session()
         try:
             push_orders_to_partner_sync(db, clean_ids)
         except Exception:  # noqa: BLE001
             logger.exception("background partner fulfillment push failed for orders %s", clean_ids[:10])
         finally:
-            db.close()
+            close_export_session(db)
 
     threading.Thread(target=_worker, name="partner-fulfillment-push", daemon=True).start()
 
@@ -643,11 +665,11 @@ def resolve_notify_source(db: Session, token: str) -> ExternalOrderSource:
 
 
 def _default_sync_runner(source_id: int) -> None:
-    from app.db.session import SessionLocal
+    from app.db.export_session import close_export_session, get_export_db_session
     from app.services import external_order_sync as sync_svc
 
     for attempt in range(_NOTIFY_MAX_LOCK_RETRIES + 1):
-        db = SessionLocal()
+        db = get_export_db_session()
         try:
             src = db.get(ExternalOrderSource, source_id)
             if src is None or not src.enabled:
@@ -662,7 +684,7 @@ def _default_sync_runner(source_id: int) -> None:
             logger.warning("order source notify sync %s: %s", source_id, exc)
             return
         finally:
-            db.close()
+            close_export_session(db)
 
 
 def enqueue_source_sync(source_id: int, *, runner: Optional[SyncRunner] = None, background: bool = True) -> bool:

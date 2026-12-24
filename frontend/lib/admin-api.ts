@@ -278,6 +278,9 @@ async function adminRawFetch(url: string, init: RequestInit = {}): Promise<Respo
   return res;
 }
 
+const TRANSIENT_ADMIN_READ_STATUSES = new Set([429, 502, 503, 504]);
+const MAX_ADMIN_READ_RETRIES = 2;
+
 async function fetchAdmin<T>(
   endpoint: string,
   options: RequestInit & { timeoutMs?: number } = {},
@@ -296,77 +299,115 @@ async function fetchAdmin<T>(
   };
   if (!headers['Content-Type']) headers['Content-Type'] = 'application/json';
 
-  const ctrl = new AbortController();
-  const tid =
-    typeof timeoutMs === 'number' && timeoutMs > 0
-      ? setTimeout(() => ctrl.abort(), timeoutMs)
-      : undefined;
-  if (userSignal) {
-    if (userSignal.aborted) ctrl.abort();
-    else userSignal.addEventListener('abort', () => ctrl.abort(), { once: true });
-  }
+  const method = (fetchOpts.method || 'GET').toUpperCase();
+  const canRetryTransient = method === 'GET' || method === 'HEAD';
+  const maxAttempts = canRetryTransient ? 1 + MAX_ADMIN_READ_RETRIES : 1;
 
-  try {
-    const res = await fetch(url, { ...fetchOpts, headers, signal: ctrl.signal, credentials: 'include' });
-    if (res.status === 428) {
-      const err = await res.clone().json().catch(() => ({}));
-      if (isAdminStepUpRequiredDetail((err as { detail?: unknown }).detail)) {
-        // 428 chỉ xảy ra khi request KHÔNG gửi skip_step_up (xóa đơn lẻ/route khác) — vẫn
-        // cho xác minh OTP bình thường để admin hoàn tất thao tác, tránh bị kẹt cứng.
-        return promptAdminStepUpAndRetry(() => fetchAdmin<T>(endpoint, options));
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const ctrl = new AbortController();
+    let timedOut = false;
+    const tid =
+      typeof timeoutMs === 'number' && timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            ctrl.abort();
+          }, timeoutMs)
+        : undefined;
+    const onUserAbort = () => ctrl.abort();
+    if (userSignal) {
+      if (userSignal.aborted) ctrl.abort();
+      else userSignal.addEventListener('abort', onUserAbort, { once: true });
+    }
+
+    try {
+      const res = await fetch(url, { ...fetchOpts, headers, signal: ctrl.signal, credentials: 'include' });
+      if (res.status === 428) {
+        const err = await res.clone().json().catch(() => ({}));
+        if (isAdminStepUpRequiredDetail((err as { detail?: unknown }).detail)) {
+          // 428 chỉ xảy ra khi request KHÔNG gửi skip_step_up (xóa đơn lẻ/route khác) — vẫn
+          // cho xác minh OTP bình thường để admin hoàn tất thao tác, tránh bị kẹt cứng.
+          return promptAdminStepUpAndRetry(() => fetchAdmin<T>(endpoint, options));
+        }
       }
-    }
-    if (res.status === 401) {
-      if (typeof window !== 'undefined') {
-        localStorage.removeItem('admin_token');
-        localStorage.removeItem('admin_role');
-        localStorage.removeItem('admin_modules');
-        window.location.href = '/admin/login';
+      if (res.status === 401) {
+        if (typeof window !== 'undefined') {
+          localStorage.removeItem('admin_token');
+          localStorage.removeItem('admin_role');
+          localStorage.removeItem('admin_modules');
+          window.location.href = '/admin/login';
+        }
+        throw new Error('Phiên đăng nhập hết hạn');
       }
-      throw new Error('Phiên đăng nhập hết hạn');
+      if (
+        !res.ok &&
+        canRetryTransient &&
+        TRANSIENT_ADMIN_READ_STATUSES.has(res.status) &&
+        attempt < maxAttempts - 1 &&
+        !userSignal?.aborted
+      ) {
+        const retryAfterSec = Number(res.headers.get('Retry-After') || '0');
+        const delayMs =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(retryAfterSec * 1000, 4000)
+            : 600 * (attempt + 1);
+        await sleepMs(delayMs);
+        continue;
+      }
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
+        const msg = formatFastApiDetail((err as { detail?: unknown }).detail) || `Lỗi ${res.status}`;
+        const statusHint =
+          res.status === 422 && endpoint.includes('/import-1688/')
+            ? '[422] Body JSON cần dạng: {"url":"https://..." , "download_images":true}. '
+            : res.status === 422
+              ? '[422] '
+            : res.status === 503
+              ? '[503] '
+              : res.status === 504 || res.status === 502
+              ? `[${res.status}] Hết giờ chờ proxy (gateway timeout) — request lâu hơn giới hạn nginx/Cloudflare. Cấu hình proxy_read_timeout ≥ 10 phút cho route API ${
+                  /import-export\/(sync\/google-sheet|cron\/sync-google-sheet)/.test(endpoint)
+                    ? '/import-export/sync/google-sheet-*'
+                    : '/products/'
+                } hoặc thử lại. `
+            : res.status === 404
+              ? endpoint.includes('/orders/admin/shipping/operations-stats')
+                ? `[404 ${url}] API chưa có endpoint thống kê vận hành — trên VPS chạy: git pull origin main && pm2 restart 188-api (chỉ build web không đủ). `
+                : endpoint.includes('/orders/admin/shipping/return-warehouse')
+                  ? `[404] API nhập hàng hoàn chưa được nạp — khởi động lại backend FastAPI (port 8001): dừng process cũ rồi chạy lại uvicorn/pm2 restart 188-api. `
+                  : endpoint.includes('/admin/vps-backup')
+                    ? `[404 ${url}] API Backup VPS chưa load — trên VPS: git pull origin main && pm2 delete 188-api && pm2 start deploy/ecosystem.config.cjs --only 188-api && bash deploy/verify-vps-backup-api.sh. `
+                    : `[404 ${url}] `
+              : '';
+        throw new Error(statusHint + msg);
+      }
+      if (res.status === 204) return {} as T;
+      return res.json();
+    } catch (e) {
+      const aborted =
+        (typeof DOMException !== 'undefined' && e instanceof DOMException && e.name === 'AbortError') ||
+        (e instanceof Error && e.name === 'AbortError');
+      if (aborted) {
+        if (userSignal?.aborted && !timedOut) {
+          throw e;
+        }
+        throw new Error(
+          'Hết thời gian chờ server (timeout). API có thể quá tải hoặc pool PostgreSQL đầy — xem pm2 logs 188-api.',
+        );
+      }
+      const rawMsg = e instanceof Error ? e.message : String(e);
+      const isNetworkErr =
+        e instanceof TypeError || /failed to fetch|network|load failed/i.test(rawMsg);
+      if (canRetryTransient && isNetworkErr && attempt < maxAttempts - 1 && !userSignal?.aborted) {
+        await sleepMs(600 * (attempt + 1));
+        continue;
+      }
+      throw e;
+    } finally {
+      if (tid !== undefined) clearTimeout(tid);
+      if (userSignal) userSignal.removeEventListener('abort', onUserAbort);
     }
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: res.statusText }));
-      const msg = formatFastApiDetail((err as { detail?: unknown }).detail) || `Lỗi ${res.status}`;
-      const statusHint =
-        res.status === 422 && endpoint.includes('/import-1688/')
-          ? '[422] Body JSON cần dạng: {"url":"https://..." , "download_images":true}. '
-          : res.status === 422
-            ? '[422] '
-          : res.status === 503
-            ? '[503] '
-            : res.status === 504 || res.status === 502
-            ? `[${res.status}] Hết giờ chờ proxy (gateway timeout) — request lâu hơn giới hạn nginx/Cloudflare. Cấu hình proxy_read_timeout ≥ 10 phút cho route API ${
-                /import-export\/(sync\/google-sheet|cron\/sync-google-sheet)/.test(endpoint)
-                  ? '/import-export/sync/google-sheet-*'
-                  : '/products/'
-              } hoặc thử lại. `
-          : res.status === 404
-            ? endpoint.includes('/orders/admin/shipping/operations-stats')
-              ? `[404 ${url}] API chưa có endpoint thống kê vận hành — trên VPS chạy: git pull origin main && pm2 restart 188-api (chỉ build web không đủ). `
-              : endpoint.includes('/orders/admin/shipping/return-warehouse')
-                ? `[404] API nhập hàng hoàn chưa được nạp — khởi động lại backend FastAPI (port 8001): dừng process cũ rồi chạy lại uvicorn/pm2 restart 188-api. `
-                : endpoint.includes('/admin/vps-backup')
-                  ? `[404 ${url}] API Backup VPS chưa load — trên VPS: git pull origin main && pm2 delete 188-api && pm2 start deploy/ecosystem.config.cjs --only 188-api && bash deploy/verify-vps-backup-api.sh. `
-                  : `[404 ${url}] `
-            : '';
-      throw new Error(statusHint + msg);
-    }
-    if (res.status === 204) return {} as T;
-    return res.json();
-  } catch (e) {
-    const aborted =
-      (typeof DOMException !== 'undefined' && e instanceof DOMException && e.name === 'AbortError') ||
-      (e instanceof Error && e.name === 'AbortError');
-    if (aborted) {
-      throw new Error(
-        'Hết thời gian chờ server (timeout). API có thể quá tải hoặc pool PostgreSQL đầy — xem pm2 logs 188-api.',
-      );
-    }
-    throw e;
-  } finally {
-    if (tid !== undefined) clearTimeout(tid);
   }
+  throw new Error('Không tải được dữ liệu quản trị sau nhiều lần thử');
 }
 
 export interface AdminOrderItem {
@@ -3635,6 +3676,7 @@ export const adminOrderAPI = {
     date_basis?: string;
     limit?: number;
     skip?: number;
+    signal?: AbortSignal;
   }) => {
     const sp = new URLSearchParams();
     if (params?.tag) sp.set('tag', params.tag);
@@ -3656,7 +3698,9 @@ export const adminOrderAPI = {
     if (params?.date_basis && (params.date_from || params.date_to)) sp.set('date_basis', params.date_basis);
     sp.set('limit', String(params?.limit ?? 100));
     sp.set('skip', String(params?.skip ?? 0));
-    return fetchAdmin<AdminOrderListResponse>(`/orders/admin/all?${sp.toString()}`);
+    return fetchAdmin<AdminOrderListResponse>(`/orders/admin/all?${sp.toString()}`, {
+      signal: params?.signal,
+    });
   },
 
   getStats: (params?: AdminOrderStatsQuery | 'today' | 'week' | 'month' | 'year' | 'all') => {

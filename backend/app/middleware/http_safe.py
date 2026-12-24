@@ -128,9 +128,23 @@ class LastResortJsonMiddleware:
                 # Response đã bắt đầu stream/flush; không thể gửi JSON lỗi lần 2.
                 log.exception("late exception after response started %s %s", method, path)
                 return
-            log.exception("%s %s", method, path)
             from starlette.responses import JSONResponse
+            from app.db.retry import TransientDbError, is_transient_db_error
 
+            if isinstance(exc, TransientDbError) or is_transient_db_error(exc):
+                # Giữ đúng 503 + Retry-After thay vì biến lỗi DB tạm thời (QueuePool / SSL drop / too many clients) thành 500.
+                log.warning("Transient DB error %s %s: %s", method, path, exc)
+                response = JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": "Cơ sở dữ liệu tạm thời không phản hồi — vui lòng thử lại sau vài giây"
+                    },
+                    headers={"Retry-After": "3"},
+                )
+                await response(scope, receive, send_wrapper)
+                return
+
+            log.exception("%s %s", method, path)
             response = JSONResponse(
                 status_code=500,
                 content={"detail": str(exc).strip() or exc.__class__.__name__},

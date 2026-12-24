@@ -81,11 +81,11 @@ def _verify_facebook_capi_ingest(authorization: Optional[str] = Header(None)) ->
 @router.post("/facebook/capi/send-event")
 def facebook_capi_send_event(
     payload: FacebookCapiEventIn,
-    db: Session = Depends(get_db),
     _: None = Depends(_verify_facebook_capi_ingest),
 ):
     """
     Gửi một sự kiện sang Meta Graph (Conversions API). Đích: pixel_id + access_token trong admin.
+    Không checkout kết nối DB trên mỗi request (đọc Pixel/token qua cache RAM 60s).
 
     Frontend / app khác gọi (server-to-server):
     Authorization: Bearer <FACEBOOK_CAPI_INGEST_SECRET>
@@ -105,7 +105,7 @@ def facebook_capi_send_event(
     if payload.user_data:
         evt["user_data"] = payload.user_data
 
-    ok, body = post_facebook_capi_events(db, [evt])
+    ok, body = post_facebook_capi_events(None, [evt], timeout=(3.05, 8.0))
     if not ok:
         if body == "capi_not_configured":
             raise HTTPException(

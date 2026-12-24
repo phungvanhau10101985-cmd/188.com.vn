@@ -1,6 +1,9 @@
 """
 Rate limit toàn API — Sliding Window Log trong RAM (single VPS).
-Bỏ qua SSR nội bộ (peer loopback không có IP client), /health*, /static, OPTIONS.
+Bỏ qua:
+- Phiên quản trị có admin JWT hợp lệ (Authorization Bearer / X-Admin-Token)
+- SSR nội bộ (peer loopback không có IP client), /health*, /static, OPTIONS, /api/v1/admin/check-setup
+- Đăng nhập quản trị (/api/v1/admin/login*) tách bucket riêng khỏi lưu lượng storefront cùng IP văn phòng
 """
 from __future__ import annotations
 
@@ -14,11 +17,18 @@ from typing import Iterable
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.core.admin_request_context import (
+    detect_admin_scope,
+    is_admin_check_setup_path,
+    reset_request_admin_context,
+    set_request_admin_context,
+)
 from app.core.config import settings
 
 _EXEMPT_LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 _CLEANUP_INTERVAL_SEC = 300.0
 _WINDOW_SEC = 60.0
+_ADMIN_AUTH_MIN_LIMIT_PER_MINUTE = 30
 
 
 def _normalize_ip(raw: str) -> str:
@@ -99,54 +109,75 @@ class RateLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        if not getattr(settings, "RATE_LIMIT_ENABLED", True):
-            await self.app(scope, receive, send)
-            return
-
-        method = (scope.get("method") or "GET").upper()
-        if method == "OPTIONS":
-            await self.app(scope, receive, send)
-            return
-
-        path = scope.get("path") or ""
-        if path.startswith("/health") or path.startswith("/static"):
-            await self.app(scope, receive, send)
-            return
-
-        ip = _client_ip_from_scope(scope)
-        if _is_internal_exempt(ip):
-            await self.app(scope, receive, send)
-            return
-
-        now = time.time()
-        limit = int(getattr(settings, "RATE_LIMIT_REQUESTS_PER_MINUTE", 60))
-
-        async with self.lock:
-            if now - self.last_cleanup > _CLEANUP_INTERVAL_SEC:
-                self._cleanup_stale_buckets(now, _WINDOW_SEC)
-
-            bucket = self.buckets.setdefault(ip, deque())
-
-            while bucket and now - bucket[0] > _WINDOW_SEC:
-                bucket.popleft()
-
-            if len(bucket) >= limit:
-                oldest = bucket[0]
-                retry_after = max(1, int(math.ceil(oldest + _WINDOW_SEC - now)))
-                detail = (
-                    f"Bạn đang thao tác quá nhanh. Vui lòng thử lại sau {retry_after} giây."
-                )
-                response = JSONResponse(
-                    status_code=429,
-                    content={"detail": detail, "retry_after_seconds": retry_after},
-                    headers={"Retry-After": str(retry_after)},
-                )
-                await response(scope, receive, send)
+        admin_authenticated, admin_bootstrap = detect_admin_scope(scope)
+        ctx_tokens = set_request_admin_context(
+            authenticated=admin_authenticated,
+            bootstrap=admin_bootstrap,
+        )
+        try:
+            # Phiên quản trị đã xác thực JWT hợp lệ: không bao giờ dính 429 và không tốn quota IP.
+            if admin_authenticated:
+                await self.app(scope, receive, send)
                 return
 
-            bucket.append(now)
+            if not getattr(settings, "RATE_LIMIT_ENABLED", True):
+                await self.app(scope, receive, send)
+                return
 
-        await self.app(scope, receive, send)
+            method = (scope.get("method") or "GET").upper()
+            if method == "OPTIONS":
+                await self.app(scope, receive, send)
+                return
+
+            path = scope.get("path") or ""
+            if path.startswith("/health") or path.startswith("/static") or is_admin_check_setup_path(path):
+                await self.app(scope, receive, send)
+                return
+
+            ip = _client_ip_from_scope(scope)
+            if _is_internal_exempt(ip):
+                await self.app(scope, receive, send)
+                return
+
+            now = time.time()
+            base_limit = int(getattr(settings, "RATE_LIMIT_REQUESTS_PER_MINUTE", 60))
+            if admin_bootstrap:
+                # Tách riêng bucket đăng nhập admin để lưu lượng khách hàng cùng IP văn phòng
+                # không bao giờ chặn admin đăng nhập (vẫn chống brute-force mật khẩu).
+                bucket_key = f"admin_auth:{ip}"
+                limit = max(_ADMIN_AUTH_MIN_LIMIT_PER_MINUTE, base_limit)
+            else:
+                bucket_key = ip
+                limit = base_limit
+
+            async with self.lock:
+                if now - self.last_cleanup > _CLEANUP_INTERVAL_SEC:
+                    self._cleanup_stale_buckets(now, _WINDOW_SEC)
+
+                bucket = self.buckets.setdefault(bucket_key, deque())
+
+                while bucket and now - bucket[0] > _WINDOW_SEC:
+                    bucket.popleft()
+
+                if len(bucket) >= limit:
+                    oldest = bucket[0]
+                    retry_after = max(1, int(math.ceil(oldest + _WINDOW_SEC - now)))
+                    detail = (
+                        f"Bạn đang thao tác quá nhanh. Vui lòng thử lại sau {retry_after} giây."
+                    )
+                    response = JSONResponse(
+                        status_code=429,
+                        content={"detail": detail, "retry_after_seconds": retry_after},
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                    await response(scope, receive, send)
+                    return
+
+                bucket.append(now)
+
+            await self.app(scope, receive, send)
+        finally:
+            reset_request_admin_context(ctx_tokens)
 
     def _cleanup_stale_buckets(self, now: float, window: float) -> None:
         stale_ips: list[str] = []

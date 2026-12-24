@@ -19,8 +19,20 @@ export const CRAWLER_DISALLOW_PATHS = [
   "/auth/",
   "/checkout/",
   "/cart",
+  "/favorites",
+  "/da-xem",
   "/luot-video-cung-shop",
   "/tim-kiem",
+] as const;
+
+/** Bot cào dữ liệu thuần túy gây tốn tài nguyên SSR mà không mang traffic tìm kiếm/quảng cáo. */
+export const BLOCKED_SCRAPER_USER_AGENTS = [
+  "DotBot",
+  "MJ12bot",
+  "BLEXBot",
+  "Bytespider",
+  "PetalBot",
+  "DataForSeoBot",
 ] as const;
 
 /** User-agent AI phổ biến — cho phép crawl nội dung public giống rule mặc định. */

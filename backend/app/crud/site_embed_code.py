@@ -13,13 +13,16 @@ from app.schemas.site_embed_code import (
 from app.services.site_embed_templates import collect_expanded_fragments
 
 _PUBLIC_EMBEDS_CACHE_KEY = "embed_codes_v7:public"
+_FACEBOOK_CAPI_CREDS_CACHE_KEY = "embed_codes_v1:fb_capi_creds"
+_FACEBOOK_CAPI_CREDS_TTL = 60.0
 
 
 def invalidate_public_embeds_cache() -> None:
-    """Xóa cache API /embed-codes/public sau khi admin sửa mã nhúng."""
+    """Xóa cache API /embed-codes/public và thông tin CAPI sau khi admin sửa mã nhúng."""
     from app.utils.ttl_cache import cache as ttl_cache
 
     ttl_cache.invalidate(_PUBLIC_EMBEDS_CACHE_KEY)
+    ttl_cache.invalidate(_FACEBOOK_CAPI_CREDS_CACHE_KEY)
 
 
 def row_to_admin_item(row: SiteEmbedCode) -> SiteEmbedCodeAdminItem:
@@ -70,6 +73,30 @@ def get_facebook_pixel_id_and_capi_access_token(db: Session) -> Tuple[Optional[s
     pid = re.sub(r"\D", "", (pix.content or "")) if pix else ""
     access = (tok.content or "").strip() if tok else ""
     return (pid or None, access or None)
+
+
+def get_cached_facebook_pixel_id_and_capi_access_token(
+    db: Optional[Session] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Đọc Pixel ID + CAPI token qua RAM cache 60s — không mở kết nối DB trên mỗi sự kiện CAPI."""
+    from app.utils.ttl_cache import cache as ttl_cache
+
+    def _load() -> Tuple[Optional[str], Optional[str]]:
+        if db is not None:
+            return get_facebook_pixel_id_and_capi_access_token(db)
+        from app.db.session import SessionLocal, _dispose_session
+
+        own_db = SessionLocal()
+        try:
+            return get_facebook_pixel_id_and_capi_access_token(own_db)
+        finally:
+            _dispose_session(own_db)
+
+    return ttl_cache.get_or_fetch(
+        _FACEBOOK_CAPI_CREDS_CACHE_KEY,
+        _FACEBOOK_CAPI_CREDS_TTL,
+        _load,
+    )
 
 
 # (platform, category, title, placement, hint, sort_order)

@@ -33,24 +33,27 @@ module.exports = {
         IMAGE_LOCALIZATION_MAX_AUTO_RESUME_COUNT: '6',
         // 25MP/batch thay 70MP — giảm spike RAM khi OCR merge trên VPS 11GB.
         IMAGE_LOCALIZATION_MERGE_MAX_PIXELS: '25000000',
-        // 2 uvicorn workers × (10+8)=18 → 36 conn API. Postgres max_connections=100,
-        // còn chỗ cho thu-do / stock / imgloc. Không để 15+20=35 × 2 = 70.
+        // 2 uvicorn workers × (10+8)=18 → 36 conn storefront + pool riêng admin (3+5) & export (3+3).
+        // Postgres max_connections=100, còn chỗ cho thu-do / stock / imgloc.
         DATABASE_POOL_SIZE: '10',
         DATABASE_MAX_OVERFLOW: '8',
         DATABASE_POOL_TIMEOUT: '8',
         DATABASE_POOL_RECYCLE: '1800',
+        DATABASE_ADMIN_POOL_SIZE: '3',
+        DATABASE_ADMIN_MAX_OVERFLOW: '5',
+        DATABASE_ADMIN_POOL_TIMEOUT: '15',
+        DATABASE_EXPORT_POOL_SIZE: '3',
+        DATABASE_EXPORT_MAX_OVERFLOW: '3',
         DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS: '12',
         DATABASE_STATEMENT_TIMEOUT_SECONDS: '0',
         DATABASE_POOL_RELIEF_ENABLED: 'true',
-        DATABASE_POOL_RELIEF_INTERVAL_SECONDS: '15',
+        DATABASE_POOL_RELIEF_INTERVAL_SECONDS: '10',
         DATABASE_POOL_RELIEF_MIN_IDLE_SECONDS: '10',
         DATABASE_POOL_RELIEF_AGGRESSIVE_MIN_IDLE_SECONDS: '8',
         DATABASE_POOL_RELIEF_TRIGGER_IDLE_COUNT: '8',
         DATABASE_POOL_SELF_HEAL_ENABLED: 'true',
         DATABASE_POOL_SELF_HEAL_INTERVAL_SECONDS: '15',
         DATABASE_ACTIVE_QUERY_KILL_SECONDS: '45',
-        DATABASE_POOL_RELIEF_INTERVAL_SECONDS: '10',
-        DATABASE_POOL_RELIEF_TRIGGER_IDLE_COUNT: '8',
         DATABASE_POOL_SELF_HEAL_PROBE_TIMEOUT_SECONDS: '3',
         // A transient probe failure during a heavy admin operation must not
         // terminate the only API worker. Restart only after three failed

@@ -6,8 +6,9 @@ Database session management - PostgreSQL / SQLite
 from sqlalchemy import create_engine
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
+from app.core.admin_request_context import is_admin_db_priority_request
 from app.core.config import settings
-from app.db.pool_relief import apply_postgres_connect_timeouts
+from app.db.pool_relief import ADMIN_APPLICATION_NAME, apply_postgres_connect_timeouts
 
 SQLALCHEMY_DATABASE_URL = settings.DATABASE_URL or "sqlite:///./app.db"
 is_sqlite = SQLALCHEMY_DATABASE_URL.startswith("sqlite")
@@ -44,6 +45,34 @@ engine = create_engine(SQLALCHEMY_DATABASE_URL, **engine_kwargs)
 
 # Create SessionLocal
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+# Pool PostgreSQL RIÊNG cho phiên quản trị (admin) — tránh bị 503 khi pool storefront đầy vì bot/khách.
+if is_sqlite:
+    admin_engine = engine
+    AdminSessionLocal = SessionLocal
+else:
+    admin_engine = create_engine(
+        SQLALCHEMY_DATABASE_URL,
+        pool_pre_ping=True,
+        pool_size=max(1, int(getattr(settings, "DATABASE_ADMIN_POOL_SIZE", 3) or 3)),
+        max_overflow=max(1, int(getattr(settings, "DATABASE_ADMIN_MAX_OVERFLOW", 5) or 5)),
+        pool_recycle=settings.DATABASE_POOL_RECYCLE,
+        pool_timeout=max(5, int(getattr(settings, "DATABASE_ADMIN_POOL_TIMEOUT", 15) or 15)),
+        pool_reset_on_return="rollback",
+        executemany_mode="values_plus_batch",
+        insertmanyvalues_page_size=200,
+        connect_args=apply_postgres_connect_timeouts(
+            {
+                "application_name": ADMIN_APPLICATION_NAME,
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 5,
+            },
+            idle_in_transaction_seconds=60,
+        ),
+    )
+    AdminSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=admin_engine)
 
 # Base class for models
 Base = declarative_base()
@@ -120,8 +149,12 @@ def get_db():
     """
     Database dependency for FastAPI endpoints
     Usage: db: Session = Depends(get_db)
+
+    Phiên quản trị (admin JWT hợp lệ hoặc đăng nhập admin) luôn dùng pool riêng
+    `AdminSessionLocal` và KHÔNG bao giờ bị chặn nhanh 503 khi pool storefront đầy.
     """
-    if not is_sqlite:
+    use_admin_pool = is_admin_db_priority_request()
+    if not is_sqlite and not use_admin_pool:
         try:
             from app.db.pool_self_heal import get_pool_usage_snapshot
 
@@ -141,7 +174,7 @@ def get_db():
 
             if isinstance(exc, HTTPException):
                 raise
-    db = SessionLocal()
+    db = AdminSessionLocal() if (not is_sqlite and use_admin_pool) else SessionLocal()
     closed = False
     try:
         yield db

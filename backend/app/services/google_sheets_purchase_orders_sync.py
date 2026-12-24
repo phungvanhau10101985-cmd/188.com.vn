@@ -559,13 +559,15 @@ def _ensure_grid_and_style(
 
 
 def sync_purchase_orders_to_google_sheet(
-    db: Session,
+    db: Optional[Session] = None,
     *,
     force: bool = False,
     reason: str = "manual",
     service_factory: Any = None,
     close_db_after_read: bool = False,
     non_blocking_lock: bool = False,
+    db_factory: Any = None,
+    db_closer: Any = None,
 ) -> Dict[str, Any]:
     """Đồng bộ toàn bộ bảng Quản lý đơn đặt và gửi lên Google Sheet."""
     global _styled_sheet_key, _last_payload_hash
@@ -579,7 +581,7 @@ def sync_purchase_orders_to_google_sheet(
     with _sync_lock:
         with _cross_worker_lock(blocking=not non_blocking_lock) as locked:
             if not locked:
-                if close_db_after_read:
+                if db is not None and close_db_after_read:
                     try:
                         db.close()
                     except Exception:
@@ -610,12 +612,39 @@ def sync_purchase_orders_to_google_sheet(
             _status_state["last_attempt_at"] = datetime.now(timezone.utc).isoformat()
             _status_state["last_reason"] = reason
             try:
-                matrix, orders_count, item_rows_count = build_purchase_orders_sheet_matrix(db)
-                if close_db_after_read:
-                    try:
-                        db.close()
-                    except Exception:
-                        pass
+                # Chỉ mở DB ngay lúc đọc dữ liệu bên trong lock (tránh giữ connection khi đợi worker khác),
+                # và trả connection về pool NGAY trước khi gọi mạng Google Sheets.
+                owned_db = None
+                read_db = db
+                if read_db is None:
+                    if db_factory is None:
+                        from app.db.export_session import close_export_session, get_export_db_session
+
+                        owned_db = get_export_db_session()
+                        db_closer = db_closer or close_export_session
+                    else:
+                        owned_db = db_factory()
+                    read_db = owned_db
+                try:
+                    matrix, orders_count, item_rows_count = build_purchase_orders_sheet_matrix(read_db)
+                finally:
+                    if owned_db is not None:
+                        if db_closer is not None:
+                            db_closer(owned_db)
+                        else:
+                            try:
+                                owned_db.close()
+                            except Exception:
+                                pass
+                    elif close_db_after_read:
+                        try:
+                            read_db.close()
+                        except Exception:
+                            pass
+                    else:
+                        from app.db.session import release_read_transaction
+
+                        release_read_transaction(read_db)
                 payload_hash = _matrix_hash(matrix)
                 if not force and _last_payload_hash == payload_hash:
                     dur_ms = int((time.monotonic() - t0) * 1000)
@@ -732,23 +761,21 @@ def _run_scheduled_sync(reason: str) -> None:
     if not is_purchase_orders_sheet_sync_enabled():
         return
 
-    from app.db.session import SessionLocal
+    from app.db.export_session import close_export_session, get_export_db_session
 
     while True:
         with _sched_lock:
             _pending_resync = False
-        db = SessionLocal()
         try:
             sync_purchase_orders_to_google_sheet(
-                db, force=False, reason=reason, close_db_after_read=True
+                None,
+                force=False,
+                reason=reason,
+                db_factory=get_export_db_session,
+                db_closer=close_export_session,
             )
         except Exception:
             pass
-        finally:
-            try:
-                db.close()
-            except Exception:
-                pass
 
         with _sched_lock:
             if not _pending_resync:
@@ -780,26 +807,21 @@ def schedule_purchase_orders_sheet_sync(reason: str = "order_change") -> None:
 def _periodic_safety_loop() -> None:
     # Đồng bộ 1 lượt ngay sau khi khởi động (trễ 12s để API sẵn sàng)
     time.sleep(12.0)
+    from app.db.export_session import close_export_session, get_export_db_session
+
     while True:
         if is_purchase_orders_sheet_sync_enabled():
-            from app.db.session import SessionLocal
-
-            db = SessionLocal()
             try:
                 sync_purchase_orders_to_google_sheet(
-                    db,
+                    None,
                     force=False,
                     reason="periodic",
-                    close_db_after_read=True,
                     non_blocking_lock=True,
+                    db_factory=get_export_db_session,
+                    db_closer=close_export_session,
                 )
             except Exception:
                 pass
-            finally:
-                try:
-                    db.close()
-                except Exception:
-                    pass
         interval = max(
             30.0,
             float(getattr(settings, "GOOGLE_SHEETS_PURCHASE_ORDERS_POLL_SECONDS", 180.0) or 180.0),

@@ -1,8 +1,9 @@
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status
 from sqlalchemy.orm import Session
-from app.db.session import get_db
+from app.db.session import SessionLocal, _dispose_session, get_db
 from app.db.retry import is_transient_db_error
+from app.utils.ttl_cache import cache as ttl_cache
 from app.core.security import get_current_user, get_current_user_optional, require_module_permission
 from app.models.user import User
 from app.models.notification import Notification
@@ -65,24 +66,56 @@ def get_my_notifications_page(
         has_more=safe_skip + len(items) < total,
     )
 
+_UNREAD_CACHE_TTL_SEC = 15.0
+
+
+def _no_eager_db() -> None:
+    return None
+
+
+def _unread_cache_key(user_id: int) -> str:
+    return f"notifications:unread:v1:{int(user_id)}"
+
+
+def invalidate_unread_notifications_cache(user_id: int) -> None:
+    ttl_cache.invalidate(_unread_cache_key(user_id))
+
+
 @router.get("/unread-count", response_model=int)
 def get_unread_count(
-    db: Session = Depends(get_db),
+    db: Optional[Session] = Depends(_no_eager_db),
     current_user: Optional[User] = Depends(get_current_user_optional),
 ):
     if not current_user:
         return 0
-    try:
-        return crud_notification.get_unread_count(db, user_id=current_user.id)
-    except Exception as exc:
-        # Badge thông báo là dữ liệu phụ; DB quá tải thì trả 0 để tránh lan 500 làm treo UI.
+    if db is not None:
         try:
-            db.rollback()
-        except Exception:
-            pass
-        if is_transient_db_error(exc):
+            return crud_notification.get_unread_count(db, user_id=current_user.id)
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            if is_transient_db_error(exc):
+                return 0
             return 0
-        return 0
+
+    uid = int(current_user.id)
+
+    def _fetch() -> int:
+        own_db = SessionLocal()
+        try:
+            return int(crud_notification.get_unread_count(own_db, user_id=uid))
+        except Exception:
+            try:
+                own_db.rollback()
+            except Exception:
+                pass
+            return 0
+        finally:
+            _dispose_session(own_db)
+
+    return int(ttl_cache.get_or_fetch(_unread_cache_key(uid), _UNREAD_CACHE_TTL_SEC, _fetch))
 
 @router.put("/{notification_id}/read", response_model=NotificationResponse)
 def mark_as_read(
@@ -93,6 +126,7 @@ def mark_as_read(
     notification = crud_notification.mark_as_read(db, notification_id, current_user.id)
     if not notification:
         raise HTTPException(status_code=404, detail="Notification not found")
+    invalidate_unread_notifications_cache(current_user.id)
     return notification
 
 @router.put("/read-all")
@@ -101,6 +135,7 @@ def mark_all_as_read(
     current_user: User = Depends(get_current_user)
 ):
     crud_notification.mark_all_as_read(db, current_user.id)
+    invalidate_unread_notifications_cache(current_user.id)
     return {"message": "All marked as read"}
 
 @router.post("/import", response_model=NotificationImportResponse)

@@ -8,6 +8,7 @@ import hashlib
 import html
 import json
 import logging
+import smtplib
 import threading
 import time
 from collections import defaultdict, deque
@@ -23,11 +24,15 @@ logger = logging.getLogger(__name__)
 
 _last_sent: dict[str, float] = {}
 _report_ip_bucket: dict[str, deque] = defaultdict(deque)
+_smtp_throttled_until: float = 0.0
+_SMTP_THROTTLE_COOLDOWN_SEC = 900.0
 
 # Crawler chạy JS trên /auth/login rồi POST report-login-failure — không phải khách.
 # Không gồm FBAN/FBIOS/Zalo in-app (đó là khách thật trong WebView).
 _CRAWLER_UA_MARKERS = (
     "meta-webindexer",
+    "meta-externalads",
+    "meta-externalagent",
     "facebookexternalhit",
     "facebookcatalog",
     "facebot",
@@ -44,6 +49,9 @@ _CRAWLER_UA_MARKERS = (
     "semrushbot",
     "ahrefsbot",
     "dotbot",
+    "mj12bot",
+    "blexbot",
+    "dataforseobot",
     "petalbot",
     "gptbot",
     "chatgpt-user",
@@ -56,6 +64,7 @@ _CRAWLER_UA_MARKERS = (
     "linkedinbot",
     "discordbot",
     "telegrambot",
+    "headlesschrome",
 )
 
 
@@ -160,26 +169,34 @@ def _fingerprint(path: str, status_code: int, detail: str, customer_email: Optio
 
 
 def _get_admin_recipient_emails() -> list[str]:
-    from app.db.session import SessionLocal
+    from app.db.session import SessionLocal, _dispose_session
     from app.models.admin import AdminUser
 
     db = SessionLocal()
     try:
         rows = (
-            db.query(AdminUser.email)
+            db.query(AdminUser.email, AdminUser.role)
             .filter(AdminUser.is_active.is_(True))
             .all()
         )
-        seen: set[str] = set()
-        out: list[str] = []
-        for (email,) in rows:
+        privileged: list[str] = []
+        fallback_all: list[str] = []
+        seen_priv: set[str] = set()
+        seen_all: set[str] = set()
+        for email, role in rows:
             e = (email or "").strip().lower()
-            if e and "@" in e and e not in seen:
-                seen.add(e)
-                out.append(e)
-        return out
+            if not e or "@" not in e:
+                continue
+            role_val = getattr(role, "value", role)
+            if str(role_val or "") in ("super_admin", "admin") and e not in seen_priv:
+                seen_priv.add(e)
+                privileged.append(e)
+            if e not in seen_all:
+                seen_all.add(e)
+                fallback_all.append(e)
+        return privileged or fallback_all
     finally:
-        db.close()
+        _dispose_session(db)
 
 
 def _send_auth_failure_emails_task(
@@ -243,12 +260,34 @@ def _send_auth_failure_emails_task(
         "<p>Vui lòng kiểm tra SMTP, Google OAuth, hoặc hỗ trợ khách.</p>"
     )
 
+    global _smtp_throttled_until
+    if time.time() < _smtp_throttled_until:
+        logger.warning("auth_failure_alert skip: SMTP throttle cooldown active path=%s", path)
+        return
+
     for addr in recipients:
         try:
             send_email(addr, subject, text_body, html_body)
             logger.info("auth_failure_alert sent to=%s path=%s status=%s", addr, path, status_code)
-        except Exception:
-            logger.exception("auth_failure_alert failed to=%s path=%s", addr, path)
+        except smtplib.SMTPDataError as exc:
+            _smtp_throttled_until = time.time() + _SMTP_THROTTLE_COOLDOWN_SEC
+            logger.warning(
+                "auth_failure_alert SMTP throttled (%s); pausing alerts for %ss",
+                exc,
+                int(_SMTP_THROTTLE_COOLDOWN_SEC),
+            )
+            break
+        except Exception as exc:
+            msg_low = str(exc).lower()
+            if "throttling" in msg_low or "quota exceeded" in msg_low:
+                _smtp_throttled_until = time.time() + _SMTP_THROTTLE_COOLDOWN_SEC
+                logger.warning(
+                    "auth_failure_alert SMTP quota reached (%s); pausing alerts for %ss",
+                    exc,
+                    int(_SMTP_THROTTLE_COOLDOWN_SEC),
+                )
+                break
+            logger.warning("auth_failure_alert failed to=%s path=%s err=%s", addr, path, exc)
 
 
 def maybe_notify_auth_login_failure(
@@ -276,6 +315,10 @@ def maybe_notify_auth_login_failure(
         )
         return
     tail = path[len("/api/v1/auth") :].lstrip("/") if path.startswith("/api/v1/auth") else ""
+    # Chỉ cảnh báo lỗi server (>=500) trên API OTP/Google; riêng client /report-login-failure giữ >=400.
+    # Lỗi khách nhập sai OTP / sai định dạng / bấm nhanh bị cooldown (400/401/403/404/422/429) không đốt quota SMTP.
+    if tail != "report-login-failure" and status_code < 500:
+        return
     if tail == "report-login-failure" and _report_endpoint_rate_limited(client_ip):
         logger.warning("auth_failure_alert skip: report-login-failure rate limited ip=%s", client_ip)
         return

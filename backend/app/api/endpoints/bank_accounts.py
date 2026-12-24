@@ -23,9 +23,9 @@ def list_bank_accounts(
 
 
 @router.get("/deposit-percent", response_model=DepositPercentOut)
-def public_deposit_percent(db: Session = Depends(get_db)):
-    """Mức cọc một phần và sàn tiền đang bật — giỏ hàng, trang SP, trang thanh toán cọc."""
-    percent, minimum, high_order, high_percent = deposit_settings_crud.get_rule(db)
+def public_deposit_percent():
+    """Mức cọc một phần và sàn tiền đang bật — đọc cache RAM 60s để không tốn slot pool DB."""
+    percent, minimum, high_order, high_percent = deposit_settings_crud.get_rule_cached()
     return DepositPercentOut(
         partial_percent=percent,
         min_amount=minimum,

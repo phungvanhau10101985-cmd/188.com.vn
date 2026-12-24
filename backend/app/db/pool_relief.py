@@ -38,8 +38,10 @@ def _pg_connect_options() -> str:
     return " ".join(parts)
 
 
-# Feed/export giữ cursor lâu — không áp idle-in-transaction 35s và không bị pool relief cắt.
+# Feed/export giữ cursor lâu — không áp idle-in-transaction 12s và không bị pool relief cắt.
 EXPORT_APPLICATION_NAME = "188_export"
+# Pool riêng cho quản trị — tách khỏi storefront và có ngưỡng idle riêng (60s trên kết nối).
+ADMIN_APPLICATION_NAME = "188_admin"
 
 
 def apply_postgres_connect_timeouts(
@@ -59,10 +61,13 @@ def apply_postgres_connect_timeouts(
         opts = _pg_connect_options()
     else:
         idle_sec = int(idle_in_transaction_seconds)
-        opts = f"-c idle_in_transaction_session_timeout={max(0, idle_sec)}s"
+        parts = [f"-c idle_in_transaction_session_timeout={max(0, idle_sec)}s"]
         stmt_sec = int(getattr(settings, "DATABASE_STATEMENT_TIMEOUT_SECONDS", 0) or 0)
         if stmt_sec > 0 and idle_sec > 0:
-            opts = f"{opts} -c statement_timeout={max(10, stmt_sec)}s"
+            parts.append(f"-c statement_timeout={max(10, stmt_sec)}s")
+        if not bool(getattr(settings, "DATABASE_ENABLE_JIT", False)):
+            parts.append("-c jit=off")
+        opts = " ".join(parts)
     existing = (merged.get("options") or "").strip()
     merged["options"] = f"{existing} {opts}".strip() if existing else opts
     return merged
@@ -222,10 +227,14 @@ def release_stale_idle_in_transaction_connections(*, force: bool = False) -> int
                 WHERE datname = current_database()
                   AND state = 'idle in transaction'
                   AND pid <> pg_backend_pid()
-                  AND COALESCE(application_name, '') <> :export_app
+                  AND COALESCE(application_name, '') NOT IN (:export_app, :admin_app)
                   AND now() - state_change > make_interval(secs => :min_idle)
                 """,
-                {"min_idle": _LEAKED_OPEN_IDLE_SECONDS, "export_app": EXPORT_APPLICATION_NAME},
+                {
+                    "min_idle": _LEAKED_OPEN_IDLE_SECONDS,
+                    "export_app": EXPORT_APPLICATION_NAME,
+                    "admin_app": ADMIN_APPLICATION_NAME,
+                },
             )
             terminated = aborted + opened
             if terminated:

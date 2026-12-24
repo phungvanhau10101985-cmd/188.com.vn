@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any, Callable, Dict, List, Optional
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.crud.home_recommendation_sources import resolve_recommendation_sources
@@ -253,7 +254,17 @@ def save_user_home_snapshot(db: Session, user_id: int, version_key: str, payload
             payload=payload,
         )
         db.add(row)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.query(UserHomeRecommendationSnapshot).filter(
+            UserHomeRecommendationSnapshot.user_id == user_id
+        ).first()
+        if existing:
+            existing.version_key = version_key
+            existing.payload = payload
+            db.commit()
 
 
 def save_guest_home_snapshot(
@@ -273,7 +284,17 @@ def save_guest_home_snapshot(
             payload=payload,
         )
         db.add(row)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.query(GuestHomeRecommendationSnapshot).filter(
+            GuestHomeRecommendationSnapshot.guest_session_id == sid
+        ).first()
+        if existing:
+            existing.version_key = version_key
+            existing.payload = payload
+            db.commit()
 
 
 def build_and_save_home_snapshot(

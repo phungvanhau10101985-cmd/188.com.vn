@@ -1,9 +1,14 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import { usePathname } from 'next/navigation';
 import { RATE_LIMIT_EVENT, type RateLimitEventDetail } from '@/lib/rate-limit-notice';
 
 export function RateLimitNotice() {
+  const pathname = usePathname();
+  const isAdminRoute =
+    Boolean(pathname?.startsWith('/admin')) ||
+    (typeof window !== 'undefined' && window.location.hostname.toLowerCase() === 'admin.188.com.vn');
   const [untilMs, setUntilMs] = useState<number | null>(null);
   const [tick, setTick] = useState(0);
 
@@ -14,6 +19,7 @@ export function RateLimitNotice() {
   }, []);
 
   useEffect(() => {
+    if (isAdminRoute) return;
     const onRateLimit = (event: Event) => {
       const custom = event as CustomEvent<RateLimitEventDetail>;
       const seconds = custom.detail?.seconds;
@@ -23,7 +29,7 @@ export function RateLimitNotice() {
     };
     window.addEventListener(RATE_LIMIT_EVENT, onRateLimit);
     return () => window.removeEventListener(RATE_LIMIT_EVENT, onRateLimit);
-  }, [extendCooldown]);
+  }, [extendCooldown, isAdminRoute]);
 
   const remainingSec = untilMs ? Math.max(0, Math.ceil((untilMs - Date.now()) / 1000)) : 0;
 
@@ -38,7 +44,7 @@ export function RateLimitNotice() {
     return () => window.clearInterval(id);
   }, [untilMs, remainingSec, tick]);
 
-  if (!untilMs || remainingSec <= 0) return null;
+  if (isAdminRoute || !untilMs || remainingSec <= 0) return null;
 
   return (
     <div

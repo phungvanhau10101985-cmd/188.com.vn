@@ -10,7 +10,8 @@ from datetime import datetime, timezone, timedelta
 import tempfile
 import os
 
-from app.db.session import get_db
+from app.db.session import SessionLocal, _dispose_session, get_db
+from app.utils.ttl_cache import cache as ttl_cache
 from app import crud
 from app.models.admin import AdminUser
 from app.models.user import User
@@ -164,25 +165,31 @@ def _serialize_shop_question(
     return ProductQuestionResponse.model_validate(q).model_copy(update=upd)
 
 
-# ========== PUBLIC: cho trang chi tiết sản phẩm ==========
-@router.get("/for-product", response_model=List[ProductQuestionResponse])
-def get_questions_for_product(
-    product_id: int = Query(..., description="ID sản phẩm (database id)"),
-    limit: int = Query(100, le=200),
-    highlight_question_id: Optional[int] = Query(
-        None,
-        description="Deeplink #question-{id}: nếu chưa trong top «limit», gộp câu hỏi hợp lệ vào đầu danh sách.",
-    ),
-    db: Session = Depends(get_db),
-    current_user: Optional[User] = Depends(get_current_user_optional),
-):
-    """
-    Lấy câu hỏi hiển thị trên trang chi tiết sản phẩm.
-    Nếu có đăng nhập thì mỗi câu hỏi có thêm user_has_voted (đã bấm hữu ích chưa).
-    """
+_QUESTIONS_FOR_PRODUCT_TTL_SEC = 120.0
+_QUESTION_PRODUCT_NOT_FOUND = object()
+
+
+def _no_eager_db() -> None:
+    return None
+
+
+def invalidate_product_questions_cache(product_id: Optional[int] = None) -> None:
+    if product_id is not None:
+        ttl_cache.invalidate_prefix(f"questions:for_product:v1:{int(product_id)}:")
+    else:
+        ttl_cache.invalidate_prefix("questions:for_product:v1:")
+
+
+def _compute_questions_for_product(
+    db: Session,
+    product_id: int,
+    limit: int,
+    highlight_question_id: Optional[int],
+    current_user: Optional[User],
+) -> object:
     product = crud.product.get_product(db, product_id=product_id)
     if not product:
-        raise HTTPException(status_code=404, detail="Sản phẩm không tồn tại")
+        return _QUESTION_PRODUCT_NOT_FOUND
     if warehouse_clearance_svc.is_standalone_warehouse_without_parent(db, product):
         return []
     group_question = getattr(product, "group_question", 0) or 0
@@ -250,6 +257,51 @@ def get_questions_for_product(
     ]
 
 
+# ========== PUBLIC: cho trang chi tiết sản phẩm ==========
+@router.get("/for-product", response_model=List[ProductQuestionResponse])
+def get_questions_for_product(
+    product_id: int = Query(..., description="ID sản phẩm (database id)"),
+    limit: int = Query(100, le=200),
+    highlight_question_id: Optional[int] = Query(
+        None,
+        description="Deeplink #question-{id}: nếu chưa trong top «limit», gộp câu hỏi hợp lệ vào đầu danh sách.",
+    ),
+    db: Optional[Session] = Depends(_no_eager_db),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    """
+    Lấy câu hỏi hiển thị trên trang chi tiết sản phẩm.
+    Nếu có đăng nhập thì mỗi câu hỏi có thêm user_has_voted (đã bấm hữu ích chưa).
+    """
+    if db is not None:
+        out = _compute_questions_for_product(
+            db, product_id, limit, highlight_question_id, current_user
+        )
+    elif current_user is not None or highlight_question_id is not None:
+        own_db = SessionLocal()
+        try:
+            out = _compute_questions_for_product(
+                own_db, product_id, limit, highlight_question_id, current_user
+            )
+        finally:
+            _dispose_session(own_db)
+    else:
+        cache_key = f"questions:for_product:v1:{int(product_id)}:{int(limit)}"
+
+        def _fetch_anon() -> object:
+            own_db = SessionLocal()
+            try:
+                return _compute_questions_for_product(own_db, product_id, limit, None, None)
+            finally:
+                _dispose_session(own_db)
+
+        out = ttl_cache.get_or_fetch(cache_key, _QUESTIONS_FOR_PRODUCT_TTL_SEC, _fetch_anon)
+
+    if out is _QUESTION_PRODUCT_NOT_FOUND:
+        raise HTTPException(status_code=404, detail="Sản phẩm không tồn tại")
+    return out
+
+
 @router.post("/ask", response_model=ProductQuestionResponse)
 def ask_question(
     data: ProductQuestionAskCreate,
@@ -269,6 +321,7 @@ def ask_question(
         ask_user_id=current_user.id,
     )
     now = datetime.now(timezone.utc)
+    invalidate_product_questions_cache(data.product_id)
     voted_ids = crud.product_question.get_user_voted_question_ids(db, current_user.id, [obj.id])
     return _serialize_shop_question(
         obj, now=now, user_has_voted=obj.id in voted_ids, is_my_question=True
@@ -286,6 +339,7 @@ def toggle_useful(
     if not result:
         raise HTTPException(status_code=404, detail="Câu hỏi không tồn tại")
     q, user_has_voted = result
+    invalidate_product_questions_cache()
     return UsefulToggleResponse(useful=q.useful or 0, user_has_voted=user_has_voted)
 
 
@@ -321,6 +375,7 @@ def reply_to_question(
     )
     if not updated:
         raise HTTPException(status_code=400, detail="Không thể thêm trả lời")
+    invalidate_product_questions_cache(getattr(updated, "product_id", None))
     if not before_one and (updated.reply_user_one_content or "").strip():
         reply_slot = "user_one"
     elif not before_two and (updated.reply_user_two_content or "").strip():
@@ -410,7 +465,9 @@ def admin_create_question(
     db: Session = Depends(get_db),
     current_admin: AdminUser = Depends(require_module_permission("product_questions")),
 ):
-    return crud.product_question.create_question(db, data)
+    obj = crud.product_question.create_question(db, data)
+    invalidate_product_questions_cache()
+    return obj
 
 
 @router.put("/admin/{question_id}", response_model=ProductQuestionResponse)
@@ -429,6 +486,7 @@ def admin_update_question(
     obj = crud.product_question.update_question(db, question_id, data)
     if not obj:
         raise HTTPException(status_code=404, detail="Câu hỏi không tồn tại")
+    invalidate_product_questions_cache()
     schedule_question_reply_emails(
         background_tasks,
         db,
@@ -450,6 +508,7 @@ def admin_delete_question(
     ok = crud.product_question.delete_question(db, question_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Câu hỏi không tồn tại")
+    invalidate_product_questions_cache()
     return {"message": "Đã xóa"}
 
 
@@ -601,6 +660,7 @@ async def admin_import_excel(
             )
             crud.product_question.create_question(db, create_data)
             created += 1
+        invalidate_product_questions_cache()
         return {"message": f"Đã import {created} câu hỏi", "created": created}
     finally:
         if temp_path and os.path.exists(temp_path):

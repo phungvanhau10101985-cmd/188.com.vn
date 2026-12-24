@@ -8,6 +8,7 @@ trước khi client tải, và chỉ một lần quét chạy tại một thời
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
@@ -17,6 +18,11 @@ from typing import Callable, Iterator
 
 from sqlalchemy.orm import Session
 
+try:
+    import fcntl as _fcntl
+except ImportError:  # Windows local dev
+    _fcntl = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
 CATALOG_FEED_MAX_AGE_SECONDS = 900
@@ -24,6 +30,25 @@ CATALOG_FEED_MAX_AGE_SECONDS = 900
 _BUILD_LOCK = threading.Lock()
 _SCHEDULE_LOCK = threading.Lock()
 _BUILDING: set[str] = set()
+
+
+@contextlib.contextmanager
+def _cross_worker_lock(path: Path):
+    """Khóa liên tiến trình (nhiều Uvicorn worker) để không ghi đè cùng 1 feed TSV."""
+    if _fcntl is None:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+            except Exception:
+                pass
 
 
 def catalog_feed_dir() -> Path:
@@ -46,7 +71,7 @@ def _is_fresh(path: Path, max_age_seconds: int) -> bool:
 
 def _write_lines(path: Path, lines: Iterator[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         with tmp.open("w", encoding="utf-8", newline="\n") as handle:
             for index, line in enumerate(lines):
@@ -55,7 +80,14 @@ def _write_lines(path: Path, lines: Iterator[str]) -> None:
                     handle.write("\n")
                 if index and index % 100 == 0:
                     time.sleep(0)
-        os.replace(tmp, path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     except Exception:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
@@ -81,7 +113,7 @@ def _schedule(name: str, produce: Callable[[Session], Iterator[str]], path: Path
 
     def _run() -> None:
         try:
-            with _BUILD_LOCK:
+            with _BUILD_LOCK, _cross_worker_lock(path):
                 if _is_fresh(path, max_age_seconds):
                     return
                 _build(name, produce, path)
@@ -108,7 +140,7 @@ def ensure_catalog_feed_file(
     if path.is_file() and path.stat().st_size > 0:
         _schedule(name, produce, path, max_age_seconds)
         return path
-    with _BUILD_LOCK:
+    with _BUILD_LOCK, _cross_worker_lock(path):
         if _is_fresh(path, max_age_seconds):
             return path
         _build(name, produce, path)

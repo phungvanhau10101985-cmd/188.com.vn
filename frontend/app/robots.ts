@@ -2,6 +2,7 @@ import type { MetadataRoute } from "next";
 
 import {
   AI_CRAWLER_USER_AGENTS,
+  BLOCKED_SCRAPER_USER_AGENTS,
   CRAWLER_DISALLOW_PATHS,
   getSiteOrigin,
 } from "@/lib/site-origin";
@@ -21,6 +22,10 @@ export default function robots(): MetadataRoute.Robots {
     rules: [
       publicCrawlRule("*"),
       ...AI_CRAWLER_USER_AGENTS.map((ua) => publicCrawlRule(ua)),
+      ...BLOCKED_SCRAPER_USER_AGENTS.map((ua) => ({
+        userAgent: ua,
+        disallow: "/",
+      })),
     ],
     sitemap: `${origin}/sitemap-index.xml`,
   };

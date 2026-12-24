@@ -489,6 +489,7 @@ export default function UnshippedReceivablePage() {
   const [sheetSyncStatus, setSheetSyncStatus] = useState<PurchaseGoogleSheetSyncStatus | null>(null);
   const [syncingSheet, setSyncingSheet] = useState(false);
   const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
   const lastSearchSyncRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
   const dateFilterRef = useRef<HTMLDivElement>(null);
@@ -682,6 +683,9 @@ export default function UnshippedReceivablePage() {
 
   const load = useCallback(async () => {
     const seq = ++loadSeqRef.current;
+    loadAbortRef.current?.abort();
+    const ac = new AbortController();
+    loadAbortRef.current = ac;
     setRefreshing(true);
     setError(null);
     try {
@@ -702,8 +706,9 @@ export default function UnshippedReceivablePage() {
         q: appliedSearch || undefined,
         skip: (page - 1) * PAGE_SIZE,
         limit: PAGE_SIZE,
+        signal: ac.signal,
       });
-      if (seq !== loadSeqRef.current) return;
+      if (seq !== loadSeqRef.current || ac.signal.aborted) return;
       const total = data.pagination?.filtered_total ?? data.items.length;
       const maxPage = Math.max(1, Math.ceil(total / PAGE_SIZE));
       if (total > 0 && page > maxPage) {
@@ -721,7 +726,7 @@ export default function UnshippedReceivablePage() {
       setFilteredTotal(total);
       if (data.receivable) setReceivable(data.receivable);
     } catch (err: unknown) {
-      if (seq !== loadSeqRef.current) return;
+      if (seq !== loadSeqRef.current || ac.signal.aborted) return;
       setError(err instanceof Error ? err.message : 'Không tải được danh sách đơn chưa gửi');
     } finally {
       if (seq === loadSeqRef.current) {
@@ -774,14 +779,18 @@ export default function UnshippedReceivablePage() {
 
   useEffect(() => {
     void load();
+    return () => {
+      loadAbortRef.current?.abort();
+    };
   }, [load]);
 
-  // Lọc trực tiếp theo từng ký tự / cụm số (leading + trailing 60ms): gõ số nào tự lọc ngay, không cần bấm Enter.
+  // Lọc trực tiếp không cần bấm Enter (debounce 180ms để không bắn dồn request lên DB trong lúc đang gõ;
+  // danh sách đang mở vẫn lọc tức thì ở client).
   useEffect(() => {
     const trimmed = search.trim();
     if (trimmed === appliedSearch) return;
     const elapsed = Date.now() - lastSearchSyncRef.current;
-    const delay = elapsed >= 60 ? 0 : 60 - elapsed;
+    const delay = elapsed >= 180 ? 120 : 180 - elapsed;
     const timer = window.setTimeout(() => {
       lastSearchSyncRef.current = Date.now();
       setAppliedSearch(trimmed);

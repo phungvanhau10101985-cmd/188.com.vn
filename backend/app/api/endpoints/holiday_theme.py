@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.core.security import get_current_user_optional
 from app.crud import holiday_theme as holiday_theme_crud
-from app.db.session import SessionLocal, get_db
+from app.db.session import SessionLocal, _dispose_session, get_db
 from app.models.user import User
 from app.schemas.holiday_theme import HolidayPreviewCheckOut, HolidayPreviewMineOut, HolidayThemePublicOut
 from app.services.holiday_preview_grant import (
@@ -27,15 +27,26 @@ def _fetch_public() -> HolidayThemePublicOut:
         db.close()
 
 
+def _no_eager_db() -> None:
+    return None
+
+
 @router.get("/mine", response_model=HolidayPreviewMineOut)
 def my_holiday_preview(
-    db: Session = Depends(get_db),
+    db: Session | None = Depends(_no_eager_db),
     current_user: User | None = Depends(get_current_user_optional),
 ):
     """Bản xem trước của đúng tài khoản shop đang đăng nhập. Khách khác nhận null."""
     if current_user is None:
         return HolidayPreviewMineOut()
-    found = holiday_preview_for_shop_user(db, current_user)
+    if db is not None:
+        found = holiday_preview_for_shop_user(db, current_user)
+    else:
+        own_db = SessionLocal()
+        try:
+            found = holiday_preview_for_shop_user(own_db, current_user)
+        finally:
+            _dispose_session(own_db)
     if found is None:
         return HolidayPreviewMineOut()
     code, expires_at = found

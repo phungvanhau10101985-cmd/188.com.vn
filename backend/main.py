@@ -1040,11 +1040,11 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
         maybe_notify_auth_login_failure(request, status_code=exc.status_code, detail=exc.detail)
     if exc.status_code == 404:
         content = business_404_content(exc) or {"detail": exc.detail if exc.detail else "Not found"}
-        return JSONResponse(status_code=404, content=content)
+        return JSONResponse(status_code=404, content=content, headers=exc.headers)
     if exc.status_code == 400 and isinstance(exc.detail, (str, dict)):
         content = exc.detail if isinstance(exc.detail, dict) else {"detail": exc.detail}
-        return JSONResponse(status_code=400, content=content)
-    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+        return JSONResponse(status_code=400, content=content, headers=exc.headers)
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers)
 
 
 @app.exception_handler(404)

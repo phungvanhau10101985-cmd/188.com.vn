@@ -2168,8 +2168,140 @@ class MigrationManager:
         results['holiday_occasion_settings_sync'] = self._sync_table_columns(
             "holiday_occasion_settings", HolidayOccasionSetting
         )
+        results['hot_storefront_and_order_indexes'] = (
+            self.migrate_hot_storefront_and_order_indexes()
+        )
 
         return results
+
+    def migrate_hot_storefront_and_order_indexes(self) -> bool:
+        """
+        Bổ sung các index nóng phát hiện từ pg_stat_user_tables / pg_stat_activity trên VPS:
+        - ladipages: tra cứu ladipage 1 SP theo product_ids[0] (trước đây Seq Scan 46k dòng / query)
+          và lọc danh sách status + published_at.
+        - product_reviews / product_questions: lọc theo ("group", product_id, is_active) giúp BitmapOr
+          thay vì Seq Scan 18k dòng trên mỗi PDP.
+        - orders: lọc/sắp xếp theo (status, created_at DESC), deposit_paid_at DESC, (user_id, created_at DESC),
+          payment_status phục vụ trang /admin/orders & /admin/orders/unshipped.
+        - categories: lọc theo (level, lower(name)).
+        """
+        try:
+            inspector = inspect(engine)
+            existing_tables = set(inspector.get_table_names())
+        except Exception as exc:
+            logger.warning("migrate_hot_storefront_and_order_indexes inspect failed: %s", exc)
+            return True
+
+        # (table_name, index_name, pg_sql, sqlite_sql_or_none)
+        index_specs = (
+            (
+                "ladipages",
+                "ix_ladipages_single_product_id0",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_ladipages_single_product_id0 "
+                "ON ladipages ((jsonb_extract_path_text(product_ids::jsonb, '0'))) "
+                "WHERE source_type = 'products'",
+                None,
+            ),
+            (
+                "ladipages",
+                "ix_ladipages_status_published_at",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_ladipages_status_published_at "
+                "ON ladipages (status, published_at DESC)",
+                "CREATE INDEX IF NOT EXISTS ix_ladipages_status_published_at "
+                "ON ladipages (status, published_at DESC)",
+            ),
+            (
+                "product_reviews",
+                "ix_product_reviews_group_pid_active",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_product_reviews_group_pid_active "
+                "ON product_reviews (\"group\", product_id, is_active)",
+                "CREATE INDEX IF NOT EXISTS ix_product_reviews_group_pid_active "
+                "ON product_reviews (\"group\", product_id, is_active)",
+            ),
+            (
+                "product_questions",
+                "ix_product_questions_group_pid_active",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_product_questions_group_pid_active "
+                "ON product_questions (\"group\", product_id, is_active)",
+                "CREATE INDEX IF NOT EXISTS ix_product_questions_group_pid_active "
+                "ON product_questions (\"group\", product_id, is_active)",
+            ),
+            (
+                "orders",
+                "ix_orders_status_created_at",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_orders_status_created_at "
+                "ON orders (status, created_at DESC)",
+                "CREATE INDEX IF NOT EXISTS ix_orders_status_created_at "
+                "ON orders (status, created_at DESC)",
+            ),
+            (
+                "orders",
+                "ix_orders_deposit_paid_at",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_orders_deposit_paid_at "
+                "ON orders (deposit_paid_at DESC)",
+                "CREATE INDEX IF NOT EXISTS ix_orders_deposit_paid_at "
+                "ON orders (deposit_paid_at DESC)",
+            ),
+            (
+                "orders",
+                "ix_orders_user_id_created_at",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_orders_user_id_created_at "
+                "ON orders (user_id, created_at DESC)",
+                "CREATE INDEX IF NOT EXISTS ix_orders_user_id_created_at "
+                "ON orders (user_id, created_at DESC)",
+            ),
+            (
+                "orders",
+                "ix_orders_payment_status",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_orders_payment_status "
+                "ON orders (payment_status)",
+                "CREATE INDEX IF NOT EXISTS ix_orders_payment_status "
+                "ON orders (payment_status)",
+            ),
+            (
+                "categories",
+                "ix_categories_level_lower_name",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_categories_level_lower_name "
+                "ON categories (level, lower(name))",
+                "CREATE INDEX IF NOT EXISTS ix_categories_level_lower_name "
+                "ON categories (level, lower(name))",
+            ),
+        )
+
+        if IS_POSTGRESQL:
+            try:
+                with engine.connect() as raw_conn:
+                    conn = raw_conn.execution_options(isolation_level="AUTOCOMMIT")
+                    conn.execute(text("SET lock_timeout = '0'"))
+                    conn.execute(text("SET statement_timeout = '0'"))
+                    for table_name, idx_name, pg_sql, _sqlite_sql in index_specs:
+                        if table_name not in existing_tables:
+                            continue
+                        try:
+                            conn.execute(text(pg_sql))
+                        except Exception as exc:
+                            logger.warning("skip index %s: %s", idx_name, exc)
+            except Exception as exc:
+                logger.warning("migrate_hot_storefront_and_order_indexes pg failed: %s", exc)
+                return True
+        else:
+            try:
+                with engine.connect() as conn:
+                    for table_name, idx_name, _pg_sql, sqlite_sql in index_specs:
+                        if not sqlite_sql or table_name not in existing_tables:
+                            continue
+                        try:
+                            conn.execute(text(sqlite_sql))
+                            conn.commit()
+                        except Exception as exc:
+                            conn.rollback()
+                            logger.warning("skip sqlite index %s: %s", idx_name, exc)
+            except Exception as exc:
+                logger.warning("migrate_hot_storefront_and_order_indexes sqlite failed: %s", exc)
+                return True
+
+        logger.info("✅ hot storefront & order indexes ensured")
+        return True
 
     def migrate_sale_calendar_flash_sale_enabled(self) -> bool:
         """Thêm flash_sale_enabled mặc định bật — tránh sync BOOLEAN DEFAULT FALSE tắt flash trên shop."""

@@ -258,6 +258,14 @@ class ApiClient {
     return raw.length > 500 ? `${raw.slice(0, 500)}...` : raw;
   }
 
+  private isAdminPageContext(): boolean {
+    if (typeof window === 'undefined') return false;
+    return (
+      window.location.pathname.startsWith('/admin') ||
+      window.location.hostname.toLowerCase() === 'admin.188.com.vn'
+    );
+  }
+
   private async fetchAdmin<T>(endpoint: string, options: ApiFetchOptions = {}): Promise<T> {
     const { quiet, ...restInit } = options;
     const url = endpoint.startsWith('http') ? endpoint : `${getApiBaseUrl()}${endpoint}`;
@@ -270,34 +278,53 @@ class ApiClient {
     if (adminToken) {
       headers['Authorization'] = `Bearer ${adminToken}`;
     }
-    const response = await fetch(url, {
-      ...restInit,
-      headers,
-      credentials: 'include',
-    });
-    if (response.status === 401 || response.status === 403) {
-      const errorText = await response.text().catch(() => '');
-      throw new ApiRequestError(
-        this.compactErrorText(errorText, response.status) || 'Cần đăng nhập quản trị để thao tác',
-        response.status,
-      );
-    }
-    if (!response.ok) {
-      const errorText = await response.text().catch(() => '');
-      const compactErrorText = this.compactErrorText(errorText, response.status);
-      if (!quiet) {
-        console.error(`❌ Admin API Error ${response.status}:`, compactErrorText);
+    const method = (restInit.method || 'GET').toUpperCase();
+    const canRetryTransient = method === 'GET' || method === 'HEAD';
+    const maxAttempts = canRetryTransient ? 1 + ApiClient.MAX_TRANSIENT_RETRIES : 1;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const response = await fetch(url, {
+        ...restInit,
+        headers,
+        credentials: 'include',
+      });
+      if (response.status === 401 || response.status === 403) {
+        const errorText = await response.text().catch(() => '');
+        throw new ApiRequestError(
+          this.compactErrorText(errorText, response.status) || 'Cần đăng nhập quản trị để thao tác',
+          response.status,
+        );
       }
-      let errorData: { detail?: unknown } = {};
-      try {
-        errorData = JSON.parse(errorText);
-      } catch {
-        errorData = { detail: compactErrorText };
+      if (
+        !response.ok &&
+        canRetryTransient &&
+        ApiClient.RETRYABLE_STATUSES.has(response.status) &&
+        attempt < maxAttempts - 1
+      ) {
+        const retryAfterSec = Number(response.headers.get('Retry-After') || '0');
+        const delayMs =
+          retryAfterSec > 0 ? Math.min(retryAfterSec * 1000, 4000) : 600 * (attempt + 1);
+        await this.sleep(delayMs);
+        continue;
       }
-      const message = formatApiErrorDetail(errorData.detail) || `API Error: ${response.status}`;
-      throw new ApiRequestError(message, response.status);
+      if (!response.ok) {
+        const errorText = await response.text().catch(() => '');
+        const compactErrorText = this.compactErrorText(errorText, response.status);
+        if (!quiet) {
+          console.error(`❌ Admin API Error ${response.status}:`, compactErrorText);
+        }
+        let errorData: { detail?: unknown } = {};
+        try {
+          errorData = JSON.parse(errorText);
+        } catch {
+          errorData = { detail: compactErrorText };
+        }
+        const message = formatApiErrorDetail(errorData.detail) || `API Error: ${response.status}`;
+        throw new ApiRequestError(message, response.status);
+      }
+      return (await response.json()) as T;
     }
-    return (await response.json()) as T;
+    throw new ApiRequestError('Không tải được dữ liệu quản trị sau nhiều lần thử', 503);
   }
 
   private async fetch<T>(endpoint: string, options: ApiFetchOptions = {}): Promise<T> {
@@ -313,6 +340,15 @@ class ApiClient {
 
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
+    }
+
+    // Khi đang ở trang quản trị gọi API phụ (vd xem sản phẩm/đánh giá), gửi kèm X-Admin-Token
+    // để backend miễn rate-limit và ưu tiên pool DB quản trị mà không đụng Authorization của khách.
+    if (this.isAdminPageContext()) {
+      const adminToken = localStorage.getItem('admin_token');
+      if (adminToken && (!endpoint.startsWith('http') || url.startsWith(window.location.origin))) {
+        headers['X-Admin-Token'] = adminToken;
+      }
     }
 
     const guestSid = typeof window !== 'undefined' ? getGuestSessionId() : null;
@@ -384,12 +420,14 @@ class ApiClient {
             typeof errorData.detail === 'string'
               ? errorData.detail
               : compactErrorText;
-          maybeNotifyRateLimitFromResponse(
-            response.status,
-            detailStr,
-            response.headers.get('Retry-After'),
-            errorData,
-          );
+          if (!this.isAdminPageContext()) {
+            maybeNotifyRateLimitFromResponse(
+              response.status,
+              detailStr,
+              response.headers.get('Retry-After'),
+              errorData,
+            );
+          }
           const detail = errorData.detail;
           const message = formatApiErrorDetail(detail) || `API Error: ${response.status}`;
           const code = typeof detail?.code === 'string' ? detail.code : undefined;

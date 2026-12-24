@@ -13,7 +13,8 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from typing import List, Optional
 
-from app.db.session import get_db
+from app.db.session import SessionLocal, _dispose_session, get_db
+from app.utils.ttl_cache import cache as ttl_cache
 from app import crud
 from app.models.admin import AdminUser
 from app.models.user import User
@@ -125,33 +126,30 @@ def get_user_reviewed_product_ids(
     return {"product_ids": list(reviewed)}
 
 
-@router.get("/can-review")
-def can_review_product(
-    product_id: int = Query(..., description="ID sản phẩm"),
-    db: Session = Depends(get_db),
-    current_user: Optional[User] = Depends(get_current_user_optional),
-):
-    """Kiểm tra user đăng nhập có được phép đánh giá sản phẩm (đã mua và nhận hàng)."""
-    if not current_user:
-        return {"can_review": False, "reason": "Chưa đăng nhập"}
-    product = crud.product.get_product(db, product_id=product_id)
-    if not product:
-        return {"can_review": False, "reason": "Sản phẩm không tồn tại"}
-    ok = crud.order.has_user_purchased_product_for_review(db, current_user.id, product_id)
-    return {"can_review": ok, "reason": None if ok else "Bạn chưa mua hoặc chưa nhận hàng sản phẩm này"}
+_REVIEWS_FOR_PRODUCT_TTL_SEC = 120.0
+_REVIEW_PRODUCT_NOT_FOUND = object()
 
 
-@router.get("/for-product", response_model=List[ProductReviewResponse])
-def get_reviews_for_product(
-    product_id: int = Query(..., description="ID sản phẩm"),
-    limit: int = Query(100, le=200),
-    db: Session = Depends(get_db),
-    current_user: Optional[User] = Depends(get_current_user_optional),
-):
-    """Lấy đánh giá cho trang sản phẩm. Import hiện số hữu ích riêng từng sản phẩm, số cao hơn lên trên."""
+def _no_eager_db() -> None:
+    return None
+
+
+def invalidate_product_reviews_cache(product_id: Optional[int] = None) -> None:
+    if product_id is not None:
+        ttl_cache.invalidate_prefix(f"reviews:for_product:v1:{int(product_id)}:")
+    else:
+        ttl_cache.invalidate_prefix("reviews:for_product:v1:")
+
+
+def _compute_reviews_for_product(
+    db: Session,
+    product_id: int,
+    limit: int,
+    current_user: Optional[User],
+) -> object:
     product = crud.product.get_product(db, product_id=product_id)
     if not product:
-        raise HTTPException(status_code=404, detail="Sản phẩm không tồn tại")
+        return _REVIEW_PRODUCT_NOT_FOUND
     if warehouse_clearance_svc.is_standalone_warehouse_without_parent(db, product):
         return []
     group_rating = getattr(product, "group_rating", 0) or 0
@@ -176,6 +174,65 @@ def get_reviews_for_product(
             )
         )
     return order_storefront_reviews(result, product_id)
+
+
+@router.get("/can-review")
+def can_review_product(
+    product_id: int = Query(..., description="ID sản phẩm"),
+    db: Optional[Session] = Depends(_no_eager_db),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Kiểm tra user đăng nhập có được phép đánh giá sản phẩm (đã mua và nhận hàng)."""
+    if not current_user:
+        return {"can_review": False, "reason": "Chưa đăng nhập"}
+
+    def _run(sess: Session) -> dict:
+        product = crud.product.get_product(sess, product_id=product_id)
+        if not product:
+            return {"can_review": False, "reason": "Sản phẩm không tồn tại"}
+        ok = crud.order.has_user_purchased_product_for_review(sess, current_user.id, product_id)
+        return {"can_review": ok, "reason": None if ok else "Bạn chưa mua hoặc chưa nhận hàng sản phẩm này"}
+
+    if db is not None:
+        return _run(db)
+    own_db = SessionLocal()
+    try:
+        return _run(own_db)
+    finally:
+        _dispose_session(own_db)
+
+
+@router.get("/for-product", response_model=List[ProductReviewResponse])
+def get_reviews_for_product(
+    product_id: int = Query(..., description="ID sản phẩm"),
+    limit: int = Query(100, le=200),
+    db: Optional[Session] = Depends(_no_eager_db),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Lấy đánh giá cho trang sản phẩm. Import hiện số hữu ích riêng từng sản phẩm, số cao hơn lên trên."""
+    if db is not None:
+        out = _compute_reviews_for_product(db, product_id, limit, current_user)
+    elif current_user is not None:
+        own_db = SessionLocal()
+        try:
+            out = _compute_reviews_for_product(own_db, product_id, limit, current_user)
+        finally:
+            _dispose_session(own_db)
+    else:
+        cache_key = f"reviews:for_product:v1:{int(product_id)}:{int(limit)}"
+
+        def _fetch_anon() -> object:
+            own_db = SessionLocal()
+            try:
+                return _compute_reviews_for_product(own_db, product_id, limit, None)
+            finally:
+                _dispose_session(own_db)
+
+        out = ttl_cache.get_or_fetch(cache_key, _REVIEWS_FOR_PRODUCT_TTL_SEC, _fetch_anon)
+
+    if out is _REVIEW_PRODUCT_NOT_FOUND:
+        raise HTTPException(status_code=404, detail="Sản phẩm không tồn tại")
+    return out
 
 
 @router.post("/submit", response_model=ProductReviewResponse)
@@ -209,6 +266,7 @@ def submit_review(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     # Khi khách đánh giá 1 sản phẩm trong đơn → cập nhật đơn sang "đã đánh giá"
     crud.order.mark_order_completed_if_reviewed(db, current_user.id, data.product_id)
+    invalidate_product_reviews_cache(data.product_id)
     now = datetime.now(timezone.utc)
     voted_ids = crud.product_review.get_user_voted_review_ids(db, current_user.id, [review.id])
     return _serialize_shop_review(review, now=now, user_has_voted=review.id in voted_ids, is_current_user=True)
@@ -225,6 +283,7 @@ def toggle_useful(
     if not res:
         raise HTTPException(status_code=404, detail="Đánh giá không tồn tại")
     r, user_has_voted = res
+    invalidate_product_reviews_cache()
     return UsefulToggleResponse(useful=r.useful or 0, user_has_voted=user_has_voted)
 
 
@@ -298,7 +357,9 @@ def admin_create_review(
     db: Session = Depends(get_db),
     current_admin: AdminUser = Depends(require_module_permission("product_reviews")),
 ):
-    return crud.product_review.create_review(db, data)
+    obj = crud.product_review.create_review(db, data)
+    invalidate_product_reviews_cache()
+    return obj
 
 
 @router.put("/admin/{review_id}", response_model=ProductReviewResponse)
@@ -316,6 +377,7 @@ def admin_update_review(
     obj = crud.product_review.update_review(db, review_id, data)
     if not obj:
         raise HTTPException(status_code=404, detail="Đánh giá không tồn tại")
+    invalidate_product_reviews_cache()
     if collect_new_review_reply(before, update_data):
         schedule_review_reply_email(
             background_tasks,
@@ -335,6 +397,7 @@ def admin_delete_all_reviews(
     if not admin_allowed_operation(current_admin, db, "product_reviews", "delete"):
         raise HTTPException(status_code=403, detail="Không được phép xóa đánh giá với quyền hiện tại.")
     deleted = crud.product_review.delete_all_reviews(db)
+    invalidate_product_reviews_cache()
     return {"message": "Đã xóa toàn bộ đánh giá", "deleted": deleted}
 
 
@@ -349,6 +412,7 @@ def admin_delete_review(
     ok = crud.product_review.delete_review(db, review_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Đánh giá không tồn tại")
+    invalidate_product_reviews_cache()
     return {"message": "Đã xóa"}
 
 
@@ -486,6 +550,7 @@ async def admin_import_excel(
             )
             crud.product_review.create_review(db, create_data)
             created += 1
+        invalidate_product_reviews_cache()
         return {"message": f"Đã import {created} đánh giá", "created": created}
     finally:
         if temp_path and os.path.exists(temp_path):

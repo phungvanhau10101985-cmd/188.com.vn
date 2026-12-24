@@ -146,18 +146,60 @@ def list_related_published_ladipages(
     return LadipageRelatedResponse(items=items)
 
 
-@router.get("/public/by-product/{product_db_id}", response_model=LadipagePublicResponse)
-def get_published_ladipage_for_product(product_db_id: int, db: Session = Depends(get_db)):
-    """Ladipage 1 SP đã publish — nội dung bổ sung cho PDP ``/products/...``."""
+_PRODUCT_LADIPAGE_TTL_SEC = 180.0
+_MISSING_LADIPAGE = object()
+
+
+def _no_eager_db() -> None:
+    return None
+
+
+def _load_published_ladipage_for_product(
+    db: Session, product_db_id: int
+) -> Optional[LadipagePublicResponse]:
     slug = get_published_single_product_ladipage_slug(db, product_db_id)
     if not slug:
-        raise HTTPException(status_code=404, detail="Không có ladipage publish cho sản phẩm này")
+        return None
     lp = db.query(Ladipage).filter(Ladipage.slug == slug).first()
     if not lp or lp.status != "published":
-        raise HTTPException(status_code=404, detail="Không có ladipage publish cho sản phẩm này")
+        return None
     if not is_single_product_ladipage_for_product(lp, product_db_id):
-        raise HTTPException(status_code=404, detail="Không có ladipage publish cho sản phẩm này")
+        return None
     return _public_ladipage_response(db, lp)
+
+
+@router.get("/public/by-product/{product_db_id}", response_model=LadipagePublicResponse)
+def get_published_ladipage_for_product(
+    product_db_id: int,
+    db: Optional[Session] = Depends(_no_eager_db),
+):
+    """Ladipage 1 SP đã publish — nội dung bổ sung cho PDP ``/products/...``.
+
+    Cache TTL 180s (kể cả kết quả 404 không có ladipage) để không mở kết nối DB lặp lại trên mỗi lượt xem PDP.
+    """
+    if db is not None:
+        direct = _load_published_ladipage_for_product(db, product_db_id)
+        if direct is None:
+            raise HTTPException(status_code=404, detail="Không có ladipage publish cho sản phẩm này")
+        return direct
+
+    from app.db.session import SessionLocal, _dispose_session
+    from app.utils.ttl_cache import cache as ttl_cache
+
+    cache_key = f"ladipage_public:by_product:v1:{int(product_db_id)}"
+
+    def _fetch() -> object:
+        own_db = SessionLocal()
+        try:
+            loaded = _load_published_ladipage_for_product(own_db, product_db_id)
+            return _MISSING_LADIPAGE if loaded is None else loaded
+        finally:
+            _dispose_session(own_db)
+
+    found = ttl_cache.get_or_fetch(cache_key, _PRODUCT_LADIPAGE_TTL_SEC, _fetch)
+    if found is _MISSING_LADIPAGE or found is None:
+        raise HTTPException(status_code=404, detail="Không có ladipage publish cho sản phẩm này")
+    return found
 
 
 @router.get("/public/{slug}", response_model=LadipagePublicResponse)

@@ -598,7 +598,8 @@ def sync_source(
     try:
         bind = db.get_bind()
         if bind.dialect.name == "postgresql":
-            pg_conn = bind.connect()
+            # AUTOCOMMIT: khóa advisory tồn tại theo session nhưng không mở transaction → không bao giờ bị idle-in-transaction.
+            pg_conn = bind.connect().execution_options(isolation_level="AUTOCOMMIT")
             got = pg_conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": 7_188_000 + source.id}).scalar()
             if not got:
                 pg_conn.close()
@@ -609,13 +610,14 @@ def sync_source(
         if pg_conn is not None:
             try:
                 pg_conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": 7_188_000 + source.id})
-                pg_conn.commit()
             finally:
                 pg_conn.close()
         lock.release()
 
 
 def _sync_source_locked(db: Session, source: ExternalOrderSource, *, full: bool, fetch: FetchFn) -> Dict[str, Any]:
+    from app.db.session import release_read_transaction
+
     stats: Dict[str, Any] = {
         "pages": 0,
         "received": 0,
@@ -626,13 +628,16 @@ def _sync_source_locked(db: Session, source: ExternalOrderSource, *, full: bool,
         "skipped": 0,
         "errors": [],
     }
+    source_url = source.url
     since = None if full else (source.cursor or None)
     server_time: Optional[str] = None
     started = time.monotonic()
     try:
         page, total_pages = 1, 1
         while page <= total_pages and page <= MAX_PAGES:
-            body = _check_page(fetch(build_page_url(source.url, updated_since=since, page=page)))
+            # Kết thúc transaction đọc trước khi gọi HTTP ra ngoài (tránh idle-in-transaction 12s cắt kết nối).
+            release_read_transaction(db)
+            body = _check_page(fetch(build_page_url(source_url, updated_since=since, page=page)))
             if page == 1:
                 server_time = _s(body.get("server_time"), 40) or None
                 shop = body.get("shop") if isinstance(body.get("shop"), dict) else {}
@@ -737,11 +742,11 @@ def sync_interval_seconds() -> int:
 
 
 def run_due_syncs() -> int:
-    from app.db.session import SessionLocal
+    from app.db.export_session import close_export_session, get_export_db_session
 
     interval = sync_interval_seconds()
     done = 0
-    db = SessionLocal()
+    db = get_export_db_session()
     try:
         ids = [s.id for s in db.query(ExternalOrderSource).filter(ExternalOrderSource.enabled.is_(True)).all()]
         for sid in ids:
@@ -760,7 +765,7 @@ def run_due_syncs() -> int:
             except OrderSourceError as exc:
                 logger.warning("external order sync %s: %s", sid, exc)
     finally:
-        db.close()
+        close_export_session(db)
     return done
 
 

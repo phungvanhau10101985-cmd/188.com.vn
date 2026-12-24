@@ -21,14 +21,16 @@ bash "${ROOT}/deploy/ensure-api-safe-env.sh" 2>/dev/null || true
 bash "${ROOT}/deploy/ensure-secret-key.sh" 2>/dev/null || true
 
 echo
-echo "==> [tuning] 2/4 Index ix_products_active_category_id"
+echo "==> [tuning] 2/4 Index Postgres (products + ladipages + reviews + orders)"
 if [[ -x "${ROOT}/backend/.venv/bin/python" ]]; then
   (
     cd "${ROOT}/backend"
     PYTHONPATH=. .venv/bin/python -c "
 from app.db.migrations import migration_manager
-ok = migration_manager.migrate_product_category_active_index()
-print('    migrate_product_category_active_index:', ok)
+ok1 = migration_manager.migrate_product_category_active_index()
+ok2 = migration_manager.migrate_hot_storefront_and_order_indexes()
+print('    migrate_product_category_active_index:', ok1)
+print('    migrate_hot_storefront_and_order_indexes:', ok2)
 " || echo "    (bỏ qua — DB chưa sẵn; index tạo khi API migrate lần sau)"
   )
 else

@@ -239,6 +239,43 @@ def get_rule(db: Session) -> tuple[int, int, int, int]:
     return int(percent), int(minimum), int(high_order), int(high_percent)
 
 
+def get_rule_cached() -> tuple[int, int, int, int]:
+    """Đọc cấu hình cọc qua RAM cache 60s; chỉ mở DB khi cache hết hạn."""
+    from app.db.session import SessionLocal, _dispose_session
+
+    def _fetch_own() -> tuple[int, int, int, int]:
+        db = SessionLocal()
+        try:
+            row = db.query(DepositSettings).filter(DepositSettings.id == _SINGLETON_ID).first()
+            if row is None:
+                return (
+                    DEFAULT_PARTIAL_PERCENT,
+                    DEFAULT_MIN_AMOUNT,
+                    HIGH_ORDER_VALUE_VND,
+                    HIGH_UNIT_MIN_PERCENT,
+                )
+            return (
+                clamp_partial_percent(row.partial_percent),
+                clamp_min_amount(row.min_amount),
+                clamp_high_order_amount(row.high_order_amount),
+                clamp_partial_percent(row.high_order_percent, default=HIGH_UNIT_MIN_PERCENT),
+            )
+        except Exception:
+            return (
+                DEFAULT_PARTIAL_PERCENT,
+                DEFAULT_MIN_AMOUNT,
+                HIGH_ORDER_VALUE_VND,
+                HIGH_UNIT_MIN_PERCENT,
+            )
+        finally:
+            _dispose_session(db)
+
+    percent, minimum, high_order, high_percent = ttl_cache.get_or_fetch(
+        _CACHE_KEY, _CACHE_TTL_SECONDS, _fetch_own
+    )
+    return int(percent), int(minimum), int(high_order), int(high_percent)
+
+
 def get_partial_percent(db: Session) -> int:
     return get_rule(db)[0]
 

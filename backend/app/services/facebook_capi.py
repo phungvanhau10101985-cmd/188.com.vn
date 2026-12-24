@@ -576,9 +576,35 @@ def purchase_event_source_url(order_id: int) -> str:
     return f"{fe}/account/orders/{order_id}/deposit"
 
 
-def post_facebook_capi_events(db: Session, events: List[Dict[str, Any]]) -> Tuple[bool, Any]:
-    """Gửi batch sự kiện lên Meta Graph API."""
-    pix, access_token = embed_crud.get_facebook_pixel_id_and_capi_access_token(db)
+_CAPI_HTTP_LOCK = threading.Lock()
+_CAPI_HTTP_SESSION: Optional[requests.Session] = None
+
+
+def _get_capi_http_session() -> requests.Session:
+    """Tái sử dụng kết nối TLS keep-alive tới graph.facebook.com cho hàng chục nghìn sự kiện/ngày."""
+    global _CAPI_HTTP_SESSION
+    if _CAPI_HTTP_SESSION is not None:
+        return _CAPI_HTTP_SESSION
+    with _CAPI_HTTP_LOCK:
+        if _CAPI_HTTP_SESSION is None:
+            from requests.adapters import HTTPAdapter
+
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=8, pool_maxsize=32)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _CAPI_HTTP_SESSION = sess
+        return _CAPI_HTTP_SESSION
+
+
+def post_facebook_capi_events(
+    db: Optional[Session],
+    events: List[Dict[str, Any]],
+    *,
+    timeout: Any = (3.05, 8.0),
+) -> Tuple[bool, Any]:
+    """Gửi batch sự kiện lên Meta Graph API (dùng cache Pixel/token 60s để tránh giữ DB)."""
+    pix, access_token = embed_crud.get_cached_facebook_pixel_id_and_capi_access_token(db)
     if not pix or not access_token:
         return False, "capi_not_configured"
 
@@ -595,19 +621,19 @@ def post_facebook_capi_events(db: Session, events: List[Dict[str, Any]]) -> Tupl
 
     ver = getattr(settings, "FACEBOOK_GRAPH_API_VERSION", "v21.0")
     url = f"https://graph.facebook.com/{ver}/{pix}/events"
-    # Graph có thể mất ~30s. Đóng transaction trước để idle-in-transaction không bị cắt giữa chừng.
-    from app.db.session import release_read_transaction
+    if db is not None:
+        from app.db.session import release_read_transaction
 
-    release_read_transaction(db)
+        release_read_transaction(db)
     try:
-        r = requests.post(
+        r = _get_capi_http_session().post(
             url,
             params={"access_token": access_token},
             json={"data": normalized},
-            timeout=30,
+            timeout=timeout,
         )
     except requests.RequestException as exc:
-        logger.exception("Facebook CAPI request failed")
+        logger.warning("Facebook CAPI request failed: %s", exc)
         return False, f"request_error:{exc!s}"
 
     try:

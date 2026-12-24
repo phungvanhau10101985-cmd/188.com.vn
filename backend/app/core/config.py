@@ -1320,11 +1320,19 @@ class Settings:
         self.REDIS_SOCKET_TIMEOUT_SECONDS: float = float(os.getenv("REDIS_SOCKET_TIMEOUT_SECONDS", "0.3"))
 
         # ========================
-        # DEDICATED POOL CHO TÁC VỤ NẶNG (sync Google Sheet / export Excel toàn catalog)
-        # Tách khỏi pool chính để không "cướp" connection của khách khi chạy vài phút.
+        # DEDICATED POOL CHO TÁC VỤ NẶNG (sync Google Sheet / export Excel / đồng bộ đơn đối tác)
+        # Tách khỏi pool chính để không "cướp" connection của khách/admin khi chạy nền.
         # ========================
-        self.DATABASE_EXPORT_POOL_SIZE: int = int(os.getenv("DATABASE_EXPORT_POOL_SIZE", "2"))
-        self.DATABASE_EXPORT_MAX_OVERFLOW: int = int(os.getenv("DATABASE_EXPORT_MAX_OVERFLOW", "1"))
+        self.DATABASE_EXPORT_POOL_SIZE: int = int(os.getenv("DATABASE_EXPORT_POOL_SIZE", "3"))
+        self.DATABASE_EXPORT_MAX_OVERFLOW: int = int(os.getenv("DATABASE_EXPORT_MAX_OVERFLOW", "3"))
+
+        # ========================
+        # DEDICATED POOL CHO QUẢN TRỊ (ADMIN)
+        # Tách riêng khỏi pool storefront để quản trị không bao giờ bị 503 khi web khách/bot đông.
+        # ========================
+        self.DATABASE_ADMIN_POOL_SIZE: int = int(os.getenv("DATABASE_ADMIN_POOL_SIZE", "3"))
+        self.DATABASE_ADMIN_MAX_OVERFLOW: int = int(os.getenv("DATABASE_ADMIN_MAX_OVERFLOW", "5"))
+        self.DATABASE_ADMIN_POOL_TIMEOUT: int = int(os.getenv("DATABASE_ADMIN_POOL_TIMEOUT", "15"))
         
         # ========================
         # LOGGING CONFIGURATION

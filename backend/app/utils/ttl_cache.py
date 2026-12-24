@@ -108,6 +108,13 @@ class TTLCache:
             self._store.pop(key, None)
             self._drop_idle_fetch_lock(key)
 
+    def invalidate_prefix(self, prefix: str) -> None:
+        with self._store_lock:
+            keys = [key for key in self._store if key.startswith(prefix)]
+            for key in keys:
+                self._store.pop(key, None)
+                self._drop_idle_fetch_lock(key)
+
     def invalidate_all(self) -> None:
         with self._store_lock:
             self._store.clear()

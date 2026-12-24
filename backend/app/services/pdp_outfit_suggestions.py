@@ -5,11 +5,13 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy.orm import Session
 
 from app import crud
+from app.db.retry import is_transient_db_error
 from app.services.pdp_outfit_pair_families import (
     family_pair_reason,
     infer_pair_family_from_row,
@@ -582,6 +584,41 @@ def _slot_query_text(slot: OutfitRole, gender: OutfitGender, anchor: Any) -> str
     return " ".join(parts)
 
 
+_ANCHOR_SNAPSHOT_FIELDS: Tuple[str, ...] = (
+    "id",
+    "product_id",
+    "code",
+    "category",
+    "subcategory",
+    "sub_subcategory",
+    "name",
+    "style",
+    "occasion",
+    "color",
+    "colors",
+    "material",
+    "price",
+    "purchases",
+    "main_image",
+    "images",
+)
+
+
+def _snapshot_outfit_row(row: Any, *, include_gallery: bool = False) -> Any:
+    """Tách dữ liệu cần chấm điểm khỏi ORM Session để db.rollback() không làm expire/crash."""
+    if isinstance(row, SimpleNamespace):
+        return row
+    data: Dict[str, Any] = {field: getattr(row, field, None) for field in _ANCHOR_SNAPSHOT_FIELDS}
+    if isinstance(data.get("colors"), list):
+        data["colors"] = list(data["colors"])
+    if isinstance(data.get("images"), list):
+        data["images"] = list(data["images"])
+    if include_gallery:
+        gal = getattr(row, "gallery", None)
+        data["gallery"] = list(gal) if isinstance(gal, list) else gal
+    return SimpleNamespace(**data)
+
+
 def _listing_rows(
     db: Session,
     category: str,
@@ -604,9 +641,13 @@ def _listing_rows(
             is_active=True,
             skip_total=True,
             sort="purchases_desc",
+            card_listing=True,
         )
-    except Exception:
-        logger.exception("outfit listing failed category=%s q=%s", category, q)
+    except Exception as exc:
+        if is_transient_db_error(exc):
+            logger.warning("outfit listing transient db error category=%s q=%s: %s", category, q, exc)
+        else:
+            logger.exception("outfit listing failed category=%s q=%s", category, q)
         try:
             db.rollback()
         except Exception:
@@ -614,7 +655,11 @@ def _listing_rows(
         return []
     products = result.get("products") if isinstance(result, dict) else None
     rows = list(products or [])
-    return [r for r in rows if int(getattr(r, "id", 0) or 0) != exclude_id]
+    return [
+        _snapshot_outfit_row(r)
+        for r in rows
+        if int(getattr(r, "id", 0) or 0) != exclude_id
+    ]
 
 
 def _collect_slot_rows(
@@ -638,9 +683,18 @@ def _collect_slot_rows(
             collected.extend(_listing_rows(db, cat1, exclude_id, filter_style_tag=style_tag, limit=40))
         if style:
             collected.extend(_listing_rows(db, cat1, exclude_id, style=style, limit=40))
+        collected = [r for r in _dedupe_rows(collected) if _candidate_passes_slot(slot, r, anchor)]
+        if len(collected) >= 16:
+            break
         for q in queries:
-            if q:
-                collected.extend(_listing_rows(db, cat1, exclude_id, q=q, limit=24))
+            if not q:
+                continue
+            collected.extend(_listing_rows(db, cat1, exclude_id, q=q, limit=24))
+            collected = [r for r in _dedupe_rows(collected) if _candidate_passes_slot(slot, r, anchor)]
+            if len(collected) >= 16:
+                break
+        if len(collected) >= 16:
+            break
     collected = [r for r in _dedupe_rows(collected) if _candidate_passes_slot(slot, r, anchor)]
     if len(collected) < 8:
         for cat1 in target_cat1_names(slot, gender):
@@ -807,6 +861,11 @@ def _compute_outfit_slot_picks(
     *,
     limit: int = STORED_LIMIT,
 ) -> Dict[str, Any]:
+    try:
+        db.rollback()
+    except Exception:
+        pass
+    anchor = _snapshot_outfit_row(anchor, include_gallery=True)
     cat = getattr(anchor, "category", None)
     role, gender, reason = classify_anchor(
         cat,
