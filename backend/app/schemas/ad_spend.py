@@ -100,6 +100,8 @@ class AdSpendProfitOrder(BaseModel):
     uses_china_ship: bool = True
     import_stored: bool = False
     all_items_inactive: bool = False
+    cost_estimated_from_sale: bool = False
+    fallback_sale_vnd: float = 0
     lines: List[AdSpendProfitLine] = Field(default_factory=list)
     goods_cny_override: Optional[float] = None
     ship_china_domestic_cny_override: Optional[float] = None

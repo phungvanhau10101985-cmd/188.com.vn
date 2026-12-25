@@ -882,6 +882,11 @@ def admin_update_order(
         elif new_status_val == OrderStatus.RETURNED.value:
             order.returned_at = now
     
+    if "purchase_note" in update_data:
+        raw_note = update_data["purchase_note"]
+        cleaned_note = str(raw_note).strip() if raw_note is not None else ""
+        update_data["purchase_note"] = cleaned_note[:2000] if cleaned_note else None
+
     # Update fields
     for field, value in update_data.items():
         if hasattr(order, field):

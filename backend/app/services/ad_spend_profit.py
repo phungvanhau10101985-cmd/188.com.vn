@@ -2,6 +2,7 @@
 
 Giá thu = tiền hàng sau mọi chương trình sale (tạm tính dòng trừ giảm giá đơn), không cộng phí ship khách trả.
 Giá vốn hàng Trung Quốc = giá gốc tệ × tỷ giá. Hàng Việt Nam, kể cả sale thanh lý kho, dùng giá nhập đồng (sale = 0đ).
+Đơn không có giá nhập dùng giá gốc ước tính = (tiền cọc + tiền COD) / 3.
 Ship Trung Quốc và cửa khẩu chỉ cộng vào đơn còn hàng tệ.
 Lợi nhuận = giá thu − giá vốn − ship − quảng cáo. Quảng cáo trừ một lần ở tổng kỳ, không chia vào từng đơn.
 Đơn hoàn (khách nhận hàng rồi không lấy) không còn doanh thu (giá thu = 0đ), giá vốn vẫn trừ.
@@ -239,8 +240,9 @@ def line_stored_import(
     cost_vnd: Any,
     *,
     is_warehouse: bool = False,
+    catalog_raw: Any = None,
 ) -> Optional[Tuple[str, Decimal]]:
-    """(«vnd»|«cny», thành tiền nhập). Hàng sale kho không có giá thì nhập 0đ. Thiếu cả hai thì None."""
+    """(«vnd»|«cny», thành tiền nhập). Hàng sale kho không có giá thì nhập 0đ. Thiếu thì trả None."""
     qty = _dec(quantity)
     if qty is None or qty <= 0:
         return None
@@ -256,18 +258,30 @@ def line_stored_import(
         return ("cny", amount * qty)
     if is_warehouse:
         return ("vnd", Decimal("0"))
+    if catalog_raw is not None:
+        parsed_raw = stored_cny_price(catalog_raw)
+        if parsed_raw is not None and parsed_raw >= 0:
+            return ("cny", Decimal(str(parsed_raw)) * qty)
     return None
 
 
-def summarize_stored_import(lines: Sequence[Tuple[Any, Any, Any, bool]]) -> Optional[dict]:
+def summarize_stored_import(lines: Sequence[Tuple[Any, ...]]) -> Optional[dict]:
     """Cộng giá nhập đã lưu. Một dòng không có giá thì cả đơn không chốt theo cột giá nhập."""
     if not lines:
         return None
     goods_cny = Decimal("0")
     goods_vnd = Decimal("0")
     uses_china_ship = False
-    for quantity, cost_cny, cost_vnd, is_warehouse in lines:
-        part = line_stored_import(quantity, cost_cny, cost_vnd, is_warehouse=bool(is_warehouse))
+    for row in lines:
+        quantity, cost_cny, cost_vnd, is_warehouse = row[0], row[1], row[2], row[3]
+        catalog_raw = row[4] if len(row) > 4 else None
+        part = line_stored_import(
+            quantity,
+            cost_cny,
+            cost_vnd,
+            is_warehouse=bool(is_warehouse),
+            catalog_raw=catalog_raw,
+        )
         if part is None:
             return None
         kind, amount = part
@@ -281,6 +295,43 @@ def summarize_stored_import(lines: Sequence[Tuple[Any, Any, Any, bool]]) -> Opti
         "goods_vnd": goods_vnd,
         "uses_china_ship": uses_china_ship,
     }
+
+
+def fallback_order_sale_vnd(
+    deposit_paid: Any,
+    remaining_amount: Any,
+    total_amount: Any = None,
+    merchandise_vnd: Any = None,
+) -> Decimal:
+    """Giá bán tổng của đơn để suy giá gốc khi thiếu giá nhập: tiền cọc + tiền COD."""
+    deposit = max(Decimal("0"), _dec(deposit_paid) or Decimal("0"))
+    remaining = max(Decimal("0"), _dec(remaining_amount) or Decimal("0"))
+    total = max(Decimal("0"), _dec(total_amount) or Decimal("0"))
+    cod = remaining if remaining > 0 else max(Decimal("0"), total - deposit)
+    sale_total = deposit + cod
+    if sale_total > 0:
+        return sale_total
+    return max(Decimal("0"), _dec(merchandise_vnd) or Decimal("0"))
+
+
+def fallback_goods_vnd_from_sale(sale_vnd: Decimal) -> Decimal:
+    """Giá gốc VNĐ ước tính khi đơn không có giá nhập = (tiền cọc + tiền COD) / 3."""
+    if sale_vnd <= 0:
+        return Decimal("0")
+    return (sale_vnd / Decimal("3")).quantize(_MONEY, rounding=ROUND_HALF_UP)
+
+
+def fallback_goods_cny_from_sale(
+    sale_vnd: Decimal,
+    vnd_per_cny: Optional[Decimal],
+) -> Optional[Decimal]:
+    """Quy giá gốc ước tính (tiền cọc + COD) / 3 sang CN¥ theo tỷ giá đang chọn."""
+    if vnd_per_cny is None or vnd_per_cny <= 0:
+        return None
+    goods_vnd = fallback_goods_vnd_from_sale(sale_vnd)
+    if goods_vnd <= 0:
+        return Decimal("0")
+    return (goods_vnd / vnd_per_cny).quantize(_MONEY, rounding=ROUND_HALF_UP)
 
 
 def import_cost_parts(
@@ -559,6 +610,13 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
         uncollected = uncollected_goods_vnd(merchandise, order.deposit_paid) if returned else Decimal("0")
         revenue = recognized_goods_vnd(merchandise, order.deposit_paid, returned=returned)
         revenue_total += revenue
+        cost_estimated_from_sale = False
+        fallback_sale_vnd = fallback_order_sale_vnd(
+            order.deposit_paid,
+            order.remaining_amount,
+            order.total_amount,
+            merchandise,
+        )
         order_lines = lines_by_order.get(order.id) or []
         all_items_inactive = (order.id in had_items_by_order) and len(order_lines) == 0
         if all_items_inactive:
@@ -569,7 +627,7 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
         else:
             stored = summarize_stored_import(
                 [
-                    (line["quantity"], line["cost_cny"], line["cost_vnd"], line["is_warehouse"])
+                    (line["quantity"], line["cost_cny"], line["cost_vnd"], line["is_warehouse"], line["raw"])
                     for line in order_lines
                 ]
             )
@@ -580,11 +638,8 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
             else:
                 direct_vnd = Decimal("0")
                 uses_china_ship = True
-                catalog = goods_cny_matching_listing(
-                    [(line["quantity"], line["unit"], line["raw"], line["line_total"]) for line in order_lines],
-                    rate,
-                    merchandise,
-                )
+                cost_estimated_from_sale = True
+                catalog = fallback_goods_cny_from_sale(fallback_sale_vnd, rate)
         override = overrides.get(order.id)
         goods_override = _dec(override.goods_cny) if override is not None else None
         ship_china_override = _dec(override.ship_china_domestic_cny) if override is not None else None
@@ -634,6 +689,8 @@ def load_profit_sheet(db: Session, date_from: str, date_to: str) -> dict:
                 "uses_china_ship": uses_china_ship,
                 "import_stored": stored is not None,
                 "all_items_inactive": all_items_inactive,
+                "cost_estimated_from_sale": cost_estimated_from_sale,
+                "fallback_sale_vnd": _money(fallback_sale_vnd) or 0,
                 "lines": [
                     _profit_line_payload(line) for line in order_lines
                 ],

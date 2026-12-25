@@ -5,6 +5,7 @@ import { adminOrderAPI, type AdminOrder, type AdminOrderItem, type PurchaseStage
 import { resolveDisplayImageUrl } from '@/lib/cdn-url';
 import { isItemLevelDateBasis, itemMatchesDateBasis, type DateBasisFilter } from '@/lib/purchase-date-basis';
 import { getQuickCodeConflict, isOrderShipped, PACKING_TAG_KEY, PACKING_TAG_NAME } from '@/lib/purchase-quick-codes';
+import { truncateWords } from '@/lib/purchase-text-utils';
 
 export type QuickStatusCode =
   | { code: number; kind: 'stage'; stage: PurchaseStage; label: string }
@@ -417,6 +418,22 @@ export default function PurchaseSheetTable({
     top: number;
     left: number;
   } | null>(null);
+  const [hoveredDetail, setHoveredDetail] = useState<{
+    kind: 'product' | 'note';
+    title: string;
+    subtitle?: string;
+    text: string;
+    copyKey: string;
+    copyLabel: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [editingNote, setEditingNote] = useState<{
+    order: AdminOrder;
+    value: string;
+    top: number;
+    left: number;
+  } | null>(null);
   const [hoveredSize, setHoveredSize] = useState<{
     text: string;
     top: number;
@@ -424,7 +441,18 @@ export default function PurchaseSheetTable({
     above: boolean;
   } | null>(null);
   const hideCustomerTimerRef = useRef<number | null>(null);
+  const hideDetailTimerRef = useRef<number | null>(null);
   const inFlightCodeKeysRef = useRef<Set<number>>(new Set());
+  const inFlightNoteOrderIdsRef = useRef<Set<number>>(new Set());
+  const noteEditorRef = useRef<HTMLDivElement | null>(null);
+  const noteTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editingNoteRef = useRef<{
+    order: AdminOrder;
+    value: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  editingNoteRef.current = editingNote;
 
   const codeMap = new Map<number, QuickStatusCode>();
   const stageCodeMap = new Map<PurchaseStage, number>();
@@ -445,6 +473,9 @@ export default function PurchaseSheetTable({
       if (hideCustomerTimerRef.current !== null) {
         window.clearTimeout(hideCustomerTimerRef.current);
       }
+      if (hideDetailTimerRef.current !== null) {
+        window.clearTimeout(hideDetailTimerRef.current);
+      }
     };
   }, []);
 
@@ -460,6 +491,21 @@ export default function PurchaseSheetTable({
     hideCustomerTimerRef.current = window.setTimeout(() => {
       setHoveredCustomer(null);
       hideCustomerTimerRef.current = null;
+    }, 300);
+  };
+
+  const cancelHideDetail = () => {
+    if (hideDetailTimerRef.current !== null) {
+      window.clearTimeout(hideDetailTimerRef.current);
+      hideDetailTimerRef.current = null;
+    }
+  };
+
+  const scheduleHideDetail = () => {
+    cancelHideDetail();
+    hideDetailTimerRef.current = window.setTimeout(() => {
+      setHoveredDetail(null);
+      hideDetailTimerRef.current = null;
     }, 300);
   };
 
@@ -483,16 +529,97 @@ export default function PurchaseSheetTable({
     setWeightDraft(nextWeight);
     setCodDraft(nextCod);
     setHoveredSize(null);
+    cancelHideDetail();
+    setHoveredDetail(null);
   }, [orders]);
 
   useEffect(() => {
-    if (!hoveredSize) return;
+    if (!hoveredSize && !hoveredDetail) return;
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') setHoveredSize(null);
+      if (e.key === 'Escape') {
+        setHoveredSize(null);
+        cancelHideDetail();
+        setHoveredDetail(null);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hoveredSize]);
+  }, [hoveredSize, hoveredDetail]);
+
+  const editingNoteOrderId = editingNote?.order.id ?? null;
+  useEffect(() => {
+    if (editingNoteOrderId === null) return;
+    const ta = noteTextareaRef.current;
+    if (ta) {
+      ta.focus();
+      const len = ta.value.length;
+      ta.setSelectionRange(len, len);
+    }
+  }, [editingNoteOrderId]);
+
+  const closeNoteEditor = () => {
+    editingNoteRef.current = null;
+    setEditingNote(null);
+  };
+
+  const saveEditingNote = async (overrideValue?: string) => {
+    const current = editingNoteRef.current;
+    if (!current) return;
+    const targetOrder = current.order;
+    const nextVal = (overrideValue !== undefined ? overrideValue : current.value).trim();
+    const prevVal = (targetOrder.purchase_note || '').trim();
+    closeNoteEditor();
+    if (nextVal === prevVal) return;
+    if (inFlightNoteOrderIdsRef.current.has(targetOrder.id)) return;
+    inFlightNoteOrderIdsRef.current.add(targetOrder.id);
+    setOrderBusy(targetOrder.id, true);
+    try {
+      const updated = await adminOrderAPI.updateOrderPacking(targetOrder.id, {
+        purchase_note: nextVal,
+      });
+      onChanged(updated);
+      onCopied?.(
+        nextVal
+          ? `Đã lưu ghi chú đơn ${targetOrder.order_code}`
+          : `Đã xoá ghi chú đơn ${targetOrder.order_code}`,
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Không lưu được ghi chú');
+    } finally {
+      inFlightNoteOrderIdsRef.current.delete(targetOrder.id);
+      setOrderBusy(targetOrder.id, false);
+    }
+  };
+
+  useEffect(() => {
+    if (editingNoteOrderId === null) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (noteEditorRef.current && !noteEditorRef.current.contains(e.target as Node)) {
+        void saveEditingNote();
+      }
+    };
+    document.addEventListener('mousedown', onDocMouseDown);
+    return () => document.removeEventListener('mousedown', onDocMouseDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingNoteOrderId]);
+
+  const openNoteEditor = (order: AdminOrder, el: HTMLElement) => {
+    cancelHideDetail();
+    setHoveredDetail(null);
+    cancelHideCustomer();
+    setHoveredCustomer(null);
+    const rect = el.getBoundingClientRect();
+    const editorWidth = 288;
+    const editorHeight = 168;
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - editorWidth - 8));
+    const top = Math.max(8, Math.min(rect.top - 4, window.innerHeight - editorHeight - 8));
+    setEditingNote({
+      order,
+      value: order.purchase_note || '',
+      top,
+      left,
+    });
+  };
 
   const setOrderBusy = (orderId: number, on: boolean) => {
     setBusyOrderIds((s) => {
@@ -872,11 +999,35 @@ export default function PurchaseSheetTable({
   };
 
   const showCustomerPopover = (order: AdminOrder, el: HTMLElement) => {
+    if (editingNoteRef.current) return;
     cancelHideCustomer();
+    cancelHideDetail();
+    setHoveredDetail(null);
     const rect = el.getBoundingClientRect();
     const top = Math.max(8, Math.min(rect.top - 4, window.innerHeight - 180));
     const left = Math.max(8, Math.min(rect.right + 8, window.innerWidth - 320));
     setHoveredCustomer({ order, top, left });
+  };
+
+  const showDetailPopover = (
+    payload: {
+      kind: 'product' | 'note';
+      title: string;
+      subtitle?: string;
+      text: string;
+      copyKey: string;
+      copyLabel: string;
+    },
+    el: HTMLElement,
+  ) => {
+    if (editingNoteRef.current) return;
+    cancelHideDetail();
+    cancelHideCustomer();
+    setHoveredCustomer(null);
+    const rect = el.getBoundingClientRect();
+    const top = Math.max(8, Math.min(rect.top - 4, window.innerHeight - 200));
+    const left = Math.max(8, Math.min(rect.right + 8, window.innerWidth - 320));
+    setHoveredDetail({ ...payload, top, left });
   };
 
   const showSizeTooltip = (text: string, el: HTMLElement) => {
@@ -919,13 +1070,21 @@ export default function PurchaseSheetTable({
   return (
     <div
       className="max-h-[75vh] overflow-auto rounded-lg border border-gray-300 bg-white"
-      onScroll={() => {
+      onScroll={(e) => {
+        if (e.target !== e.currentTarget) return;
         if (hoveredCustomer) {
           cancelHideCustomer();
           setHoveredCustomer(null);
         }
+        if (hoveredDetail) {
+          cancelHideDetail();
+          setHoveredDetail(null);
+        }
         if (hoveredSize) {
           setHoveredSize(null);
+        }
+        if (editingNoteRef.current) {
+          void saveEditingNote();
         }
       }}
     >
@@ -933,7 +1092,8 @@ export default function PurchaseSheetTable({
         <colgroup>
           <col className="w-7" />
           <col className="w-[5.6rem]" />
-          <col className="w-[13.5rem]" />
+          <col className="w-[6.75rem]" />
+          <col className="w-[6.75rem]" />
           <col className="w-[6.2rem]" />
           <col className="w-[2.8rem]" />
           <col className="w-[2.2rem]" />
@@ -963,7 +1123,13 @@ export default function PurchaseSheetTable({
               )}
             </th>
             <th className={`${th} w-[5.6rem] whitespace-nowrap`}>Mã đơn</th>
-            <th className={`${th} w-[13.5rem]`}>Sản phẩm</th>
+            <th className={`${th} w-[6.75rem]`}>Sản phẩm</th>
+            <th
+              className={`${th} w-[6.75rem]`}
+              title="Ghi chú / chú ý nội bộ của admin cho đơn này (bấm vào ô để nhập hoặc sửa)"
+            >
+              Ghi chú
+            </th>
             <th className={`${th} w-[6.2rem]`}>Màu</th>
             <th className={`${th} w-[2.8rem] px-1 text-center`}>Size</th>
             <th className={`${th} w-[2.2rem] px-1 text-center`}>SL</th>
@@ -1058,6 +1224,70 @@ export default function PurchaseSheetTable({
             const orderBusy = busyOrderIds.has(order.id);
             const isChecked = !!selectedOrderIds?.has(order.id);
             const autoWeight = order.auto_weight_grams;
+            const savedNote = (order.purchase_note || '').trim();
+            const noteLineClamp = span >= 3 ? 'line-clamp-4' : span === 2 ? 'line-clamp-3' : 'line-clamp-2';
+            const noteCell = (
+              <td
+                className={`${td} w-[6.75rem] p-1 align-top`}
+                rowSpan={span}
+                onMouseEnter={
+                  savedNote && editingNote?.order.id !== order.id
+                    ? (e) =>
+                        showDetailPopover(
+                          {
+                            kind: 'note',
+                            title: 'Ghi chú đơn',
+                            subtitle: order.order_code,
+                            text: savedNote,
+                            copyKey: `note-${order.id}`,
+                            copyLabel: 'ghi chú đơn',
+                          },
+                          e.currentTarget,
+                        )
+                    : undefined
+                }
+                onMouseLeave={savedNote ? scheduleHideDetail : undefined}
+              >
+                <button
+                  type="button"
+                  disabled={orderBusy}
+                  onClick={(e) => openNoteEditor(order, e.currentTarget)}
+                  onFocus={
+                    savedNote && editingNote?.order.id !== order.id
+                      ? (e) =>
+                          showDetailPopover(
+                            {
+                              kind: 'note',
+                              title: 'Ghi chú đơn',
+                              subtitle: order.order_code,
+                              text: savedNote,
+                              copyKey: `note-${order.id}`,
+                              copyLabel: 'ghi chú đơn',
+                            },
+                            e.currentTarget,
+                          )
+                      : undefined
+                  }
+                  onBlur={savedNote ? scheduleHideDetail : undefined}
+                  aria-label={
+                    savedNote
+                      ? `Ghi chú đơn ${order.order_code}: ${savedNote} — bấm để sửa`
+                      : `Thêm ghi chú admin cho đơn ${order.order_code}`
+                  }
+                  className={`block w-full min-h-[1.75rem] rounded px-1 py-0.5 text-left text-[11px] leading-tight transition-colors focus:outline-none focus:ring-2 focus:ring-[#ea580c] disabled:opacity-50 ${
+                    savedNote
+                      ? 'border border-amber-200/90 bg-amber-50/80 font-medium text-amber-950 hover:border-amber-400 hover:bg-amber-100/70'
+                      : 'border border-transparent text-gray-300 hover:border-gray-300 hover:bg-white hover:text-gray-500'
+                  }`}
+                >
+                  {savedNote ? (
+                    <span className={`${noteLineClamp} break-words`}>{savedNote}</span>
+                  ) : (
+                    <span className="block truncate">Ghi chú…</span>
+                  )}
+                </button>
+              </td>
+            );
             const checkAndIndexCell = (
               <td className={`${td} px-1 text-center`} rowSpan={span}>
                 <div className="flex flex-col items-center gap-0.5">
@@ -1249,7 +1479,9 @@ export default function PurchaseSheetTable({
                 <tr key={order.id} className={`${zebra} ${isChecked ? 'bg-orange-50/60' : ''}`}>
                   {checkAndIndexCell}
                   {orderCells}
-                  <td className={`${td} text-gray-400`} colSpan={9}>
+                  <td className={`${td} w-[6.75rem] text-gray-400`}>Không có SP</td>
+                  {noteCell}
+                  <td className={`${td} text-gray-400`} colSpan={8}>
                     Đơn không có sản phẩm
                   </td>
                   <td className={`${td} w-[8.2rem]`}>
@@ -1314,6 +1546,7 @@ export default function PurchaseSheetTable({
                   const isTqOrderCopied = copiedCodeKey === `tq_order_no-${it.id}`;
                   const isTqTrackingCopied = copiedCodeKey === `tq_tracking_no-${it.id}`;
                   const productImageUrl = resolveDisplayImageUrl(it.product_image);
+                  const shortName = truncateWords(it.product_name, 3);
 
                   return (
                     <tr key={it.id} className={`${zebra} ${isChecked ? 'bg-orange-50/60' : ''}`}>
@@ -1323,8 +1556,27 @@ export default function PurchaseSheetTable({
                           {orderCells}
                         </>
                       ) : null}
-                      <td className={`${td} min-w-[9rem] ${inactiveCls}`}>
-                        <div className="flex gap-1.5">
+                      <td
+                        className={`${td} w-[6.75rem] ${inactiveCls}`}
+                        onMouseEnter={
+                          shortName.full
+                            ? (e) =>
+                                showDetailPopover(
+                                  {
+                                    kind: 'product',
+                                    title: 'Tên sản phẩm',
+                                    subtitle: order.order_code,
+                                    text: shortName.full,
+                                    copyKey: `prod-${it.id}`,
+                                    copyLabel: 'tên sản phẩm',
+                                  },
+                                  e.currentTarget,
+                                )
+                            : undefined
+                        }
+                        onMouseLeave={shortName.full ? scheduleHideDetail : undefined}
+                      >
+                        <div className="flex items-start gap-1">
                           {productImageUrl ? (
                             // eslint-disable-next-line @next/next/no-img-element
                             <img
@@ -1335,11 +1587,33 @@ export default function PurchaseSheetTable({
                               referrerPolicy="no-referrer"
                             />
                           ) : null}
-                          <span className="line-clamp-2 text-[11px] leading-tight" title={it.product_name}>
-                            {it.product_name}
+                          <span
+                            tabIndex={shortName.full ? 0 : undefined}
+                            onFocus={
+                              shortName.full
+                                ? (e) =>
+                                    showDetailPopover(
+                                      {
+                                        kind: 'product',
+                                        title: 'Tên sản phẩm',
+                                        subtitle: order.order_code,
+                                        text: shortName.full,
+                                        copyKey: `prod-${it.id}`,
+                                        copyLabel: 'tên sản phẩm',
+                                      },
+                                      e.currentTarget,
+                                    )
+                                : undefined
+                            }
+                            onBlur={shortName.full ? scheduleHideDetail : undefined}
+                            aria-label={shortName.full || undefined}
+                            className="min-w-0 flex-1 cursor-default line-clamp-2 break-words rounded text-[11px] leading-tight focus:outline-none focus:ring-1 focus:ring-[#ea580c]"
+                          >
+                            {shortName.display || '—'}
                           </span>
                         </div>
                       </td>
+                      {ii === 0 ? noteCell : null}
                       <td className={`${td} w-[5.5rem] max-w-[6.5rem] text-[11px] ${inactiveCls}`}>{color || '—'}</td>
                       <td
                         className={`${td} w-[2.7rem] min-w-[2.7rem] max-w-[2.7rem] px-1 text-center text-[11px] ${inactiveCls}`}
@@ -1653,6 +1927,118 @@ export default function PurchaseSheetTable({
             >
               {copiedCustomerField === `all-${hoveredCustomer.order.id}` ? '✓ Đã copy hết' : 'Copy tất cả'}
             </button>
+          </div>
+        </div>
+      ) : null}
+      {hoveredDetail ? (
+        <div
+          role="dialog"
+          aria-label={hoveredDetail.title}
+          style={{ top: hoveredDetail.top, left: hoveredDetail.left }}
+          onMouseEnter={cancelHideDetail}
+          onMouseLeave={scheduleHideDetail}
+          className="fixed z-50 w-72 select-text rounded-lg border border-gray-700 bg-gray-900 px-3 py-2.5 text-xs text-white shadow-xl"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <p className="text-[11px] font-semibold text-amber-300">
+              {hoveredDetail.title}
+              {hoveredDetail.subtitle ? (
+                <span className="ml-1 font-mono text-[10px] font-normal text-gray-400">
+                  {hoveredDetail.subtitle}
+                </span>
+              ) : null}
+            </p>
+            <button
+              type="button"
+              onClick={() =>
+                void handleCopyCustomer(
+                  hoveredDetail.copyKey,
+                  hoveredDetail.text,
+                  hoveredDetail.copyLabel,
+                )
+              }
+              className="shrink-0 rounded px-1.5 py-0.5 text-[10px] text-gray-300 hover:bg-gray-800 hover:text-white"
+            >
+              {copiedCustomerField === hoveredDetail.copyKey ? '✓ Đã copy' : 'Copy'}
+            </button>
+          </div>
+          <p className="mt-1.5 max-h-60 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-gray-100">
+            {hoveredDetail.text}
+          </p>
+          {hoveredDetail.kind === 'note' ? (
+            <div className="mt-2 border-t border-gray-700 pt-1.5 text-[10px] text-gray-400">
+              Bấm vào ô ghi chú để chỉnh sửa
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      {editingNote ? (
+        <div
+          ref={noteEditorRef}
+          role="dialog"
+          aria-label={`Ghi chú admin đơn ${editingNote.order.order_code}`}
+          style={{ top: editingNote.top, left: editingNote.left }}
+          className="fixed z-50 w-72 rounded-lg border-2 border-[#ea580c] bg-white p-2.5 text-xs shadow-2xl"
+        >
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <span className="font-semibold text-gray-800">
+              Ghi chú đơn{' '}
+              <span className="font-mono text-[#ea580c]">{editingNote.order.order_code}</span>
+            </span>
+            <span className="text-[10px] text-gray-400">Admin nội bộ</span>
+          </div>
+          <textarea
+            ref={noteTextareaRef}
+            rows={3}
+            maxLength={2000}
+            value={editingNote.value}
+            onChange={(e) =>
+              setEditingNote((cur) => (cur ? { ...cur, value: e.target.value } : null))
+            }
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                closeNoteEditor();
+                return;
+              }
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void saveEditingNote();
+              }
+            }}
+            placeholder="Nhập nội dung chú ý của admin cho đơn này…"
+            className="w-full resize-y rounded border border-gray-300 bg-amber-50/40 px-2 py-1.5 text-xs leading-relaxed text-gray-900 focus:border-[#ea580c] focus:bg-white focus:outline-none focus:ring-1 focus:ring-[#ea580c]"
+          />
+          <div className="mt-1.5 flex items-center justify-between gap-2">
+            <span className="text-[10px] text-gray-400">Enter lưu · Shift+Enter xuống dòng</span>
+            <div className="flex items-center gap-1">
+              {(editingNote.order.purchase_note || '').trim() ? (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void saveEditingNote('')}
+                  className="rounded px-2 py-1 text-[11px] font-medium text-red-600 hover:bg-red-50"
+                >
+                  Xoá
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={closeNoteEditor}
+                className="rounded px-2 py-1 text-[11px] text-gray-600 hover:bg-gray-100"
+              >
+                Huỷ
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void saveEditingNote()}
+                className="rounded bg-[#ea580c] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#c2410c]"
+              >
+                Lưu
+              </button>
+            </div>
           </div>
         </div>
       ) : null}

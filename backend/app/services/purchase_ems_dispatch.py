@@ -294,8 +294,9 @@ def update_order_packing(
     shipping_weight_grams: Optional[int] = None,
     clear_weight: bool = False,
     cod_amount: Optional[int] = None,
+    purchase_note: Optional[str] = None,
 ) -> Order:
-    """Cập nhật trọng lượng (gram) và/hoặc số tiền COD lúc đóng hàng cho một đơn."""
+    """Cập nhật trọng lượng (gram), số tiền COD và/hoặc ghi chú chú ý của admin cho một đơn."""
     order = (
         db.query(Order)
         .options(selectinload(Order.items))
@@ -346,6 +347,10 @@ def update_order_packing(
                 if not any(t.strip().lower() == COD_EDITED_TAG_KEY for t in cur_tags):
                     cur_tags.append(COD_EDITED_TAG_NAME)
                     order.admin_tags = tags_to_db(cur_tags)
+
+    if purchase_note is not None:
+        cleaned_note = purchase_note.strip()
+        order.purchase_note = cleaned_note[:2000] if cleaned_note else None
 
     db.flush()
     return order

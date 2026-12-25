@@ -821,6 +821,7 @@ def admin_update_order_packing(
             shipping_weight_grams=body.shipping_weight_grams,
             clear_weight=body.clear_weight,
             cod_amount=body.cod_amount,
+            purchase_note=body.purchase_note,
         )
         db.commit()
     except dispatch_svc.EmsDispatchError as exc:

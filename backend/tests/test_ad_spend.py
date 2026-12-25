@@ -487,3 +487,197 @@ def test_load_profit_sheet_excludes_out_of_stock_items_from_cost():
     finally:
         db.close()
 
+
+def test_load_profit_sheet_fallback_uses_deposit_plus_cod_div_3():
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.base import Base
+    from app.models.ad_spend import AdSpendOrderCost, AdSpendSettings
+    from app.models.category import Category
+    from app.models.order import Order, OrderItem
+    from app.models.product import Product
+    from app.services.ad_spend_profit import (
+        fallback_goods_cny_from_sale,
+        fallback_goods_vnd_from_sale,
+        fallback_order_sale_vnd,
+        load_profit_sheet,
+    )
+
+    # Pure helper checks
+    assert fallback_order_sale_vnd(300_000, 600_000, 900_000, 900_000) == Decimal("900000")
+    assert fallback_order_sale_vnd(300_000, 600_000, 0, 0) == Decimal("900000")
+    assert fallback_order_sale_vnd(300_000, 0, 1_000_000, 1_000_000) == Decimal("1000000")
+    assert fallback_order_sale_vnd(1_000_000, 0, 1_000_000, 1_000_000) == Decimal("1000000")
+    assert fallback_order_sale_vnd(0, 0, 0, 0) == Decimal("0")
+    assert fallback_goods_vnd_from_sale(Decimal("900000")) == Decimal("300000.00")
+    assert fallback_goods_cny_from_sale(Decimal("900000"), Decimal("3000")) == Decimal("100.00")
+    assert fallback_goods_cny_from_sale(Decimal("0"), Decimal("3000")) == Decimal("0")
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            Category.__table__,
+            Product.__table__,
+            Order.__table__,
+            OrderItem.__table__,
+            AdSpendSettings.__table__,
+            AdSpendOrderCost.__table__,
+        ],
+    )
+    db = sessionmaker(bind=engine)()
+    try:
+        db.add(
+            AdSpendSettings(
+                id=1,
+                vnd_per_cny=Decimal("3000"),
+                ship_china_domestic_cny=Decimal("10"),
+                ship_border_to_hanoi_cny=Decimal("10"),
+                ship_hanoi_to_customer_vnd=Decimal("30000"),
+            )
+        )
+        p_no_cost = Product(
+            product_id="A1a188NOCOST1",
+            code="NC01",
+            name="Áo chưa có giá nhập",
+            slug="ao-chua-co-gia-nhap",
+            price=1_500_000,
+            cost_cny=None,
+            cost_vnd=None,
+            pro_lower_price=None,
+        )
+        p_with_cost = Product(
+            product_id="A1a188HASCOST1",
+            code="HC01",
+            name="Áo có giá nhập",
+            slug="ao-co-gia-nhap",
+            price=1_500_000,
+            cost_cny=120,
+        )
+        db.add_all([p_no_cost, p_with_cost])
+        db.flush()
+        vn_tz = timezone(timedelta(hours=7))
+        dep_at = datetime(2026, 12, 20, 10, 0, tzinfo=vn_tz)
+
+        # 1. Đơn có SP chưa nhập giá nhập: cọc 450k + COD 1.050k = 1.500k → giá gốc = 500k (166.67 ¥ ở tỷ giá 3000)
+        o_missing = Order(
+            order_code="DH5001",
+            customer_name="Khách 1",
+            customer_phone="0900000101",
+            customer_address="HN",
+            subtotal=Decimal("1500000"),
+            total_amount=Decimal("1500000"),
+            deposit_paid=Decimal("450000"),
+            remaining_amount=Decimal("1050000"),
+            deposit_paid_at=dep_at,
+            created_at=dep_at,
+            status="processing",
+            payment_status="deposit_paid",
+            fulfillment_source="china",
+        )
+        # 2. Đơn ngoài/lỗi giá: subtotal=0, total_amount=0, không có dòng hàng, nhưng cọc 300k + COD 600k = 900k → giá gốc = 300k (100 ¥)
+        o_zero_merch = Order(
+            order_code="DH5002",
+            customer_name="Khách 2",
+            customer_phone="0900000102",
+            customer_address="HN",
+            subtotal=Decimal("0"),
+            total_amount=Decimal("0"),
+            deposit_paid=Decimal("300000"),
+            remaining_amount=Decimal("600000"),
+            deposit_paid_at=dep_at,
+            created_at=dep_at,
+            status="processing",
+            payment_status="deposit_paid",
+            fulfillment_source="china",
+        )
+        # 3. Đơn đã cọc nhưng mọi số tiền = 0 → vẫn không chặn tổng lợi nhuận (giá gốc = 0 ¥)
+        o_all_zero = Order(
+            order_code="DH5003",
+            customer_name="Khách 3",
+            customer_phone="0900000103",
+            customer_address="HN",
+            subtotal=Decimal("0"),
+            total_amount=Decimal("0"),
+            deposit_paid=Decimal("0"),
+            remaining_amount=Decimal("0"),
+            deposit_paid_at=dep_at,
+            created_at=dep_at,
+            status="deposit_paid",
+            payment_status="deposit_paid",
+            fulfillment_source="china",
+        )
+        # 4. Đơn đã có giá nhập (cost_cny = 120) → giữ nguyên 120 ¥, không dùng (cọc+COD)/3
+        o_has_cost = Order(
+            order_code="DH5004",
+            customer_name="Khách 4",
+            customer_phone="0900000104",
+            customer_address="HN",
+            subtotal=Decimal("1500000"),
+            total_amount=Decimal("1500000"),
+            deposit_paid=Decimal("450000"),
+            remaining_amount=Decimal("1050000"),
+            deposit_paid_at=dep_at,
+            created_at=dep_at,
+            status="processing",
+            payment_status="deposit_paid",
+            fulfillment_source="china",
+        )
+        db.add_all([o_missing, o_zero_merch, o_all_zero, o_has_cost])
+        db.flush()
+        db.add_all(
+            [
+                OrderItem(
+                    order_id=o_missing.id,
+                    product_id=p_no_cost.id,
+                    product_name=p_no_cost.name,
+                    unit_price=Decimal("1500000"),
+                    quantity=1,
+                    total_price=Decimal("1500000"),
+                    fulfillment_source="china",
+                ),
+                OrderItem(
+                    order_id=o_has_cost.id,
+                    product_id=p_with_cost.id,
+                    product_name=p_with_cost.name,
+                    unit_price=Decimal("1500000"),
+                    quantity=1,
+                    total_price=Decimal("1500000"),
+                    fulfillment_source="china",
+                ),
+            ]
+        )
+        db.commit()
+
+        sheet = load_profit_sheet(db, "2026-12-20", "2026-12-20")
+        assert sheet["order_count"] == 4
+        assert sheet["missing_goods_count"] == 0
+        assert sheet["cost_vnd"] is not None
+
+        by_code = {row["order_code"]: row for row in sheet["orders"]}
+        assert by_code["DH5001"]["cost_estimated_from_sale"] is True
+        assert by_code["DH5001"]["fallback_sale_vnd"] == 1_500_000
+        assert by_code["DH5001"]["catalog_goods_cny"] == 166.67
+        # 166.67 * 3000 + (10 + 10) * 3000 + 30000 = 500010 + 60000 + 30000 = 590010
+        assert by_code["DH5001"]["cost_vnd"] == 590_010
+
+        assert by_code["DH5002"]["cost_estimated_from_sale"] is True
+        assert by_code["DH5002"]["fallback_sale_vnd"] == 900_000
+        assert by_code["DH5002"]["catalog_goods_cny"] == 100
+        # 100 * 3000 + 60000 + 30000 = 390000
+        assert by_code["DH5002"]["cost_vnd"] == 390_000
+
+        assert by_code["DH5003"]["cost_estimated_from_sale"] is True
+        assert by_code["DH5003"]["catalog_goods_cny"] == 0
+        assert by_code["DH5003"]["cost_vnd"] == 90_000
+
+        assert by_code["DH5004"]["cost_estimated_from_sale"] is False
+        assert by_code["DH5004"]["catalog_goods_cny"] == 120
+        # 120 * 3000 + 60000 + 30000 = 450000
+        assert by_code["DH5004"]["cost_vnd"] == 450_000
+    finally:
+        db.close()
+

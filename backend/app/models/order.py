@@ -144,6 +144,8 @@ class Order(Base):
     
     # Thông tin quản trị
     admin_notes = Column(Text)
+    # Ghi chú / chú ý riêng của admin cho đơn trên bảng Quản lý đơn đặt và gửi (khác customer_note và nhật ký hệ thống admin_notes).
+    purchase_note = Column(Text, nullable=True)
     # Tag admin tự gắn cho đơn (theo dõi nội bộ), lưu dạng ",tag 1,tag 2," để lọc bằng LIKE.
     admin_tags = Column(String(500), nullable=True)
     # Ngày admin gắn từng tag: {"tag thường": "YYYY-MM-DDTHH:MM:SSZ"} (UTC) — lọc theo ngày gắn tag.

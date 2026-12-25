@@ -364,7 +364,12 @@ def build_purchase_orders_sheet_matrix(
         dep_amt = int(round(float(order.deposit_paid or 0)))
         cod_amt = max(0, total_amt - dep_amt)
         cust_note = _safe_text(order.customer_note)
-        adm_note = _safe_text(order.admin_notes)
+        adm_note_parts = [
+            p.strip()
+            for p in (getattr(order, "purchase_note", None), order.admin_notes)
+            if p and str(p).strip()
+        ]
+        adm_note = _safe_text("\n".join(adm_note_parts))
 
         row_items: List[Optional[OrderItem]] = items if items else [None]
         for idx, it in enumerate(row_items):

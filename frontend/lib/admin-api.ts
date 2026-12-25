@@ -591,6 +591,8 @@ export interface AdminOrder {
   external_source_name?: string | null;
   /** Tag admin gắn cho đơn (theo dõi nội bộ). */
   admin_tags?: string[];
+  /** Ghi chú / chú ý riêng của admin cho đơn trên bảng Quản lý đơn đặt và gửi. */
+  purchase_note?: string | null;
   /** Trọng lượng đóng gói (gram) do người đóng nhập. */
   shipping_weight_grams?: number | null;
   /** Số gói ghi trên kiện, giữ nguyên tới khi gửi (kể cả qua ngày); null khi không «Đang đóng hàng». */
@@ -3439,6 +3441,8 @@ export type AdSpendProfitOrder = {
   uses_china_ship?: boolean;
   import_stored?: boolean;
   all_items_inactive?: boolean;
+  cost_estimated_from_sale?: boolean;
+  fallback_sale_vnd?: number;
   lines: AdSpendProfitLine[];
   goods_cny_override: number | null;
   ship_china_domestic_cny_override: number | null;
@@ -3875,10 +3879,15 @@ export const adminOrderAPI = {
       body: JSON.stringify({ tags }),
     }),
 
-  /** Cập nhật trọng lượng (gram) và/hoặc số tiền COD lúc đóng hàng. */
+  /** Cập nhật trọng lượng (gram), số tiền COD và/hoặc ghi chú chú ý của admin cho đơn. */
   updateOrderPacking: (
     orderId: number,
-    data: { shipping_weight_grams?: number | null; clear_weight?: boolean; cod_amount?: number | null },
+    data: {
+      shipping_weight_grams?: number | null;
+      clear_weight?: boolean;
+      cod_amount?: number | null;
+      purchase_note?: string | null;
+    },
   ) =>
     fetchAdmin<AdminOrder>(`/orders/admin/${orderId}/packing`, {
       method: 'PATCH',

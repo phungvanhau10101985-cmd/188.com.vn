@@ -41,6 +41,8 @@ type ProfitRow = {
   depositedOn: string | null;
   revenueVnd: number;
   merchandiseVnd: number;
+  fallbackSaleVnd: number;
+  costEstimatedFromSale: boolean;
   returned: boolean;
   uncollectedVnd: number;
   lines: ProfitLine[];
@@ -102,6 +104,14 @@ function numText(value: number | null | undefined): string {
   return String(value);
 }
 
+function fallbackGoodsCnyFromSale(saleVnd: number, rate: number | null): number | null {
+  if (rate == null || rate <= 0) return null;
+  const safeSale = Number.isFinite(saleVnd) && saleVnd > 0 ? saleVnd : 0;
+  if (safeSale <= 0) return 0;
+  const goodsVnd = Math.round((safeSale / 3) * 100) / 100;
+  return Math.round((goodsVnd / rate) * 100) / 100;
+}
+
 function goodsFromLines(lines: ProfitLine[], rate: number | null, merchandiseVnd: number): number | null {
   if (rate == null || rate <= 0) return null;
   const fromMerchandise = () => {
@@ -140,6 +150,8 @@ function rowsFromSheet(sheet: AdSpendProfitSheet): ProfitRow[] {
     depositedOn: order.deposited_on,
     revenueVnd: order.revenue_vnd,
     merchandiseVnd: order.merchandise_vnd || 0,
+    fallbackSaleVnd: order.fallback_sale_vnd ?? order.merchandise_vnd ?? 0,
+    costEstimatedFromSale: order.cost_estimated_from_sale === true,
     returned: order.returned === true,
     uncollectedVnd: order.uncollected_vnd || 0,
     lines: (order.lines || []).map((line) => ({
@@ -284,7 +296,9 @@ export function AdSpendProfitSection({
     setRows((prev) =>
       prev.map((row) => {
         if (row.importStored || row.hadGoodsOverride || row.goodsTouched) return row;
-        const next = goodsFromLines(row.lines, rateNumber, row.merchandiseVnd);
+        const next = row.costEstimatedFromSale
+          ? fallbackGoodsCnyFromSale(row.fallbackSaleVnd, rateNumber)
+          : goodsFromLines(row.lines, rateNumber, row.merchandiseVnd);
         if (next == null) {
           if (!row.goods && row.catalogGoodsCny == null) return row;
           return { ...row, catalogGoodsCny: null, goods: '' };
@@ -432,8 +446,9 @@ export function AdSpendProfitSection({
         <p className="mt-1 text-xs text-slate-500">
           Chỉ đơn đã cọc trong khoảng đang chọn. Giá thu là tiền hàng sau các chương trình sale, không gồm phí ship khách
           trả. Giá vốn hàng Trung Quốc lấy giá gốc tệ × tỷ giá. Hàng Việt Nam lấy giá nhập đồng; hàng sale thanh lý kho
-          là 0đ và không cộng ship Trung Quốc. Lợi nhuận = giá thu − tiền gốc − ship − quảng cáo. Đơn hoàn
-          không tính giá thu: trừ tiền đã hoàn và phần chưa thu. Giá vốn đơn hoàn vẫn trừ.
+          là 0đ và không cộng ship Trung Quốc. Đơn không có giá nhập tự tính giá gốc = (tiền cọc + COD) / 3. Lợi nhuận =
+          giá thu − tiền gốc − ship − quảng cáo. Đơn hoàn không tính giá thu: trừ tiền đã hoàn và phần chưa thu. Giá vốn
+          đơn hoàn vẫn trừ.
         </p>
       </div>
 
@@ -575,6 +590,14 @@ export function AdSpendProfitSection({
                             onChange={(e) => patchRow(row.orderId, { goods: e.target.value, goodsTouched: true })}
                             className="w-24 rounded border border-slate-300 px-2 py-1"
                           />
+                          {row.costEstimatedFromSale && !goodsOverridden(row.goods, row.catalogGoodsCny) ? (
+                            <p
+                              className="mt-0.5 text-[11px] text-slate-400"
+                              title={`Đơn không có giá nhập: tự lấy (tiền cọc + COD) / 3 = ${formatVnd(row.fallbackSaleVnd / 3)}`}
+                            >
+                              (cọc+COD)/3
+                            </p>
+                          ) : null}
                         </td>
                         <td className="px-3 py-2 whitespace-nowrap text-slate-700">{formatVnd(row.goodsVnd)}</td>
                         <td className="px-3 py-2">

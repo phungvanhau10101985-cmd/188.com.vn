@@ -142,6 +142,35 @@ def test_update_order_packing_weight_and_cod(db):
     assert svc.order_effective_weight_grams(o) == 1600
 
 
+def test_update_order_packing_purchase_note_isolated_from_customer_and_audit_notes(db):
+    o = _mk_order(db, "DH101", total=500_000, deposit=100_000)
+    o.customer_note = "Khách dặn giao giờ hành chính"
+    o.admin_notes = "[Đơn ngoài Zalo] Tạo tay"
+    db.commit()
+
+    # Lưu ghi chú chú ý của admin cho đơn — không đụng customer_note và admin_notes
+    svc.update_order_packing(db, o.id, purchase_note="  Kiểm kỹ khoá kéo trước khi gửi  ")
+    db.commit()
+    db.refresh(o)
+    assert o.purchase_note == "Kiểm kỹ khoá kéo trước khi gửi"
+    assert o.customer_note == "Khách dặn giao giờ hành chính"
+    assert o.admin_notes == "[Đơn ngoài Zalo] Tạo tay"
+
+    # Cập nhật trọng lượng không gửi purchase_note → giữ nguyên ghi chú cũ
+    svc.update_order_packing(db, o.id, shipping_weight_grams=700)
+    db.commit()
+    db.refresh(o)
+    assert o.shipping_weight_grams == 700
+    assert o.purchase_note == "Kiểm kỹ khoá kéo trước khi gửi"
+
+    # Xoá ghi chú bằng chuỗi rỗng → về None, vẫn giữ nguyên admin_notes
+    svc.update_order_packing(db, o.id, purchase_note="   ")
+    db.commit()
+    db.refresh(o)
+    assert o.purchase_note is None
+    assert o.admin_notes == "[Đơn ngoài Zalo] Tạo tay"
+
+
 def test_dispatch_multiple_batches_merged_parcel_and_16_col_excel(db, monkeypatch):
     # Tránh gọi job nền trong unit test
     import app.services.ems_tracking_refresh as refresh_mod

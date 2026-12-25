@@ -1284,7 +1284,15 @@ def export_purchase_orders_excel(
                 dep_amt if is_first else None,
                 cod_amt if is_first else None,
                 _safe_excel_cell(order.customer_note or "") if is_first else "",
-                _safe_excel_cell(order.admin_notes or "") if is_first else "",
+                _safe_excel_cell(
+                    "\n".join(
+                        p.strip()
+                        for p in (getattr(order, "purchase_note", None), order.admin_notes)
+                        if p and str(p).strip()
+                    )
+                )
+                if is_first
+                else "",
             ]
             ws.append(row_values)
 

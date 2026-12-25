@@ -100,6 +100,7 @@ class OrderUpdate(BaseModel):
     status: Optional[OrderStatus] = None
     payment_status: Optional[PaymentStatus] = None
     admin_notes: Optional[str] = None
+    purchase_note: Optional[str] = Field(None, max_length=2000)
     tracking_number: Optional[str] = None
     shipping_provider: Optional[str] = None
     estimated_delivery: Optional[datetime] = None
@@ -214,6 +215,7 @@ class AdminOrderResponse(OrderResponse):
     user_id: Optional[int]
     processed_by: Optional[int]
     admin_notes: Optional[str]
+    purchase_note: Optional[str] = None
     order_channel: Optional[str] = "web"
     external_source_id: Optional[int] = None
     external_source_name: Optional[str] = None
@@ -411,10 +413,11 @@ class TrackingBulkIn(BaseModel):
 
 
 class OrderPackingUpdate(BaseModel):
-    """Sửa trọng lượng đóng gói (gram) và/hoặc số tiền COD lúc đóng hàng."""
+    """Sửa trọng lượng đóng gói (gram), số tiền COD và/hoặc ghi chú chú ý của admin cho đơn."""
     shipping_weight_grams: Optional[int] = Field(None, ge=0, le=100_000)
     clear_weight: bool = False
     cod_amount: Optional[int] = Field(None, ge=0)
+    purchase_note: Optional[str] = Field(None, max_length=2000)
 
 
 class EmsDispatchParcelIn(BaseModel):
