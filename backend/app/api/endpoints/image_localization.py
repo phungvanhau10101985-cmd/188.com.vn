@@ -55,7 +55,17 @@ from app.services.image_localization_runtime_prefs import (
     deepseek_off_peak_only_effective,
     deepseek_off_peak_only_env_default,
     deepseek_off_peak_only_runtime_overridden,
+    set_auto_run_enabled,
     set_deepseek_off_peak_only,
+)
+from app.services.image_localization_auto_scheduler import (
+    get_auto_run_status_for_admin,
+    maybe_enqueue_auto_localization_job,
+    reset_auto_scan_throttle,
+)
+from app.services.image_localization_error_alert import (
+    flush_pending_localization_error_alerts,
+    notify_image_localization_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -258,6 +268,14 @@ class StartImageLocalizationPayload(BaseModel):
             "Quần áo vẫn gửi bảng size, hướng dẫn giặt và bảng thông số qua GPT rồi lưu kho theo shop Trung Quốc và danh mục cấp 2. "
             "true = mọi ảnh gọi model ảnh. gemini_mode=api dùng Gemini; gemini_mode=openai dùng GPT Image."
         ),
+    )
+    include_failed: bool = Field(
+        True,
+        description="true = lấy cả SP failed để thử lại (mặc định khi chạy thủ công); false = chỉ lấy SP pending mới (dùng cho job tự động).",
+    )
+    auto_triggered: bool = Field(
+        False,
+        description="true khi job được hệ thống tự động tạo khi có sản phẩm pending.",
     )
 def _resolve_gemini_mode(raw: Optional[str]) -> str:
     m = (raw or getattr(settings, "IMAGE_LOCALIZATION_GEMINI_MODE", "api") or "api").strip().lower()
@@ -635,7 +653,13 @@ def _run_job(job_id: str, payload: StartImageLocalizationPayload, *, resume: boo
                 started_at=datetime.now(timezone.utc).isoformat(),
             )
             limit = payload.limit or int(getattr(settings, "IMAGE_LOCALIZATION_BATCH_LIMIT", 0) or 0)
-            products = products_pending_localization(db, payload.product_ids, payload.force, limit)
+            products = products_pending_localization(
+                db,
+                payload.product_ids,
+                payload.force,
+                limit,
+                include_failed=payload.include_failed,
+            )
             queue_ids = _unique_product_ids([p.product_id for p in products])
             total = len(queue_ids)
 
@@ -939,14 +963,22 @@ def _run_job(job_id: str, payload: StartImageLocalizationPayload, *, resume: boo
                     failed += 1
                     consecutive_product_failures += 1
                     if consecutive_product_failures >= IMAGE_LOCALIZATION_MAX_CONSECUTIVE_PRODUCT_FAILURES:
-                        last_msgs = " | ".join(
-                            (r.get("message") or "")[:200]
+                        failed_rows_tail = [
+                            r
                             for r in results[-IMAGE_LOCALIZATION_MAX_CONSECUTIVE_PRODUCT_FAILURES:]
                             if r.get("status") == "failed"
+                        ]
+                        last_msgs = " | ".join(
+                            (r.get("message") or "")[:200] for r in failed_rows_tail
                         )
                         _mark_processed_product(processed_ids, processed_set, product.product_id)
                         current, percent = _job_progress(
                             done=done, failed=failed, skipped=skipped, total=total
+                        )
+                        stop_msg = (
+                            f"Dừng job: {IMAGE_LOCALIZATION_MAX_CONSECUTIVE_PRODUCT_FAILURES} "
+                            f"sản phẩm lỗi liên tiếp (đến {product_id}, {current}/{total}). "
+                            f"{last_msgs[:750]}"
                         )
                         _job_update(
                             job_id,
@@ -958,15 +990,23 @@ def _run_job(job_id: str, payload: StartImageLocalizationPayload, *, resume: boo
                             skipped=skipped,
                             processed_product_ids=processed_ids,
                             percent=percent,
-                            message=(
-                                f"Dừng job: {IMAGE_LOCALIZATION_MAX_CONSECUTIVE_PRODUCT_FAILURES} "
-                                f"sản phẩm lỗi liên tiếp (đến {product_id}, {current}/{total}). "
-                                f"{last_msgs[:750]}"
-                            ),
+                            message=stop_msg,
                             finished_at=datetime.now(timezone.utc).isoformat(),
                             recent_results=results[-_JOB_RECENT_RESULTS_MAX:],
                             current_product_id=None,
                             skipped_product_reports=skipped_reports[-_JOB_SKIPPED_REPORT_MAX:],
+                        )
+                        notify_image_localization_error(
+                            "consecutive_failures",
+                            f"Dừng job: {IMAGE_LOCALIZATION_MAX_CONSECUTIVE_PRODUCT_FAILURES} sản phẩm lỗi liên tiếp",
+                            detail=stop_msg,
+                            job_id=job_id,
+                            auto_triggered=bool(payload.auto_triggered),
+                            done=done,
+                            failed=failed,
+                            skipped=skipped,
+                            total=total,
+                            failed_products=failed_rows_tail,
                         )
                         return
                 elif status == "skipped":
@@ -1211,11 +1251,39 @@ def _run_job(job_id: str, payload: StartImageLocalizationPayload, *, resume: boo
                             current_product_id=None,
                             skipped_product_reports=skipped_reports[-_JOB_SKIPPED_REPORT_MAX:],
                         )
+                        if "AI_API_STOPPED" not in err_tail:
+                            notify_image_localization_error(
+                                "ai_wait",
+                                f"Tạm dừng bản địa hóa vì {failure.headline}",
+                                detail=wait_message,
+                                job_id=job_id,
+                                auto_triggered=bool(payload.auto_triggered),
+                                done=done,
+                                failed=failed,
+                                skipped=skipped,
+                                total=total,
+                                failed_products=[{"product_id": product_id, "message": err_tail[:300]}],
+                                action="Job đã giữ tiến độ và sẽ tự thử lại khi hết thời gian nghỉ.",
+                            )
                         return
                     else:
                         stop_message = (
                             f"Dừng bản địa hóa ảnh vì {failure.headline}. {failure.action} {failure.sentence}"
                         )
+                        if not account_issue and not review_failed and "AI_API_STOPPED" not in err_tail:
+                            notify_image_localization_error(
+                                "fatal_dependency",
+                                f"Dừng bản địa hóa vì {failure.headline}",
+                                detail=stop_message,
+                                job_id=job_id,
+                                auto_triggered=bool(payload.auto_triggered),
+                                done=done,
+                                failed=failed,
+                                skipped=skipped,
+                                total=total,
+                                failed_products=[{"product_id": product_id, "message": err_tail[:300]}],
+                                action=failure.action,
+                            )
                     _job_update(
                         job_id,
                         status="error",
@@ -1239,6 +1307,10 @@ def _run_job(job_id: str, payload: StartImageLocalizationPayload, *, resume: boo
                     current, percent = _job_progress(
                         done=done, failed=failed, skipped=skipped, total=total
                     )
+                    stop_msg = (
+                        f"Dừng job: {IMAGE_LOCALIZATION_MAX_CONSECUTIVE_PRODUCT_FAILURES} "
+                        f"sản phẩm lỗi liên tiếp (exception tại {product_id}, {current}/{total}). {err_tail}"
+                    )
                     _job_update(
                         job_id,
                         status="error",
@@ -1249,14 +1321,28 @@ def _run_job(job_id: str, payload: StartImageLocalizationPayload, *, resume: boo
                         skipped=skipped,
                         processed_product_ids=processed_ids,
                         percent=percent,
-                        message=(
-                            f"Dừng job: {IMAGE_LOCALIZATION_MAX_CONSECUTIVE_PRODUCT_FAILURES} "
-                            f"sản phẩm lỗi liên tiếp (exception tại {product_id}, {current}/{total}). {err_tail}"
-                        ),
+                        message=stop_msg,
                         finished_at=datetime.now(timezone.utc).isoformat(),
                         recent_results=results[-_JOB_RECENT_RESULTS_MAX:],
                         current_product_id=None,
                         skipped_product_reports=skipped_reports[-_JOB_SKIPPED_REPORT_MAX:],
+                    )
+                    failed_rows_tail = [
+                        r
+                        for r in results[-IMAGE_LOCALIZATION_MAX_CONSECUTIVE_PRODUCT_FAILURES:]
+                        if r.get("status") == "failed"
+                    ]
+                    notify_image_localization_error(
+                        "consecutive_failures",
+                        f"Dừng job: {IMAGE_LOCALIZATION_MAX_CONSECUTIVE_PRODUCT_FAILURES} sản phẩm lỗi liên tiếp",
+                        detail=stop_msg,
+                        job_id=job_id,
+                        auto_triggered=bool(payload.auto_triggered),
+                        done=done,
+                        failed=failed,
+                        skipped=skipped,
+                        total=total,
+                        failed_products=failed_rows_tail,
                     )
                     return
             finally:
@@ -1341,6 +1427,7 @@ def _run_job(job_id: str, payload: StartImageLocalizationPayload, *, resume: boo
                 return
 
         current, _percent = _job_progress(done=done, failed=failed, skipped=skipped, total=total)
+        done_message = f"Hoàn tất: {done} xong, {failed} lỗi, {skipped} bỏ qua."
         _job_update(
             job_id,
             status="done",
@@ -1350,24 +1437,58 @@ def _run_job(job_id: str, payload: StartImageLocalizationPayload, *, resume: boo
             failed=failed,
             skipped=skipped,
             percent=100.0,
-            message=f"Hoàn tất: {done} xong, {failed} lỗi, {skipped} bỏ qua.",
+            message=done_message,
             finished_at=datetime.now(timezone.utc).isoformat(),
             recent_results=results[-_JOB_RECENT_RESULTS_MAX:],
             current_product_id=None,
             skipped_product_reports=skipped_reports[-_JOB_SKIPPED_REPORT_MAX:],
             processed_product_ids=processed_ids,
         )
+        if failed > 0:
+            failed_rows = [r for r in results if r.get("status") == "failed"]
+            notify_image_localization_error(
+                "partial_failures",
+                f"Job bản địa hóa xong nhưng có {failed} sản phẩm bị lỗi",
+                detail=done_message,
+                job_id=job_id,
+                auto_triggered=bool(payload.auto_triggered),
+                done=done,
+                failed=failed,
+                skipped=skipped,
+                total=total,
+                failed_products=failed_rows,
+                action=(
+                    "Các sản phẩm khác đã xử lý xong. Kiểm tra các sản phẩm bị lỗi trong "
+                    "Quản trị → Sản phẩm rồi bấm chạy thủ công lại nếu cần."
+                ),
+            )
     except Exception as exc:
         if not _job_is_cancelled(job_id):
+            clipped = _clip_job_message(exc, 700)
             _job_update(
                 job_id,
                 status="error",
                 phase="error",
-                message=_clip_job_message(exc, 700),
+                message=clipped,
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 current_product_id=None,
             )
+            notify_image_localization_error(
+                "job_exception",
+                "Job bản địa hóa ảnh dừng do lỗi hệ thống",
+                detail=str(exc),
+                job_id=job_id,
+                auto_triggered=bool(payload.auto_triggered),
+                done=done,
+                failed=failed,
+                skipped=skipped,
+                total=total if "total" in locals() else None,
+            )
     finally:
+        try:
+            flush_pending_localization_error_alerts()
+        except Exception:
+            logger.exception("Không đợi xong email cảnh báo lỗi bản địa hóa")
         try:
             unregister_running_service(job_id)
         except Exception:
@@ -1396,9 +1517,14 @@ class DeepseekOffPeakSettingsIn(BaseModel):
     enabled: bool = Field(..., description="Chỉ gọi DeepSeek ngoài giờ cao điểm (job chờ giá rẻ).")
 
 
+class AutoRunSettingsIn(BaseModel):
+    enabled: bool = Field(..., description="Tự động tạo & chạy job bản địa hóa khi có sản phẩm pending.")
+
+
 @router.get("/settings/gemini-auth")
 def check_gemini_auth(
     language: str = "vi",
+    db: Session = Depends(get_db),
     _: AdminUser = Depends(require_module_permission("products")),
 ):
     _ai_jobs_ok = bool(getattr(settings, "IMAGE_LOCALIZATION_AI_IMAGE_JOBS_ALLOWED", False))
@@ -1431,6 +1557,7 @@ def check_gemini_auth(
         "api": GeminiApiImageAdapter(language).check_auth(),
         "openai": OpenAiGptImageAdapter(language).check_auth(),
         "deepseek_pricing": _deepseek_pricing_for_admin(),
+        "auto_run": get_auto_run_status_for_admin(db),
     }
 
 
@@ -1441,6 +1568,27 @@ def patch_deepseek_off_peak_settings(
 ):
     set_deepseek_off_peak_only(payload.enabled)
     return {"deepseek_pricing": _deepseek_pricing_for_admin()}
+
+
+@router.patch("/settings/auto-run")
+def patch_auto_run_settings(
+    payload: AutoRunSettingsIn,
+    db: Session = Depends(get_db),
+    _: AdminUser = Depends(require_module_permission("products")),
+):
+    set_auto_run_enabled(payload.enabled)
+    reset_auto_scan_throttle()
+    created_job_id: Optional[str] = None
+    if payload.enabled:
+        created_job_id = maybe_enqueue_auto_localization_job(force_scan=True)
+        if created_job_id and image_localization_embedded_in_api():
+            row = image_loc_job_crud.get_job(db, created_job_id)
+            if row and isinstance(row.payload, dict):
+                start_job_process(created_job_id, dict(row.payload), resume=False)
+    return {
+        "auto_run": get_auto_run_status_for_admin(db),
+        "created_job_id": created_job_id,
+    }
 
 
 @router.get("/summary")
@@ -1624,6 +1772,7 @@ def delete_terminal_jobs(
             status = (_jobs[jid].get("status") or "").strip().lower()
             if jid in deleted_id_set or status in _TERMINAL_JOB_STATUSES:
                 _jobs.pop(jid, None)
+    reset_auto_scan_throttle()
     return {"deleted_count": deleted_count, "deleted_job_ids": deleted_ids}
 
 
@@ -1694,6 +1843,7 @@ def delete_job(
         raise HTTPException(status_code=409, detail="Chỉ xóa được job đã dừng, lỗi hoặc hoàn tất.")
     with _jobs_lock:
         _jobs.pop(jid, None)
+    reset_auto_scan_throttle()
     return {"deleted": True, "job_id": jid}
 
 

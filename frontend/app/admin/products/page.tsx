@@ -717,6 +717,7 @@ export default function AdminProductsPage() {
   const [geminiAuthStatus, setGeminiAuthStatus] = useState<AdminGeminiAuthStatus | null>(null);
   const [imageLocalizationError, setImageLocalizationError] = useState<string | null>(null);
   const [deepseekOffPeakSaving, setDeepseekOffPeakSaving] = useState(false);
+  const [autoLocalizationSaving, setAutoLocalizationSaving] = useState(false);
   const [imageLocReportOpen, setImageLocReportOpen] = useState(false);
   const [imageLocReportLoading, setImageLocReportLoading] = useState(false);
   const [imageLocReportData, setImageLocReportData] = useState<AdminImageLocalizationProductReport | null>(null);
@@ -1255,6 +1256,48 @@ export default function AdminProductsPage() {
     }
   }, [beginLocalizationJobPoll, registerLocalizationJobId]);
 
+  const handleToggleAutoLocalization = useCallback(
+    async (enabled: boolean) => {
+      setAutoLocalizationSaving(true);
+      setImageLocalizationError(null);
+      try {
+        const res = await adminProductAPI.setImageLocalizationAutoRun(enabled);
+        setGeminiAuthStatus((prev) => (prev ? { ...prev, auto_run: res.auto_run } : prev));
+        if (res.created_job_id) {
+          const jid = res.created_job_id;
+          registerLocalizationJobId(jid);
+          addStoredLocalizationJobId(jid);
+          setImageLocalizationJobsById((prev) => ({
+            ...prev,
+            [jid]: {
+              job_id: jid,
+              status: 'queued',
+              auto_triggered: true,
+              message: 'Tự động tạo job bản địa hóa ảnh.',
+            },
+          }));
+          beginLocalizationJobPoll(jid, { notifyOnFinish: true });
+        }
+        showToast(
+          'ok',
+          enabled
+            ? res.created_job_id
+              ? 'Đã bật tự động bản địa hóa và tự tạo job chạy ngay cho sản phẩm Pending.'
+              : 'Đã bật tự động bản địa hóa — khi có sản phẩm Pending server sẽ tự tạo job và chạy luôn.'
+            : 'Đã tắt tự động tạo job bản địa hóa.',
+        );
+        void loadImageLocalizationSummary();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Không lưu được cài đặt tự động bản địa hóa';
+        setImageLocalizationError(msg);
+        showToast('err', msg);
+      } finally {
+        setAutoLocalizationSaving(false);
+      }
+    },
+    [beginLocalizationJobPoll, loadImageLocalizationSummary, registerLocalizationJobId],
+  );
+
   const loadImportScraperCookieSettings = useCallback(async () => {
     setImportScraperCookieLoading(true);
     try {
@@ -1588,9 +1631,10 @@ export default function AdminProductsPage() {
     void syncTrackedLocalizationJobs();
     const intervalId = setInterval(() => {
       void syncTrackedLocalizationJobs();
+      void loadImageLocalizationSummary();
     }, 45_000);
     return () => clearInterval(intervalId);
-  }, [syncTrackedLocalizationJobs]);
+  }, [syncTrackedLocalizationJobs, loadImageLocalizationSummary]);
 
   const handleImport1688 = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -4234,6 +4278,45 @@ export default function AdminProductsPage() {
                     </span>
                   </span>
                 </label>
+                <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50/60 px-3 py-2 text-sm text-gray-800">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={Boolean(geminiAuthStatus?.auto_run?.enabled)}
+                    disabled={autoLocalizationSaving || !geminiAuthStatus}
+                    onChange={(e) => void handleToggleAutoLocalization(e.target.checked)}
+                    aria-label="Tự động tạo job và chạy bản địa hóa khi có sản phẩm Pending"
+                  />
+                  <span>
+                    <span className="font-medium text-emerald-950">Tự động bản địa hóa khi có SP Pending</span>
+                    <span className="mt-0.5 block text-xs leading-snug text-emerald-900/90">
+                      Bật: khi có sản phẩm Pending, server tự tạo job và chạy luôn (tôn trọng giờ thấp điểm nếu bật); có
+                      lỗi tự gửi email cho admin. Lưu trên server, không cần restart.
+                    </span>
+                    {geminiAuthStatus?.auto_run ? (
+                      <span className="mt-1 block text-[11px] leading-snug text-gray-700">
+                        {!geminiAuthStatus.auto_run.smtp_configured ? (
+                          <span className="font-medium text-amber-800">
+                            Cảnh báo: SMTP chưa cấu hình — chưa gửi được email báo lỗi.
+                          </span>
+                        ) : geminiAuthStatus.auto_run.alert_recipients_count > 0 ? (
+                          <span>
+                            Email báo lỗi admin: {geminiAuthStatus.auto_run.alert_recipients.join(', ')}
+                          </span>
+                        ) : (
+                          <span className="font-medium text-amber-800">
+                            Chưa tìm thấy email admin active để gửi cảnh báo lỗi.
+                          </span>
+                        )}
+                      </span>
+                    ) : null}
+                    {geminiAuthStatus?.auto_run?.pause_reason_vi ? (
+                      <span className="mt-1 block rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] leading-snug text-amber-900">
+                        {geminiAuthStatus.auto_run.pause_reason_vi}
+                      </span>
+                    ) : null}
+                  </span>
+                </label>
               </div>
 
               {geminiAuthStatus?.deepseek_pricing?.peak_now &&
@@ -4349,13 +4432,20 @@ export default function AdminProductsPage() {
                           <p className="truncate font-mono text-[11px] text-gray-500" title={job.job_id}>
                             {job.job_id}
                           </p>
-                          <p
-                            className={`text-xs font-semibold text-gray-800 ${
-                              job.phase === 'ai_wait' ? '' : 'capitalize'
-                            }`}
-                          >
-                            {job.phase === 'ai_wait' ? 'Chờ gọi lại' : job.status}
-                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p
+                              className={`text-xs font-semibold text-gray-800 ${
+                                job.phase === 'ai_wait' ? '' : 'capitalize'
+                              }`}
+                            >
+                              {job.phase === 'ai_wait' ? 'Chờ gọi lại' : job.status}
+                            </p>
+                            {job.auto_triggered ? (
+                              <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                                Tự động
+                              </span>
+                            ) : null}
+                          </div>
                         </div>
                         {isTerminalImageLocalizationJobStatus(job.status) ? (
                           <button

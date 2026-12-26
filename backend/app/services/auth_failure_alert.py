@@ -171,11 +171,12 @@ def _fingerprint(path: str, status_code: int, detail: str, customer_email: Optio
 def _get_admin_recipient_emails() -> list[str]:
     from app.db.session import SessionLocal, _dispose_session
     from app.models.admin import AdminUser
+    from app.services.linked_admin_staff import display_email_for_admin
 
     db = SessionLocal()
     try:
-        rows = (
-            db.query(AdminUser.email, AdminUser.role)
+        admins = (
+            db.query(AdminUser)
             .filter(AdminUser.is_active.is_(True))
             .all()
         )
@@ -183,11 +184,12 @@ def _get_admin_recipient_emails() -> list[str]:
         fallback_all: list[str] = []
         seen_priv: set[str] = set()
         seen_all: set[str] = set()
-        for email, role in rows:
-            e = (email or "").strip().lower()
+        for admin in admins:
+            resolved = display_email_for_admin(db, admin)
+            e = (resolved or "").strip().lower()
             if not e or "@" not in e:
                 continue
-            role_val = getattr(role, "value", role)
+            role_val = getattr(admin.role, "value", admin.role)
             if str(role_val or "") in ("super_admin", "admin") and e not in seen_priv:
                 seen_priv.add(e)
                 privileged.append(e)

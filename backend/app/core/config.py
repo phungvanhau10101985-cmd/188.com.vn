@@ -517,6 +517,42 @@ class Settings:
             "IMAGE_LOCALIZATION_DEEPSEEK_OFF_PEAK_ONLY", "false"
         ).strip().lower() in ("1", "true", "yes", "on")
 
+        # Tự động tạo & chạy job bản địa hóa khi có sản phẩm pending; có lỗi gửi email báo admin.
+        self.IMAGE_LOCALIZATION_AUTO_RUN_ENABLED: bool = os.getenv(
+            "IMAGE_LOCALIZATION_AUTO_RUN_ENABLED", "true"
+        ).strip().lower() in ("1", "true", "yes", "on")
+        self.IMAGE_LOCALIZATION_AUTO_SCAN_INTERVAL_SECONDS: int = max(
+            10,
+            int(os.getenv("IMAGE_LOCALIZATION_AUTO_SCAN_INTERVAL_SECONDS", "30") or "30"),
+        )
+        self.IMAGE_LOCALIZATION_AUTO_LANGUAGE: str = (
+            os.getenv("IMAGE_LOCALIZATION_AUTO_LANGUAGE", "vi").strip().lower() or "vi"
+        )
+        self.IMAGE_LOCALIZATION_AUTO_ERROR_COOLDOWN_SECONDS: int = max(
+            0,
+            int(os.getenv("IMAGE_LOCALIZATION_AUTO_ERROR_COOLDOWN_SECONDS", "1800") or "1800"),
+        )
+        self.IMAGE_LOCALIZATION_AUTO_CANCEL_COOLDOWN_SECONDS: int = max(
+            0,
+            int(os.getenv("IMAGE_LOCALIZATION_AUTO_CANCEL_COOLDOWN_SECONDS", "1800") or "1800"),
+        )
+        self.IMAGE_LOCALIZATION_AUTO_MAX_CONSECUTIVE_ERRORS: int = max(
+            1,
+            int(os.getenv("IMAGE_LOCALIZATION_AUTO_MAX_CONSECUTIVE_ERRORS", "2") or "2"),
+        )
+        self.IMAGE_LOCALIZATION_ERROR_ALERT_ENABLED: bool = os.getenv(
+            "IMAGE_LOCALIZATION_ERROR_ALERT_ENABLED", "true"
+        ).strip().lower() in ("1", "true", "yes", "on")
+        self.IMAGE_LOCALIZATION_ERROR_ALERT_COOLDOWN_SECONDS: int = max(
+            0,
+            int(os.getenv("IMAGE_LOCALIZATION_ERROR_ALERT_COOLDOWN_SECONDS", "1800") or "1800"),
+        )
+        self.IMAGE_LOCALIZATION_ALERT_EMAILS: List[str] = [
+            x.strip().lower()
+            for x in os.getenv("IMAGE_LOCALIZATION_ALERT_EMAILS", "").split(",")
+            if x.strip() and "@" in x
+        ]
+
         # Scrape Playwright (Vipomall, PandaMall, 1688, kiểm tra tồn kho) — một bộ cookie JSON trên server.
         self.PANDAMALL_USERNAME: str = os.getenv("PANDAMALL_USERNAME", "").strip()
         self.PANDAMALL_PASSWORD: str = os.getenv("PANDAMALL_PASSWORD", "").strip()

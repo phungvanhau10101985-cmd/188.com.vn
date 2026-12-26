@@ -404,8 +404,40 @@ def _multiprocess_job_entry(job_id: str, payload_dict: dict, resume: bool) -> No
                 db.close()
         except Exception:
             logger.exception("failed to mark imgloc job error after MemoryError")
-    except Exception:
+        try:
+            from app.services.image_localization_error_alert import (
+                notify_image_localization_error,
+            )
+
+            notify_image_localization_error(
+                "job_oom",
+                "Job bản địa hóa ảnh dừng vì hết RAM worker",
+                detail=(
+                    "Subprocess bản địa hóa gặp MemoryError (RLIMIT_AS). "
+                    "Cần kiểm tra RAM server hoặc giảm IMAGE_LOCALIZATION_MERGE_MAX_PIXELS."
+                ),
+                job_id=job_id,
+                auto_triggered=bool((payload_dict or {}).get("auto_triggered")),
+                force=True,
+            )
+        except Exception:
+            logger.exception("không gửi được email admin sau MemoryError job_id=%s", job_id)
+    except Exception as exc:
         logger.exception("image localization subprocess job %s failed", job_id)
+        try:
+            from app.services.image_localization_error_alert import (
+                notify_image_localization_error,
+            )
+
+            notify_image_localization_error(
+                "subprocess_crash",
+                "Worker bản địa hóa ảnh bị dừng bất thường",
+                detail=str(exc),
+                job_id=job_id,
+                auto_triggered=bool((payload_dict or {}).get("auto_triggered")),
+            )
+        except Exception:
+            logger.exception("không gửi được email admin sau lỗi subprocess job_id=%s", job_id)
     finally:
         try:
             from app.services.ai_run_alert import flush_pending_ai_alerts
@@ -413,6 +445,14 @@ def _multiprocess_job_entry(job_id: str, payload_dict: dict, resume: bool) -> No
             flush_pending_ai_alerts()
         except Exception:
             logger.exception("không gửi hết email cảnh báo AI trước khi job bản địa hóa thoát")
+        try:
+            from app.services.image_localization_error_alert import (
+                flush_pending_localization_error_alerts,
+            )
+
+            flush_pending_localization_error_alerts()
+        except Exception:
+            logger.exception("không gửi hết email cảnh báo lỗi trước khi job bản địa hóa thoát")
         _unregister_process(job_id)
         unmark_job_thread_running(job_id)
 
@@ -636,8 +676,24 @@ def resume_pending_jobs(run_job, payload_cls: type) -> None:
         db.close()
 
     if not rows:
-        clear_camp("image_localization")
-        return
+        try:
+            from app.services.image_localization_auto_scheduler import (
+                maybe_enqueue_auto_localization_job,
+            )
+
+            auto_job_id = maybe_enqueue_auto_localization_job()
+        except Exception:
+            logger.exception("IMAGE_LOCALIZATION_AUTO_JOB check failed")
+            auto_job_id = None
+        if auto_job_id:
+            db_auto = SessionLocal()
+            try:
+                rows = job_crud.list_resumable_jobs(db_auto, limit=30)
+            finally:
+                db_auto.close()
+        if not rows:
+            clear_camp("image_localization")
+            return
 
     reap_untracked_imgloc_workers()
 
@@ -723,16 +779,17 @@ def resume_pending_jobs(run_job, payload_cls: type) -> None:
                 and not select_fresh
                 and should_abort_auto_resume(resume_count=resume_n, max_resume=max_resume)
             ):
+                abort_msg = (
+                    f"Dừng auto-resume sau {resume_n} lần liên tiếp không tiến thêm SP "
+                    "(có thể do OOM). Bấm chạy lại job thủ công khi server ổn định."
+                )
                 job_crud.patch_job(
                     db_check,
                     row.job_id,
                     {
                         "status": "error",
                         "phase": "error",
-                        "message": (
-                            f"Dừng auto-resume sau {resume_n} lần liên tiếp không tiến thêm SP "
-                            "(có thể do OOM). Bấm chạy lại job thủ công khi server ổn định."
-                        ),
+                        "message": abort_msg,
                     },
                 )
                 logger.error(
@@ -740,12 +797,32 @@ def resume_pending_jobs(run_job, payload_cls: type) -> None:
                     row.job_id,
                     resume_n,
                 )
+                try:
+                    from app.services.image_localization_error_alert import (
+                        notify_image_localization_error,
+                    )
+
+                    stored_payload = fresh.payload if isinstance(fresh.payload, dict) else {}
+                    notify_image_localization_error(
+                        "auto_resume_abort",
+                        f"Dừng tự động resume job sau {resume_n} lần liên tiếp không tiến thêm SP",
+                        detail=abort_msg,
+                        job_id=row.job_id,
+                        auto_triggered=bool(stored_payload.get("auto_triggered")),
+                        done=int(fresh.done or 0),
+                        failed=int(fresh.failed or 0),
+                        skipped=int(fresh.skipped or 0),
+                        total=int(fresh.total or 0) if fresh.total is not None else None,
+                    )
+                except Exception:
+                    logger.exception("không gửi được email admin khi abort auto-resume job_id=%s", row.job_id)
                 continue
         finally:
             db_check.close()
 
         payload = payload_from_stored(row.payload, payload_cls)
         if payload is None:
+            restore_msg = "Không khôi phục được cấu hình job sau restart."
             db_fail = SessionLocal()
             try:
                 job_crud.patch_job(
@@ -754,11 +831,24 @@ def resume_pending_jobs(run_job, payload_cls: type) -> None:
                     {
                         "status": "error",
                         "phase": "error",
-                        "message": "Không khôi phục được cấu hình job sau restart.",
+                        "message": restore_msg,
                     },
                 )
             finally:
                 db_fail.close()
+            try:
+                from app.services.image_localization_error_alert import (
+                    notify_image_localization_error,
+                )
+
+                notify_image_localization_error(
+                    "payload_restore_failed",
+                    "Không khôi phục được cấu hình job bản địa hóa",
+                    detail=restore_msg,
+                    job_id=row.job_id,
+                )
+            except Exception:
+                logger.exception("không gửi được email admin khi lỗi payload job_id=%s", row.job_id)
             continue
 
         if one_at_a_time and _another_imgloc_running(row.job_id):
@@ -853,13 +943,20 @@ def resume_pending_jobs_after_startup(run_job, payload_cls: type) -> None:
 
 
 def _resume_daemon_loop(run_job, payload_cls: type) -> None:
+    from app.services.image_localization_runtime_prefs import auto_run_effective
+
     resume_pending_jobs_after_startup(run_job, payload_cls)
-    interval = max(
+    orphan_interval = max(
         60,
         int(getattr(settings, "IMAGE_LOCALIZATION_JOB_ORPHAN_CHECK_SECONDS", 180)),
     )
+    auto_interval = max(
+        15,
+        int(getattr(settings, "IMAGE_LOCALIZATION_AUTO_SCAN_INTERVAL_SECONDS", 30) or 30),
+    )
     while True:
-        time.sleep(interval)
+        sleep_sec = min(orphan_interval, auto_interval) if auto_run_effective() else orphan_interval
+        time.sleep(sleep_sec)
         try:
             resume_pending_jobs(run_job, payload_cls)
         except Exception:

@@ -1254,6 +1254,8 @@ export interface AdminImageLocalizationJob {
   inference_tier?: 'standard' | 'flex';
   allow_ai_image_models?: boolean | null;
   local_image_only?: boolean;
+  include_failed?: boolean;
+  auto_triggered?: boolean;
   current_product_id?: string | null;
   cancel_requested?: boolean;
   /** Snapshot id trong lượt chạy (backend có thể cắt nếu batch rất lớn — xem job_queue_truncated). */
@@ -1378,6 +1380,17 @@ export interface AdminDeepseekPricingStatus {
   banner_variant?: 'wait' | 'cost' | null;
 }
 
+export interface AdminImageLocalizationAutoRunStatus {
+  enabled: boolean;
+  env_default?: boolean;
+  runtime_overridden?: boolean;
+  scan_interval_seconds: number;
+  smtp_configured: boolean;
+  alert_recipients: string[];
+  alert_recipients_count: number;
+  pause_reason_vi?: string | null;
+}
+
 export interface AdminGeminiAuthStatus {
   /** false = admin chỉ được pipeline OCR + DeepSeek + vẽ local (Gemini/GPT ảnh tắt trên server). */
   ai_image_jobs_allowed?: boolean;
@@ -1392,6 +1405,7 @@ export interface AdminGeminiAuthStatus {
   api: AdminGeminiAuthBranch;
   openai: AdminGeminiAuthBranch;
   deepseek_pricing?: AdminDeepseekPricingStatus;
+  auto_run?: AdminImageLocalizationAutoRunStatus;
 }
 
 /** Trạng thái import Excel async (GET .../import/excel/job/{id}) */
@@ -2251,6 +2265,17 @@ export const adminProductAPI = {
         timeoutMs: 30_000,
       },
     ),
+
+  setImageLocalizationAutoRun: (enabled: boolean) =>
+    fetchAdmin<{
+      auto_run: AdminImageLocalizationAutoRunStatus;
+      created_job_id?: string | null;
+    }>('/image-localization/settings/auto-run', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+      timeoutMs: 30_000,
+    }),
 
   getImageLocalizationSummary: () =>
     fetchAdmin<AdminImageLocalizationSummary>('/image-localization/summary', { timeoutMs: 60_000 }),

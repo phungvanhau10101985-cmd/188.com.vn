@@ -2585,11 +2585,19 @@ def products_for_job_resume(
     return out
 
 
-def products_pending_localization(db: Session, product_ids: Optional[Iterable[str]], force: bool, limit: int) -> List[Product]:
+def products_pending_localization(
+    db: Session,
+    product_ids: Optional[Iterable[str]],
+    force: bool,
+    limit: int,
+    *,
+    include_failed: bool = True,
+) -> List[Product]:
     query = db.query(Product)
+    allowed_statuses = ["", "pending", "failed"] if include_failed else ["", "pending"]
     pending_filter = (
         Product.image_localization_status.is_(None)
-        | (Product.image_localization_status.in_(["", "pending", "failed"]))
+        | (Product.image_localization_status.in_(allowed_statuses))
     )
     if product_ids:
         ids = [str(x).strip() for x in product_ids if str(x).strip()]
