@@ -58,7 +58,9 @@ export function partialPercentForGoods(
   return partialPercentForLines(configured, orderHitsHighValue(goods, threshold), highPercent);
 }
 
-/** Cọc một phần: % giá trị hàng, không thấp hơn sàn, không vượt giá trị hàng. */
+export const DEPOSIT_ROUNDING_UNIT_VND = 1000;
+
+/** Cọc một phần: % giá trị hàng (làm tròn lên bội 1.000đ), không thấp hơn sàn, không vượt giá trị hàng. */
 export function partialDepositAmount(
   goods: number,
   percent: number = DEPOSIT_PERCENT,
@@ -68,10 +70,11 @@ export function partialDepositAmount(
   if (base <= 0) return 0;
   const pct = Math.round(Number(percent));
   const applied = pct >= 1 && pct <= 99 ? pct : DEPOSIT_PERCENT;
-  const raw = Math.round((base * applied) / 100);
+  const rawRounded = Math.floor((base * applied + 99_999) / 100_000) * DEPOSIT_ROUNDING_UNIT_VND;
   const floorRaw = Math.round(Number(minAmount));
   const floor = floorRaw >= DEPOSIT_MIN_VND ? floorRaw : DEPOSIT_MIN_VND;
-  return Math.min(base, Math.max(raw, floor));
+  const floorRounded = Math.floor((floor + 999) / 1000) * DEPOSIT_ROUNDING_UNIT_VND;
+  return Math.min(base, Math.max(rawRounded, floorRounded));
 }
 
 export function formatDepositMinVnd(amount: number = DEPOSIT_MIN_VND): string {

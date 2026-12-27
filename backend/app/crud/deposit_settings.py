@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 
 from sqlalchemy.orm import Session
 
@@ -16,6 +16,7 @@ HIGH_UNIT_PRICE_VND = HIGH_ORDER_VALUE_VND
 HIGH_UNIT_MIN_PERCENT = 30
 HIGH_ORDER_AMOUNT_FLOOR = 100_000
 HIGH_ORDER_AMOUNT_CEILING = 500_000_000
+DEPOSIT_ROUNDING_UNIT = Decimal("1000")
 _SINGLETON_ID = 1
 _CACHE_KEY = "deposit_settings:rule:v3"
 _CACHE_TTL_SECONDS = 60
@@ -143,15 +144,26 @@ def line_requires_deposit(
     return bool(product_flag) or line_hits_high_unit_price(unit_price, threshold)
 
 
+def round_deposit_thousand(amount: Decimal) -> Decimal:
+    """Làm tròn lên bội số 1.000đ cho tiền cọc một phần."""
+    val = Decimal(amount)
+    if val <= 0:
+        return Decimal("0.00")
+    return (
+        (val / DEPOSIT_ROUNDING_UNIT).to_integral_value(rounding=ROUND_CEILING)
+        * DEPOSIT_ROUNDING_UNIT
+    ).quantize(Decimal("0.01"))
+
+
 def apply_partial_deposit(goods: Decimal, percent: int, min_amount: object = DEFAULT_MIN_AMOUNT) -> Decimal:
-    """Cọc một phần = % giá trị hàng, nhưng không thấp hơn sàn và không vượt giá trị hàng."""
+    """Cọc một phần = % giá trị hàng (làm tròn lên hàng nghìn), không thấp hơn sàn và không vượt giá trị hàng."""
     base = max(Decimal("0"), Decimal(goods)).quantize(Decimal("0.01"))
     if base <= 0:
         return Decimal("0.00")
     pct = clamp_partial_percent(percent)
     raw = (base * Decimal(pct) / Decimal(100)).quantize(Decimal("0.01"))
     floor = Decimal(clamp_min_amount(min_amount)).quantize(Decimal("0.01"))
-    amount = raw if raw >= floor else floor
+    amount = round_deposit_thousand(raw if raw >= floor else floor)
     if amount > base:
         amount = base
     return amount.quantize(Decimal("0.01"))

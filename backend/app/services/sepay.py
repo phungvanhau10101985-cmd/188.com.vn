@@ -633,8 +633,40 @@ def _transfer_content_matches_order(
     return bool(o_from_text and o_from_text.id == order.id)
 
 
+SEPAY_PARTIAL_DEPOSIT_SHORTFALL_TOLERANCE = Decimal("1000")
+
+
 def _amount_equal(a: Decimal, b: Decimal) -> bool:
     return abs(a - b) <= Decimal("1")
+
+
+def _is_full_payment_order(order: Order) -> bool:
+    dt = getattr(order, "deposit_type", None)
+    dt_val = getattr(dt, "value", dt)
+    return dt_val == DepositType.PERCENT_100.value
+
+
+def _deposit_transfer_amount_acceptable(
+    order: Order,
+    transferred: Decimal,
+    required_deposit: Decimal,
+) -> bool:
+    """
+    Chấp nhận số tiền chuyển khoản cho đơn chờ cọc:
+    - Đơn thanh toán 100% (percent_100): khớp chặt (sai số <= 1đ), không cho chuyển thiếu.
+    - Đơn cọc một phần: cho phép thiếu nhẹ <= 1.000đ (tránh rớt đơn khi khách làm tròn xuống),
+      và cho phép chuyển dư hơn tiền cọc miễn không vượt tổng đơn (remaining_amount sẽ tự tính lại).
+    """
+    if transferred <= 0:
+        return False
+    if _is_full_payment_order(order):
+        return _amount_equal(transferred, required_deposit)
+    if required_deposit <= SEPAY_PARTIAL_DEPOSIT_SHORTFALL_TOLERANCE:
+        return _amount_equal(transferred, required_deposit)
+    min_ok = required_deposit - SEPAY_PARTIAL_DEPOSIT_SHORTFALL_TOLERANCE
+    total = Decimal(str(order.total_amount or 0))
+    max_ok = (total + Decimal("1")) if total > 0 else (required_deposit + Decimal("1"))
+    return min_ok <= transferred <= max_ok
 
 
 def ledger_transfer_content_key(raw: Optional[str]) -> str:
@@ -689,7 +721,13 @@ def _find_matching_pending_sepay_deposit(
     for p in rows:
         if (p.transaction_code or "").strip():
             continue
-        if not _amount_equal(Decimal(str(p.amount)), amount):
+        pk = ledger_transfer_content_key(p.transfer_content)
+        p_comp = _compact_alnum_upper(p.transfer_content or "")
+        content_matched = bool(
+            (pk and keys_w and pk in keys_w)
+            or (p_comp and len(p_comp) >= 6 and p_comp in blob_compact)
+        )
+        if not content_matched:
             continue
         order = crud_order.get_order(db, p.order_id)
         if not order:
@@ -697,16 +735,11 @@ def _find_matching_pending_sepay_deposit(
         st = getattr(order.status, "value", order.status)
         if st != OrderStatus.WAITING_DEPOSIT.value or not order.requires_deposit:
             continue
+        if not _deposit_transfer_amount_acceptable(order, amount, Decimal(str(p.amount))):
+            continue
+        return p
 
-        pk = ledger_transfer_content_key(p.transfer_content)
-        if pk:
-            if keys_w and pk in keys_w:
-                return p
-        p_comp = _compact_alnum_upper(p.transfer_content or "")
-        if p_comp and len(p_comp) >= 6 and p_comp in blob_compact:
-            return p
-
-    # SePay: code DH{n} → cùng order id; pending đã tạo từ sepay-deposit-info + đúng amount
+    # SePay: code DH{n} → cùng order id; pending đã tạo từ sepay-deposit-info + số tiền hợp lệ
     raw_code = _pick(data, "code")
     if raw_code is not None and str(raw_code).strip():
         m = re.match(r"^DH(\d+)$", str(raw_code).strip(), re.IGNORECASE)
@@ -727,19 +760,19 @@ def _find_matching_pending_sepay_deposit(
                     .first()
                 )
                 if p2 and not (p2.transaction_code or "").strip():
-                    if _amount_equal(Decimal(str(p2.amount)), amount):
-                        order2 = crud_order.get_order(db, oid)
-                        if (
-                            order2
-                            and getattr(order2.status, "value", order2.status) == OrderStatus.WAITING_DEPOSIT.value
-                            and order2.requires_deposit
-                        ):
-                            logger.info(
-                                "SePay pending matched by webhook code order_id=%s payment_id=%s",
-                                oid,
-                                p2.id,
-                            )
-                            return p2
+                    order2 = crud_order.get_order(db, oid)
+                    if (
+                        order2
+                        and getattr(order2.status, "value", order2.status) == OrderStatus.WAITING_DEPOSIT.value
+                        and order2.requires_deposit
+                        and _deposit_transfer_amount_acceptable(order2, amount, Decimal(str(p2.amount)))
+                    ):
+                        logger.info(
+                            "SePay pending matched by webhook code order_id=%s payment_id=%s",
+                            oid,
+                            p2.id,
+                        )
+                        return p2
     return None
 
 
@@ -847,6 +880,7 @@ def _finalize_sepay_deposit_success(
     pending_payment: Optional[Payment],
 ) -> None:
     if pending_payment:
+        pending_payment.amount = amount
         pending_payment.payment_status = PaymentStatus.PAID
         pending_payment.transaction_code = sepay_id_str
         pending_payment.transfer_date = datetime.now()
@@ -873,13 +907,15 @@ def _finalize_sepay_deposit_success(
             commit=False,
         )
 
+    total = Decimal(str(order.total_amount or 0))
+    remaining = max(Decimal("0.00"), (total - amount).quantize(Decimal("0.01")))
     order.deposit_paid = amount
     order.deposit_paid_at = datetime.now()
-    order.remaining_amount = Decimal(str(order.total_amount)) - amount
+    order.remaining_amount = remaining
 
     dt = order.deposit_type
     dt_val = dt.value if hasattr(dt, "value") else dt
-    if dt_val == DepositType.PERCENT_100.value:
+    if dt_val == DepositType.PERCENT_100.value or (total > 0 and remaining <= Decimal("0")):
         order.payment_status = PaymentStatus.PAID
         order.status = OrderStatus.CONFIRMED
         order.confirmed_at = datetime.now()
@@ -960,9 +996,19 @@ def apply_sepay_incoming_transfer(db: Session, data: Dict[str, Any]) -> Tuple[bo
         direct_status = getattr(direct_order.status, "value", direct_order.status)
         if direct_status == OrderStatus.WAITING_DEPOSIT.value and direct_order.requires_deposit:
             dep = Decimal(str(direct_order.deposit_amount))
-            if _amount_equal(amount, dep) and _transfer_content_matches_order(db, data, text_blob, direct_order):
+            if _deposit_transfer_amount_acceptable(direct_order, amount, dep) and _transfer_content_matches_order(db, data, text_blob, direct_order):
+                if not _amount_equal(amount, dep):
+                    logger.info(
+                        "SePay direct partial deposit tolerance accepted order_id=%s order_code=%s expected=%s received=%s",
+                        direct_order.id,
+                        direct_order.order_code,
+                        dep,
+                        amount,
+                    )
                 direct_pending = _latest_pending_sepay_deposit_for_order(db, direct_order.id)
-                if direct_pending and not _amount_equal(amount, Decimal(str(direct_pending.amount))):
+                if direct_pending and not _deposit_transfer_amount_acceptable(
+                    direct_order, amount, Decimal(str(direct_pending.amount))
+                ):
                     direct_pending = None
                 logger.info(
                     "SePay direct match order_id=%s order_code=%s amount=%s pending_id=%s",
@@ -1055,7 +1101,15 @@ def apply_sepay_incoming_transfer(db: Session, data: Dict[str, Any]) -> Tuple[bo
         return False, "content_mismatch", None
 
     dep = Decimal(str(order.deposit_amount))
-    if _amount_equal(amount, dep):
+    if _deposit_transfer_amount_acceptable(order, amount, dep):
+        if not _amount_equal(amount, dep):
+            logger.info(
+                "SePay legacy partial deposit tolerance accepted order_id=%s order_code=%s expected=%s received=%s",
+                order.id,
+                order.order_code,
+                dep,
+                amount,
+            )
         ok_fin, fin_msg = _apply_sepay_deposit_finalize(
             db, order, amount, sepay_id_str, reference, data, None
         )
@@ -1066,7 +1120,9 @@ def apply_sepay_incoming_transfer(db: Session, data: Dict[str, Any]) -> Tuple[bo
     # Legacy: đơn + nội dung OK nhưng orders.deposit_amount lệch số tiền thực chuyển — thường do sửa đơn sau khi
     # đã GET sepay-deposit-info / QR. Nếu vẫn có dòng PENDING cùng đơn khớp transferAmount, ghi nhận theo pending.
     loose_pending = _latest_pending_sepay_deposit_for_order(db, order.id)
-    if loose_pending and _amount_equal(amount, Decimal(str(loose_pending.amount))):
+    if loose_pending and _deposit_transfer_amount_acceptable(
+        order, amount, Decimal(str(loose_pending.amount))
+    ):
         if not _amount_equal(amount, dep):
             logger.warning(
                 "SePay legacy: amount matches pending payment_id=%s, order.deposit_amount=%s differs (order_id=%s)",

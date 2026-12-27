@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import threading
 import time
 from collections import deque
@@ -30,6 +31,7 @@ from app.services.import_source_ids import (
 )
 from app.services.source_variant_oos import apply_source_stock_variant_policy
 from app.services.vipomall_source_stock import (
+    VIPOMALL_REDIRECT_CROSS_CHECK_MARKER,
     evaluate_vipomall_source_stock_from_url,
 )
 
@@ -523,6 +525,27 @@ def _result_should_fallback_next_platform(r: SourceStockCheckResult) -> bool:
     return (r.status or "").strip().lower() == "blocked"
 
 
+def _vipomall_result_needs_pandamall_cross_check(r: SourceStockCheckResult) -> bool:
+    return (
+        (r.status or "").strip().lower() == "error"
+        and (r.checked_via or "").strip().lower() == "vipomall"
+        and VIPOMALL_REDIRECT_CROSS_CHECK_MARKER in (r.error or "")
+    )
+
+
+def _compute_worker_sleep_seconds(
+    base_seconds: int,
+    jitter_seconds: int = 0,
+    *,
+    rng: Any = random,
+) -> int:
+    base = max(5, int(base_seconds))
+    jitter = min(max(0, int(jitter_seconds)), max(0, base // 2))
+    if jitter <= 0:
+        return base
+    return max(5, base + int(rng.randint(-jitter, jitter)))
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -763,6 +786,24 @@ def _evaluate_stock_primary_cssbuy_with_vipomall_fallback(
     Hết hàng hoặc còn hàng thì dừng, không mở nền sau.
     """
     vm = _evaluate_stock_via_vipomall(raw_url, fallback_product_id=fallback_product_id)
+    if _vipomall_result_needs_pandamall_cross_check(vm):
+        panda = _evaluate_stock_via_pandamall(raw_url)
+        if _result_is_conclusive_stock(panda):
+            return panda
+        if _result_should_fallback_next_platform(panda):
+            css = _evaluate_stock_via_cssbuy(raw_url)
+            if _result_is_conclusive_stock(css):
+                return css
+            return SourceStockCheckResult(
+                status="error",
+                error=f"{vm.error} | PandaMall bị chặn, CSSBuy={css.status}: {css.error or ''}"[:1000],
+                checked_via="vipomall+pandamall+cssbuy",
+            )
+        return SourceStockCheckResult(
+            status="error",
+            error=f"{vm.error} | PandaMall: {panda.error or panda.status}"[:1000],
+            checked_via="vipomall+pandamall",
+        )
     if not _result_should_fallback_next_platform(vm):
         return vm
     panda = _evaluate_stock_via_pandamall(raw_url)
@@ -830,6 +871,55 @@ def admin_preview_source_stock_by_url(raw_url: str) -> Dict[str, Any]:
         }
 
     vm = _evaluate_stock_via_vipomall(canon)
+    if _vipomall_result_needs_pandamall_cross_check(vm):
+        panda = _evaluate_stock_via_pandamall(canon)
+        if _result_is_conclusive_stock(panda):
+            return {
+                "ok": True,
+                "canonical_input": canon,
+                "link_eligible": True,
+                "coercion": coercion,
+                "cssbuy": _bubble(skipped),
+                "vipomall": _bubble(vm),
+                "pandamall": _bubble(panda),
+                "merged": _bubble(panda),
+            }
+        if _result_should_fallback_next_platform(panda):
+            css = _evaluate_stock_via_cssbuy(canon)
+            merged_cross = (
+                css
+                if _result_is_conclusive_stock(css)
+                else SourceStockCheckResult(
+                    status="error",
+                    error=f"{vm.error} | PandaMall bị chặn, CSSBuy={css.status}: {css.error or ''}"[:1000],
+                    checked_via="vipomall+pandamall+cssbuy",
+                )
+            )
+            return {
+                "ok": True,
+                "canonical_input": canon,
+                "link_eligible": True,
+                "coercion": coercion,
+                "cssbuy": _bubble(css),
+                "vipomall": _bubble(vm),
+                "pandamall": _bubble(panda),
+                "merged": _bubble(merged_cross),
+            }
+        merged_cross = SourceStockCheckResult(
+            status="error",
+            error=f"{vm.error} | PandaMall: {panda.error or panda.status}"[:1000],
+            checked_via="vipomall+pandamall",
+        )
+        return {
+            "ok": True,
+            "canonical_input": canon,
+            "link_eligible": True,
+            "coercion": coercion,
+            "cssbuy": _bubble(skipped),
+            "vipomall": _bubble(vm),
+            "pandamall": _bubble(panda),
+            "merged": _bubble(merged_cross),
+        }
     if not _result_should_fallback_next_platform(vm):
         return {
             "ok": True,
@@ -1145,11 +1235,13 @@ def _maybe_reclaim_stale_in_progress() -> None:
 
 
 def _worker_loop() -> None:
+    jitter_s = getattr(settings, "SOURCE_STOCK_CHECK_INTERVAL_JITTER_SECONDS", 5)
     logger.info(
-        "source stock checker started: interval=%ss stale=%sm "
+        "source stock checker started: interval=%ss (±%ss) stale=%sm "
         "(vipomall → pandamall → cssbuy; nhường trình duyệt khi đang cào sản phẩm; "
         "cào xong chạy tiếp ngay)",
         settings.SOURCE_STOCK_CHECK_INTERVAL_SECONDS,
+        jitter_s,
         settings.SOURCE_STOCK_CHECK_STALE_MINUTES,
     )
     idle_sleep = max(1, min(15, int(settings.SOURCE_STOCK_CHECK_INTERVAL_SECONDS)))
@@ -1182,7 +1274,12 @@ def _worker_loop() -> None:
         if product_id is None:
             time.sleep(idle_sleep)
             continue
-        time.sleep(settings.SOURCE_STOCK_CHECK_INTERVAL_SECONDS)
+        time.sleep(
+            _compute_worker_sleep_seconds(
+                settings.SOURCE_STOCK_CHECK_INTERVAL_SECONDS,
+                getattr(settings, "SOURCE_STOCK_CHECK_INTERVAL_JITTER_SECONDS", 5),
+            )
+        )
 
 
 def run_source_stock_worker_forever() -> None:

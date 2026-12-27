@@ -589,6 +589,10 @@ class Settings:
             10,
             int(os.getenv("SOURCE_STOCK_CHECK_INTERVAL_SECONDS", "60") or "60"),
         )
+        self.SOURCE_STOCK_CHECK_INTERVAL_JITTER_SECONDS: int = max(
+            0,
+            int(os.getenv("SOURCE_STOCK_CHECK_INTERVAL_JITTER_SECONDS", "5") or "5"),
+        )
         self.SOURCE_STOCK_CHECK_STALE_MINUTES: int = max(
             1,
             int(os.getenv("SOURCE_STOCK_CHECK_STALE_MINUTES", "360") or "360"),

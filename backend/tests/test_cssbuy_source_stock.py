@@ -208,3 +208,144 @@ def test_bulk_clear_oos_empty_ids_is_noop():
     out = admin_clear_false_source_oos_flags_bulk(None, db_ids=[])  # type: ignore[arg-type]
     assert out["ok"] is True
     assert out["cleared"] == 0
+
+
+def test_vipomall_url_redirected_off_pdp():
+    from app.services.vipomall_source_stock import vipomall_url_redirected_off_pdp
+
+    req = "https://vipomall.vn/san-pham/918607948236?platform_type=10"
+    assert vipomall_url_redirected_off_pdp(req, "https://vipomall.vn/") is True
+    assert vipomall_url_redirected_off_pdp(req, "https://vipomall.vn/trang-chu") is True
+    assert vipomall_url_redirected_off_pdp(req, req) is False
+    assert vipomall_url_redirected_off_pdp(req, "https://www.cssbuy.com/shop/goodsDetail?type=1688&id=1") is False
+
+
+def test_cssbuy_zone_looks_like_empty_shell():
+    from app.services.import_cssbuy_client import cssbuy_zone_looks_like_empty_shell
+
+    empty_zone = {"risksOpen": False, "productImage": False, "title": ""}
+    assert cssbuy_zone_looks_like_empty_shell(empty_zone, "Sales 0 Weight 0g $0 ¥0 Price mismatch?") is True
+    assert cssbuy_zone_looks_like_empty_shell(empty_zone, "") is True
+    assert cssbuy_zone_looks_like_empty_shell(empty_zone, "Sales 12 $15.99 ¥106.50") is False
+    loaded_img = {"risksOpen": False, "productImage": True, "title": ""}
+    assert cssbuy_zone_looks_like_empty_shell(loaded_img, "$0 ¥0") is False
+    loaded_title = {"risksOpen": False, "productImage": False, "title": "Áo khoác nam mùa đông"}
+    assert cssbuy_zone_looks_like_empty_shell(loaded_title, "$0 ¥0") is False
+
+
+def test_vipomall_result_needs_pandamall_cross_check():
+    from app.services.source_stock_checker import _vipomall_result_needs_pandamall_cross_check
+    from app.services.vipomall_source_stock import VIPOMALL_REDIRECT_CROSS_CHECK_MARKER
+
+    assert _vipomall_result_needs_pandamall_cross_check(
+        SourceStockCheckResult(
+            status="error",
+            checked_via="vipomall",
+            error=f"Vipomall: API trả HTTP 500 — {VIPOMALL_REDIRECT_CROSS_CHECK_MARKER}.",
+        )
+    ) is True
+    assert _vipomall_result_needs_pandamall_cross_check(
+        SourceStockCheckResult(
+            status="error",
+            checked_via="vipomall",
+            error="Timeout 45000ms exceeded",
+        )
+    ) is False
+    assert _vipomall_result_needs_pandamall_cross_check(
+        SourceStockCheckResult(
+            status="blocked",
+            checked_via="vipomall",
+            error=VIPOMALL_REDIRECT_CROSS_CHECK_MARKER,
+        )
+    ) is False
+    assert _vipomall_result_needs_pandamall_cross_check(
+        SourceStockCheckResult(
+            status="error",
+            checked_via="pandamall",
+            error=VIPOMALL_REDIRECT_CROSS_CHECK_MARKER,
+        )
+    ) is False
+
+
+def test_vipomall_redirect_cross_checks_pandamall_and_cssbuy(monkeypatch):
+    import app.services.source_stock_checker as checker
+    from app.services.vipomall_source_stock import VIPOMALL_REDIRECT_CROSS_CHECK_MARKER
+
+    vm_redirect = SourceStockCheckResult(
+        status="error",
+        error=f"Vipomall: trang bị chuyển hướng về https://vipomall.vn/ — {VIPOMALL_REDIRECT_CROSS_CHECK_MARKER}.",
+        checked_via="vipomall",
+    )
+    monkeypatch.setattr(checker, "_evaluate_stock_via_vipomall", lambda *_a, **_k: vm_redirect)
+
+    # 1. PandaMall xác nhận hết hàng -> out_of_stock (via pandamall)
+    monkeypatch.setattr(
+        checker,
+        "_evaluate_stock_via_pandamall",
+        lambda *_a, **_k: SourceStockCheckResult(status="out_of_stock", error="Hết hàng", checked_via="pandamall"),
+    )
+    res1 = checker._evaluate_stock_primary_cssbuy_with_vipomall_fallback("https://detail.1688.com/offer/1.html")
+    assert res1.status == "out_of_stock"
+    assert res1.checked_via == "pandamall"
+
+    # 2. PandaMall báo còn hàng -> in_stock (tránh báo OOS oan)
+    monkeypatch.setattr(
+        checker,
+        "_evaluate_stock_via_pandamall",
+        lambda *_a, **_k: SourceStockCheckResult(status="in_stock", error=None, checked_via="pandamall"),
+    )
+    res2 = checker._evaluate_stock_primary_cssbuy_with_vipomall_fallback("https://detail.1688.com/offer/2.html")
+    assert res2.status == "in_stock"
+    assert res2.checked_via == "pandamall"
+
+    # 3. PandaMall error -> error (không OOS, không blocked)
+    monkeypatch.setattr(
+        checker,
+        "_evaluate_stock_via_pandamall",
+        lambda *_a, **_k: SourceStockCheckResult(status="error", error="timeout", checked_via="pandamall"),
+    )
+    res3 = checker._evaluate_stock_primary_cssbuy_with_vipomall_fallback("https://detail.1688.com/offer/3.html")
+    assert res3.status == "error"
+    assert res3.checked_via == "vipomall+pandamall"
+
+    # 4. PandaMall blocked + CSSBuy error -> error (không blocked để worker không pause)
+    monkeypatch.setattr(
+        checker,
+        "_evaluate_stock_via_pandamall",
+        lambda *_a, **_k: SourceStockCheckResult(status="blocked", error="cf", checked_via="pandamall"),
+    )
+    monkeypatch.setattr(
+        checker,
+        "_evaluate_stock_via_cssbuy",
+        lambda *_a, **_k: SourceStockCheckResult(status="error", error="empty shell", checked_via="cssbuy"),
+    )
+    res4 = checker._evaluate_stock_primary_cssbuy_with_vipomall_fallback("https://detail.1688.com/offer/4.html")
+    assert res4.status == "error"
+    assert res4.checked_via == "vipomall+pandamall+cssbuy"
+
+
+def test_compute_worker_sleep_seconds():
+    from app.services.source_stock_checker import _compute_worker_sleep_seconds
+
+    class _FakeRng:
+        def __init__(self, val):
+            self.val = val
+            self.last_bounds = None
+
+        def randint(self, a, b):
+            self.last_bounds = (a, b)
+            return self.val
+
+    rng_low = _FakeRng(-5)
+    assert _compute_worker_sleep_seconds(25, 5, rng=rng_low) == 20
+    assert rng_low.last_bounds == (-5, 5)
+
+    rng_high = _FakeRng(5)
+    assert _compute_worker_sleep_seconds(25, 5, rng=rng_high) == 30
+
+    rng_clamp = _FakeRng(-5)
+    assert _compute_worker_sleep_seconds(10, 20, rng=rng_clamp) == 5
+    assert rng_clamp.last_bounds == (-5, 5)
+
+    assert _compute_worker_sleep_seconds(25, 0) == 25
+    assert _compute_worker_sleep_seconds(2, 0) == 5

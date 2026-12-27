@@ -27,6 +27,19 @@ logger = logging.getLogger(__name__)
 
 _VIPOMALL_HOST_OK = re.compile(r"^(?:www\.)?vipomall\.vn$", re.I)
 _PRODUCT_ID_A_OFFER_RE = re.compile(r"^A(\d+)(?:a188.*)?$", re.I)
+VIPOMALL_REDIRECT_CROSS_CHECK_MARKER = "cần kiểm chứng nền khác"
+
+
+def vipomall_url_redirected_off_pdp(requested_url: str, final_url: str) -> bool:
+    """True khi Vipomall đẩy khỏi /san-pham/... (ví dụ về trang chủ https://vipomall.vn/)."""
+    _ = requested_url
+    final_s = (final_url or "").strip()
+    if not final_s:
+        return False
+    pf = urlparse(final_s)
+    if not _VIPOMALL_HOST_OK.match(pf.hostname or ""):
+        return False
+    return not (pf.path or "").strip().startswith("/san-pham/")
 
 _PDP_OK_MARKERS = (
     "thêm giỏ hàng",
@@ -261,6 +274,18 @@ def _evaluate_vipomall_pdp_stock_sync(page_url: str) -> Tuple[str, Optional[str]
                     )
                 except Exception:
                     pass
+                detail_api_error_statuses: List[int] = []
+
+                def _on_vipomall_response(resp: Any) -> None:
+                    try:
+                        resp_url = (resp.url or "").lower()
+                        status = int(resp.status)
+                        if "/listing/product/detail" in resp_url and status >= 500:
+                            detail_api_error_statuses.append(status)
+                    except Exception:
+                        pass
+
+                page.on("response", _on_vipomall_response)
                 page.goto(page_url, wait_until="domcontentloaded", timeout=timeout_ms)
                 try:
                     page.wait_for_load_state("networkidle", timeout=min(20_000, timeout_ms))
@@ -301,8 +326,46 @@ def _evaluate_vipomall_pdp_stock_sync(page_url: str) -> Tuple[str, Optional[str]
                     read_page_stock_zone,
                 )
 
+                final_url = (page.url or "").strip()
                 cta_found = bool(isinstance(snap, dict) and snap.get("ctaFound"))
                 zone = read_page_stock_zone(page)
+                redirected_off_pdp = vipomall_url_redirected_off_pdp(page_url, final_url)
+                if not cta_found and redirected_off_pdp:
+                    if detail_api_error_statuses:
+                        return (
+                            "error",
+                            (
+                                f"Vipomall: API chi tiết SP trả HTTP {detail_api_error_statuses[-1]} "
+                                f"và chuyển về {final_url} — {VIPOMALL_REDIRECT_CROSS_CHECK_MARKER}."
+                            )[:1000],
+                            "vipomall",
+                        )
+                    if "không được hỗ trợ" in (zone.get("zoneText") or "").lower():
+                        return (
+                            "error",
+                            (
+                                f"Vipomall: sản phẩm không được hỗ trợ và chuyển về {final_url} "
+                                f"— {VIPOMALL_REDIRECT_CROSS_CHECK_MARKER}."
+                            )[:1000],
+                            "vipomall",
+                        )
+                    return (
+                        "error",
+                        (
+                            f"Vipomall: trang bị chuyển hướng về {final_url} thay vì trang sản phẩm "
+                            f"— {VIPOMALL_REDIRECT_CROSS_CHECK_MARKER}."
+                        )[:1000],
+                        "vipomall",
+                    )
+                if not cta_found and detail_api_error_statuses:
+                    return (
+                        "error",
+                        (
+                            f"Vipomall: API chi tiết SP trả HTTP {detail_api_error_statuses[-1]} "
+                            f"— {VIPOMALL_REDIRECT_CROSS_CHECK_MARKER}."
+                        )[:1000],
+                        "vipomall",
+                    )
                 notice = notice_from_stock_zone(zone)
                 if notice:
                     return (

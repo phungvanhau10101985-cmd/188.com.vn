@@ -24,7 +24,8 @@ from app.models.affiliate import (
     WalletTransaction,
     WalletWithdrawal,
 )
-from app.models.order import Order, OrderStatus
+from app.crud.deposit_settings import round_deposit_thousand
+from app.models.order import DepositType, Order, OrderStatus
 from app.models.user import User
 from app.services.email_service import send_bank_account_otp_email
 
@@ -854,7 +855,11 @@ def apply_wallet_to_order(db: Session, user_id: int, order: Order, requested_amo
 
     new_total = _dec(order.total_amount)
     if old_deposit > 0 and order_total > 0:
-        order.deposit_amount = (old_deposit * new_total / order_total).quantize(Decimal("0.01"))
+        scaled = (old_deposit * new_total / order_total).quantize(Decimal("0.01"))
+        dt_val = getattr(order.deposit_type, "value", order.deposit_type)
+        if dt_val != DepositType.PERCENT_100.value and scaled > 0:
+            scaled = min(new_total, round_deposit_thousand(scaled))
+        order.deposit_amount = scaled
         order.remaining_amount = max(Decimal("0"), new_total - _dec(order.deposit_amount))
     elif old_deposit > 0:
         order.deposit_amount = min(old_deposit, new_total)

@@ -279,6 +279,22 @@ def product_zone_looks_loaded(zone: Dict[str, Any]) -> bool:
     return True
 
 
+def cssbuy_zone_looks_like_empty_shell(zone: Dict[str, Any], body_text: str = "") -> bool:
+    """CSSBuy trả vỏ rỗng ($0 / ¥0, không có tên & ảnh sản phẩm) cho link 1688 đã chết."""
+    if product_zone_looks_loaded(zone):
+        return False
+    blob = re.sub(r"\s+", " ", (body_text or "").replace("\u00a0", " ")).strip()
+    if not blob:
+        return True
+    has_zero_usd = bool(re.search(r"\$\s*0(?:\.00?)?\b", blob))
+    has_zero_cny = bool(re.search(r"[¥￥]\s*0(?:\.00?)?\b", blob))
+    if has_zero_usd and has_zero_cny:
+        return True
+    if has_zero_cny and "sales 0" in blob.lower():
+        return True
+    return False
+
+
 def classify_cssbuy_add_to_cart_cta(
     *,
     found: bool,
@@ -772,6 +788,15 @@ def _evaluate_cssbuy_pdp_stock_sync(item_page_url: str) -> CssbuyPdpStockProbe:
                         )
                 st = classify_cssbuy_add_to_cart_cta(found=found, out_of_stock_notice=notice or "")
                 if st == "in_stock":
+                    zone_after = read_page_stock_zone(page)
+                    body_after = _cssbuy_page_visible_text(page)
+                    if cssbuy_zone_looks_like_empty_shell(zone_after, body_after):
+                        return CssbuyPdpStockProbe(
+                            status="error",
+                            error="CSSBuy: trang khung rỗng ($0 / ¥0, chưa hiện tên hoặc ảnh sản phẩm) — chưa kết luận còn hàng.",
+                            clicked_accept_risks=clicked,
+                            add_to_cart_found=True,
+                        )
                     return CssbuyPdpStockProbe(
                         status="in_stock",
                         clicked_accept_risks=clicked,

@@ -351,7 +351,7 @@ def test_line_total_above_3m_forces_30_percent_even_when_unit_price_is_lower():
         partial_percent=10,
     )
     assert deposit["deposit_percentage"] == 30
-    assert deposit["deposit_amount"] == Decimal("1407900.00")
+    assert deposit["deposit_amount"] == Decimal("1408000.00")
 
 
 def test_order_under_3m_keeps_configured_percent():
@@ -408,7 +408,7 @@ def test_discount_below_3m_does_not_force_high_percent():
         partial_percent=10,
     )
     assert deposit["deposit_percentage"] == 10
-    assert deposit["deposit_amount"] == Decimal("299999.90")
+    assert deposit["deposit_amount"] == Decimal("300000.00")
 
 
 def test_unit_price_below_threshold_does_not_force_deposit():

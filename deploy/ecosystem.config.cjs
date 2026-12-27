@@ -66,6 +66,7 @@ module.exports = {
         // OCR bản địa hóa ảnh chạy ở 188-imgloc-worker, không trong process này.
         SOURCE_STOCK_CHECK_ENABLED: 'true',
         SOURCE_STOCK_CHECK_RUN_DAEMON: 'false',
+        SOURCE_STOCK_CHECK_INTERVAL_SECONDS: '25',
         // Tắt warm nền phối đồ (NanoAI/ảnh). Khối /pdp-outfit vẫn đọc picks đã lưu.
         OUTFIT_VISUAL_WARM: '0',
         // Cào ưu tiên trình duyệt; nguồn hàng chạy tiếp khi cào xong. Không hoãn sang tối.
@@ -108,6 +109,8 @@ module.exports = {
       env: {
         SOURCE_STOCK_CHECK_ENABLED: 'true',
         SOURCE_STOCK_CHECK_RUN_DAEMON: 'true',
+        SOURCE_STOCK_CHECK_INTERVAL_SECONDS: '25',
+        SOURCE_STOCK_CHECK_INTERVAL_JITTER_SECONDS: '5',
         // Pool nhỏ: scrape xong mới giữ connection. Không ăn pool 35 của API.
         DATABASE_POOL_SIZE: '2',
         DATABASE_MAX_OVERFLOW: '1',
