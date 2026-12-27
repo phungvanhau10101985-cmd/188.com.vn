@@ -8,6 +8,7 @@ import {
   type ExternalOrderCreateInput,
 } from '@/lib/admin-api';
 import { resolveDisplayImageUrl } from '@/lib/cdn-url';
+import { isChinaSourceUrl } from '@/lib/purchase-quick-codes';
 
 type ItemRow = {
   key: number;
@@ -23,6 +24,7 @@ type ItemRow = {
   quantity: string;
   unit_price: string;
   source_site: '' | '188' | 'gudo';
+  lookupFulfillmentSource: '' | 'china' | 'vietnam';
   lookedUpBase: string;
   lookup: 'idle' | 'loading' | 'found' | 'inferred_1688' | 'inferred_taobao' | 'none';
   lookupNote: string;
@@ -50,6 +52,7 @@ function emptyRow(): ItemRow {
     quantity: '1',
     unit_price: '',
     source_site: '',
+    lookupFulfillmentSource: '',
     lookedUpBase: '',
     lookup: 'idle',
     lookupNote: '',
@@ -139,6 +142,7 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
   const [items, setItems] = useState<ItemRow[]>([emptyRow()]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [vnChinaSubmitGuard, setVnChinaSubmitGuard] = useState(false);
   const lookupSeqRef = useRef<Record<number, number>>({});
   const debounceTimersRef = useRef<Record<number, number>>({});
 
@@ -175,8 +179,33 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
   const codNum = codOverride !== null ? parseMoney(codOverride) : autoCod;
   const effectiveTotal = codOverride !== null ? paidNum + codNum : autoTotal;
 
-  const updateItem = (key: number, patch: Partial<ItemRow>) =>
+  const hasChinaIndicators = useMemo(
+    () =>
+      items.some(
+        (it) =>
+          isChinaSourceUrl(it.source_url) ||
+          it.source_site === 'gudo' ||
+          it.lookup === 'inferred_1688' ||
+          it.lookup === 'inferred_taobao' ||
+          it.lookupFulfillmentSource === 'china' ||
+          Boolean(it.shop_name_chinese.trim()),
+      ),
+    [items],
+  );
+
+  const hasLookupVietnamOnly = useMemo(() => {
+    const active = items.filter((it) => it.sku.trim() || it.product_name.trim() || it.source_url.trim());
+    return (
+      active.length > 0 &&
+      !hasChinaIndicators &&
+      active.every((it) => it.lookupFulfillmentSource === 'vietnam')
+    );
+  }, [items, hasChinaIndicators]);
+
+  const updateItem = (key: number, patch: Partial<ItemRow>) => {
+    setVnChinaSubmitGuard(false);
     setItems((rows) => rows.map((r) => (r.key === key ? { ...r, ...patch } : r)));
+  };
 
   const handleUnitOrQtyChange = (key: number, patch: Partial<ItemRow>) => {
     setCodOverride(null);
@@ -241,6 +270,12 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
               ...r,
               lookup: 'found',
               source_site: site,
+              lookupFulfillmentSource:
+                p.fulfillment_source === 'vietnam'
+                  ? 'vietnam'
+                  : p.fulfillment_source === 'china' || site === 'gudo'
+                    ? 'china'
+                    : '',
               lookedUpBase: base,
               lookupNote: site === 'gudo' ? 'Gudo.vn' : '188.com.vn',
               product_name: p.name || '',
@@ -267,6 +302,7 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
               ...r,
               lookup: 'inferred_1688',
               source_site: '',
+              lookupFulfillmentSource: 'china',
               lookedUpBase: base,
               lookupNote: `1688 #${hint.itemId}`,
               product_name: '',
@@ -290,6 +326,7 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
               ...r,
               lookup: 'inferred_taobao',
               source_site: '',
+              lookupFulfillmentSource: 'china',
               lookedUpBase: base,
               lookupNote: `Taobao #${hint.itemId}`,
               product_name: '',
@@ -311,6 +348,7 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
                 ...r,
                 lookup: 'none',
                 source_site: '',
+                lookupFulfillmentSource: '',
                 lookedUpBase: base,
                 lookupNote: 'Nhập tay',
                 image: '',
@@ -328,6 +366,7 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
                   ...r,
                   lookup: 'inferred_1688',
                   source_site: '',
+                  lookupFulfillmentSource: 'china',
                   lookedUpBase: base,
                   lookupNote: `1688 #${hint.itemId}`,
                   source_url: hint.inferredUrl || '',
@@ -344,6 +383,7 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
                   ...r,
                   lookup: 'inferred_taobao',
                   source_site: '',
+                  lookupFulfillmentSource: 'china',
                   lookedUpBase: base,
                   lookupNote: `Taobao #${hint.itemId}`,
                   source_url: hint.inferredUrl || '',
@@ -360,6 +400,7 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
                   ...r,
                   lookup: 'none',
                   source_site: '',
+                  lookupFulfillmentSource: '',
                   lookedUpBase: base,
                   lookupNote: 'Nhập tay',
                 }
@@ -403,6 +444,7 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
               size: nextHint.inferredSize || '',
               unit_price: '',
               source_site: '',
+              lookupFulfillmentSource: '',
               lookedUpBase: '',
               lookup: 'idle',
               lookupNote: '',
@@ -464,6 +506,7 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
     lookupSeqRef.current = {};
     setItems([emptyRow()]);
     setError(null);
+    setVnChinaSubmitGuard(false);
   };
 
   useEffect(() => {
@@ -475,8 +518,7 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
     return () => window.removeEventListener('keydown', onKey);
   }, [open, saving, onClose]);
 
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const doCreateOrder = async (overrideSource?: 'china' | 'vietnam') => {
     setError(null);
     const cleanItems = items.filter(
       (it) => it.sku.trim() || it.product_name.trim() || it.source_url.trim(),
@@ -501,6 +543,13 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
       return;
     }
 
+    const effectiveSource = overrideSource ?? source;
+    if (!overrideSource && effectiveSource === 'vietnam' && hasChinaIndicators) {
+      setVnChinaSubmitGuard(true);
+      return;
+    }
+    setVnChinaSubmitGuard(false);
+
     const noteParts = [
       originDetail.trim() ? `Nguồn đơn: ${originDetail.trim()}` : '',
       adminNote.trim(),
@@ -512,7 +561,7 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
       customer_phone: phone.trim(),
       customer_address: address.trim(),
       customer_note: customerNote.trim() || undefined,
-      fulfillment_source: source,
+      fulfillment_source: effectiveSource,
       shipping_fee: shipNum,
       paid_amount: paidNum,
       admin_note: noteParts.join('\n') || undefined,
@@ -543,6 +592,11 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
     } finally {
       setSaving(false);
     }
+  };
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await doCreateOrder();
   };
 
   if (!open) return null;
@@ -628,11 +682,16 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
                   <button
                     key={k}
                     type="button"
-                    onClick={() => setSource(k)}
+                    onClick={() => {
+                      setSource(k);
+                      setVnChinaSubmitGuard(false);
+                    }}
                     aria-pressed={source === k}
                     className={`rounded-md border px-2.5 py-1 text-xs font-medium ${
                       source === k
-                        ? 'border-[#ea580c] bg-orange-50 text-[#c2410c]'
+                        ? k === 'china'
+                          ? 'border-[#ea580c] bg-orange-50 text-[#c2410c]'
+                          : 'border-emerald-600 bg-emerald-50 text-emerald-800'
                         : 'border-gray-300 bg-white text-gray-700 hover:bg-gray-50'
                     }`}
                   >
@@ -641,6 +700,41 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
                 ))}
               </div>
             </div>
+
+            {source === 'vietnam' && hasChinaIndicators ? (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-950">
+                <span>
+                  Có sản phẩm đặt từ TQ (1688 / Taobao / Gudo / có Shop TQ) nhưng bạn đang chọn{' '}
+                  <strong>Kho VN</strong> — đơn Kho VN sẽ không hiện ở mục «Đã đặt» và không bấm được «Đã đặt».
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSource('china');
+                    setVnChinaSubmitGuard(false);
+                  }}
+                  className="shrink-0 rounded-md bg-[#ea580c] px-2.5 py-1 font-semibold text-white hover:bg-[#c2410c]"
+                >
+                  Đổi về Đặt TQ
+                </button>
+              </div>
+            ) : null}
+
+            {source === 'china' && hasLookupVietnamOnly ? (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-900">
+                <span>Sản phẩm vừa tra đang là hàng có sẵn tại Kho VN.</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSource('vietnam');
+                    setVnChinaSubmitGuard(false);
+                  }}
+                  className="shrink-0 rounded-md border border-emerald-400 bg-white px-2 py-0.5 font-semibold text-emerald-800 hover:bg-emerald-100"
+                >
+                  Chuyển sang Kho VN
+                </button>
+              </div>
+            ) : null}
 
             <div className="mt-2 grid gap-2 sm:grid-cols-12">
               <label className="block sm:col-span-3">
@@ -877,6 +971,38 @@ export default function ExternalOrderModal({ open, onClose, onCreated }: Props) 
 
         {/* Footer Thanh toán & Tạo đơn luôn hiển thị rõ không cần cuộn */}
         <div className="shrink-0 border-t border-amber-200 bg-amber-50/80 px-4 py-2.5">
+          {vnChinaSubmitGuard && source === 'vietnam' && hasChinaIndicators ? (
+            <div
+              role="alert"
+              className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400 bg-white px-3 py-2 text-xs text-amber-950 shadow-sm"
+            >
+              <span>
+                <strong>Xác nhận nguồn kho:</strong> Đơn có sản phẩm link TQ / Gudo nhưng đang chọn{' '}
+                <strong>Kho VN</strong> (sẽ không bấm được «Đã đặt»). Bạn muốn đổi về <strong>Đặt TQ</strong> luôn không?
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => {
+                    setSource('china');
+                    void doCreateOrder('china');
+                  }}
+                  className="rounded-md bg-[#ea580c] px-2.5 py-1 font-semibold text-white hover:bg-[#c2410c] disabled:opacity-60"
+                >
+                  Đổi về Đặt TQ &amp; Tạo đơn
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void doCreateOrder('vietnam')}
+                  className="rounded-md border border-gray-300 bg-white px-2.5 py-1 font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-60"
+                >
+                  Vẫn tạo Kho VN
+                </button>
+              </div>
+            </div>
+          ) : null}
           <div className="grid items-end gap-2 sm:grid-cols-12">
             <label className="block sm:col-span-2">
               <span className={labelCls}>Đã cọc</span>

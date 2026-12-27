@@ -498,6 +498,42 @@ def _recalculate_order_totals_for_active_items(order: Order) -> None:
     order.remaining_amount = new_remaining
 
 
+def _assert_items_allow_china_purchase_flow(
+    items: Sequence[OrderItem],
+    *,
+    wants_purchased: bool,
+    wants_tq_order: bool,
+    wants_tq_tracking: bool,
+    wants_received: bool,
+) -> None:
+    """Đơn Kho VN không đi luồng mua hàng TQ — phải đổi nguồn đơn sang Đặt TQ trước."""
+    if not (wants_purchased or wants_tq_order or wants_tq_tracking or wants_received):
+        return
+    actions: List[str] = []
+    if wants_tq_order:
+        actions.append("mã đơn TQ")
+    elif wants_purchased:
+        actions.append("«Đã đặt»")
+    if wants_tq_tracking:
+        actions.append("mã VC TQ")
+    if wants_received:
+        actions.append("«Về kho»")
+    action_label = " / ".join(actions) or "«Đã đặt»"
+    for it in items:
+        order = it.order
+        src = (
+            (getattr(order, "fulfillment_source", None) if order is not None else None)
+            or getattr(it, "fulfillment_source", None)
+            or "vietnam"
+        ).strip().lower()
+        if src != "china":
+            code = (getattr(order, "order_code", None) if order is not None else None) or f"#{it.order_id}"
+            raise PurchaseFlowError(
+                f"Đơn {code} đang ở nguồn «Kho VN» nên không thể cập nhật {action_label} — "
+                "hãy sửa nguồn kho đơn sang «Đặt TQ» trước."
+            )
+
+
 def update_items(
     db: Session,
     item_ids: Sequence[int],
@@ -514,11 +550,23 @@ def update_items(
     ids = sorted({int(i) for i in item_ids or []})
     if not ids:
         raise PurchaseFlowError("Chưa chọn dòng hàng nào")
-    items = db.query(OrderItem).filter(OrderItem.id.in_(ids)).all()
+    items = (
+        db.query(OrderItem)
+        .options(selectinload(OrderItem.order))
+        .filter(OrderItem.id.in_(ids))
+        .all()
+    )
     if len(items) != len(ids):
         raise PurchaseFlowError("Có dòng hàng không tồn tại")
     if purchase_status is not None and purchase_status not in ITEM_PURCHASE_STATUSES:
         raise PurchaseFlowError("Trạng thái dòng hàng không hợp lệ")
+    _assert_items_allow_china_purchase_flow(
+        items,
+        wants_purchased=purchased is True,
+        wants_tq_order=tq_order_no is not None and bool(normalize_code(tq_order_no)),
+        wants_tq_tracking=tq_tracking_no is not None and bool(normalize_code(tq_tracking_no)),
+        wants_received=received is True,
+    )
     now = _now()
     recalc_order_ids = set()
     packing_sync_order_ids = set()

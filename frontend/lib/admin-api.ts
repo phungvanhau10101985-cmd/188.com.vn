@@ -626,6 +626,7 @@ export interface AdminOrderEditInput {
   customer_email?: string;
   customer_address?: string;
   customer_note?: string;
+  fulfillment_source?: 'china' | 'vietnam';
   shipping_fee?: number;
   discount_amount?: number;
   deposit_amount?: number;
@@ -660,6 +661,7 @@ export interface AdminOrderSnapshot {
   customer_email?: string | null;
   customer_address?: string | null;
   customer_note?: string | null;
+  fulfillment_source?: string | null;
   subtotal?: number;
   shipping_fee?: number;
   discount_amount?: number;
@@ -816,6 +818,7 @@ export interface ExternalProductLookup {
   short_ems_name?: string | null;
   weight_grams?: number | null;
   source_site?: '188' | 'gudo' | string;
+  fulfillment_source?: 'china' | 'vietnam' | string | null;
 }
 
 export interface AdminOrderListPagination {

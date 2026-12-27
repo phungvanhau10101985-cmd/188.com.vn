@@ -454,6 +454,7 @@ export default function UnshippedReceivablePage() {
   const [customDateTo, setCustomDateTo] = useState<string>('');
   const [scanOpen, setScanOpen] = useState(false);
   const [detailOrder, setDetailOrder] = useState<AdminOrder | null>(null);
+  const [detailInitialEdit, setDetailInitialEdit] = useState(false);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
   const [selectedStages, setSelectedStages] = useState<PurchaseStage[]>(['all_orders']);
   const [stageCounts, setStageCounts] = useState<Record<PurchaseStage | 'awaiting_ship', number> | null>(null);
@@ -771,6 +772,7 @@ export default function UnshippedReceivablePage() {
 
   const openOrderByCode = async (code: string) => {
     try {
+      setDetailInitialEdit(false);
       setDetailOrder(await adminOrderAPI.lookupOrderByCode(code));
     } catch (err: unknown) {
       notify('err', err instanceof Error ? err.message : `Không mở được đơn ${code}`);
@@ -2141,7 +2143,14 @@ export default function UnshippedReceivablePage() {
               onToggleOrderSelect={handleToggleOrderSelect}
               onToggleSelectAll={handleToggleSelectAll}
               onTagsChanged={refreshTags}
-              onOpenOrder={(order) => setDetailOrder(order)}
+              onOpenOrder={(order) => {
+                setDetailInitialEdit(false);
+                setDetailOrder(order);
+              }}
+              onOpenOrderEdit={(order) => {
+                setDetailInitialEdit(true);
+                setDetailOrder(order);
+              }}
               onChanged={(next) => {
                 setOrders((prev) =>
                   prev.map((row) =>
@@ -2196,12 +2205,20 @@ export default function UnshippedReceivablePage() {
       {detailOrder ? (
         <AdminOrderDetailModal
           order={detailOrder}
-          onClose={() => setDetailOrder(null)}
+          initialEdit={detailInitialEdit}
+          onClose={() => {
+            setDetailOrder(null);
+            setDetailInitialEdit(false);
+          }}
           onOrderChange={(next) => {
             setDetailOrder(next);
             setOrders((prev) => prev.map((row) => (row.id === next.id ? { ...row, ...next } : row)));
           }}
-          onRefresh={() => void load()}
+          onRefresh={() => {
+            void load();
+            refreshCounts();
+            refreshTags();
+          }}
           notify={notify}
         />
       ) : null}

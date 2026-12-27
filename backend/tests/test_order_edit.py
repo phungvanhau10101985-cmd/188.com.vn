@@ -323,3 +323,94 @@ def test_http_edit_and_revisions(monkeypatch):
     r = call("GET", "/orders/admin/999999/revisions")
     assert r.status_code == 404
     AdminOrderResponse.model_validate(db.get(Order, order.id))
+
+
+def test_edit_fulfillment_source_vietnam_to_china_and_guards(db):
+    from datetime import datetime, timezone
+    from app.services import purchase_flow as pf
+
+    # Đơn Zalo tạo nhầm thành Kho VN dù có link 1688
+    order = _external_order(db, fulfillment_source="vietnam")
+    item = order.items[0]
+    assert order.fulfillment_source == "vietnam"
+    assert item.fulfillment_source == "vietnam"
+
+    # Đang ở Kho VN -> không bấm Đã đặt được
+    with pytest.raises(pf.PurchaseFlowError, match="Kho VN"):
+        pf.update_items(db, [item.id], purchased=True)
+
+    # Giả lập có giữ chỗ kho VN trên 1 SP kho để kiểm tra tự nhả tồn khi đổi sang Đặt TQ
+    p = Product(product_id="188-VN1", code="VN1", name="SP kho", price=500000, available=5, warehouse_reserved=1)
+    db.add(p)
+    db.flush()
+    item.product_id = p.id
+    item.is_warehouse_item = True
+    item.warehouse_stock_reserved_at = datetime.now(timezone.utc)
+    db.commit()
+
+    # Đổi sang Đặt TQ qua edit_order
+    edited, rev = svc.edit_order(
+        db,
+        order.id,
+        {"fulfillment_source": "china", "reason": "Tạo nhầm Kho VN"},
+        admin_id=None,
+        admin_name="Hậu",
+    )
+    db.commit()
+    db.refresh(edited)
+    db.refresh(p)
+
+    assert edited.fulfillment_source == "china"
+    assert edited.items[0].fulfillment_source == "china"
+    assert edited.items[0].is_warehouse_item is False
+    assert edited.items[0].warehouse_stock_reserved_at is None
+    assert p.warehouse_reserved == 0
+    assert any(
+        c["scope"] == "order" and c.get("field") == "fulfillment_source" and c["old"] == "vietnam" and c["new"] == "china"
+        for c in rev.changes
+    )
+    ev_keys = [
+        e.step_key
+        for e in db.query(OrderShipmentEvent)
+        .filter(OrderShipmentEvent.order_id == edited.id)
+        .order_by(OrderShipmentEvent.sort_order.asc())
+        .all()
+    ]
+    assert "tq_preparing" in ev_keys and "vn_picking" not in ev_keys
+
+    # Sau khi đổi sang Đặt TQ -> bấm Đã đặt thành công và xuất hiện trong tab Đã đặt
+    pf.update_items(db, [edited.items[0].id], purchased=True)
+    db.commit()
+    assert [o.order_code for o in db.query(Order).filter(pf.purchase_stage_clause("purchased"))] == [edited.order_code]
+
+    # Đã bấm Đã đặt rồi -> không cho đổi ngược sang Kho VN
+    with pytest.raises(svc.OrderEditError, match="dữ liệu đặt hàng TQ"):
+        svc.edit_order(db, edited.id, {"fulfillment_source": "vietnam"}, admin_id=None, admin_name="Hậu")
+    db.rollback()
+
+    # Xoá Đã đặt -> cho phép đổi ngược sang Kho VN, lịch trình về lại vn_picking
+    pf.update_items(db, [edited.items[0].id], purchased=False)
+    db.commit()
+    edited2, rev2 = svc.edit_order(
+        db, edited.id, {"fulfillment_source": "vietnam"}, admin_id=None, admin_name="Hậu"
+    )
+    db.commit()
+    assert edited2.fulfillment_source == "vietnam"
+    assert edited2.items[0].fulfillment_source == "vietnam"
+    assert rev2.revision_no == 2
+    ev_keys_vn = [
+        e.step_key
+        for e in db.query(OrderShipmentEvent)
+        .filter(OrderShipmentEvent.order_id == edited2.id)
+        .order_by(OrderShipmentEvent.sort_order.asc())
+        .all()
+    ]
+    assert "vn_picking" in ev_keys_vn and "tq_preparing" not in ev_keys_vn
+
+    # Đơn đã gửi -> khoá đổi nguồn kho
+    edited2.status = OrderStatus.SHIPPING
+    db.commit()
+    with pytest.raises(svc.OrderEditError, match="không thể đổi nguồn kho"):
+        svc.edit_order(db, edited2.id, {"fulfillment_source": "china"}, admin_id=None, admin_name="Hậu")
+    db.rollback()
+

@@ -8,6 +8,7 @@ import { adminOrderAPI, type AdminOrder, type AdminOrderRevision } from '@/lib/a
 import { cdnUrl, normalizeRemoteImageUrlForDisplay } from '@/lib/cdn-url';
 import { partialDepositAmount } from '@/lib/order-deposit';
 import { productPathSlugFromApi } from '@/lib/product-path-slug';
+import { isOrderShipped, isVietnamOrder, orderHasChinaSignals } from '@/lib/purchase-quick-codes';
 
 const STATUS_TEXTS: Record<string, string> = {
   pending: 'Chờ xác nhận',
@@ -35,6 +36,7 @@ type Notify = (type: 'ok' | 'err', msg: string) => void;
 
 type AdminOrderDetailModalProps = {
   order: AdminOrder;
+  initialEdit?: boolean;
   onClose: () => void;
   onOrderChange: (order: AdminOrder) => void;
   onRefresh: () => void;
@@ -146,6 +148,7 @@ function mergeOrder(current: AdminOrder, updated: AdminOrder): AdminOrder {
 
 export default function AdminOrderDetailModal({
   order,
+  initialEdit = false,
   onClose,
   onOrderChange,
   onRefresh,
@@ -162,7 +165,8 @@ export default function AdminOrderDetailModal({
   const [markOutForConfirmBusy, setMarkOutForConfirmBusy] = useState(false);
   const [overrideReason, setOverrideReason] = useState('');
   const [overrideBusy, setOverrideBusy] = useState(false);
-  const [editing, setEditing] = useState(false);
+  const [sourceSwitchBusy, setSourceSwitchBusy] = useState(false);
+  const [editing, setEditing] = useState(Boolean(initialEdit));
   const [revisions, setRevisions] = useState<AdminOrderRevision[]>([]);
   const [revisionsLoading, setRevisionsLoading] = useState(false);
 
@@ -178,9 +182,9 @@ export default function AdminOrderDetailModal({
   }, []);
 
   useEffect(() => {
-    setEditing(false);
+    setEditing(Boolean(initialEdit));
     void loadRevisions(order.id);
-  }, [order.id, loadRevisions]);
+  }, [order.id, initialEdit, loadRevisions]);
 
   const loadShipmentTimeline = useCallback(async (orderId: number) => {
     setShipmentLoading(true);
@@ -208,10 +212,30 @@ export default function AdminOrderDetailModal({
   }, [onClose, editing]);
 
   const handleEditSaved = (updated: AdminOrder) => {
-    applyUpdated(updated);
+    const next = applyUpdated(updated);
     setEditing(false);
     void loadRevisions(order.id);
+    void loadShipmentTimeline(next.id);
     onRefresh();
+  };
+
+  const handleQuickSwitchToChina = async () => {
+    setSourceSwitchBusy(true);
+    try {
+      const updated = await adminOrderAPI.editOrder(order.id, {
+        fulfillment_source: 'china',
+        reason: 'Chuyển nguồn kho từ Kho VN sang Đặt TQ',
+      });
+      const next = applyUpdated(updated);
+      notify('ok', `Đã chuyển đơn ${order.order_code} sang «Đặt TQ»`);
+      void loadRevisions(order.id);
+      void loadShipmentTimeline(next.id);
+      onRefresh();
+    } catch (err: unknown) {
+      notify('err', err instanceof Error ? err.message : 'Không đổi được nguồn kho');
+    } finally {
+      setSourceSwitchBusy(false);
+    }
   };
 
   const applyUpdated = (updated: AdminOrder) => {
@@ -415,10 +439,40 @@ export default function AdminOrderDetailModal({
             />
           ) : (
           <>
+          {isVietnamOrder(order) &&
+          !isOrderShipped(order) &&
+          order.status !== 'cancelled' &&
+          order.status !== 'returned' &&
+          orderHasChinaSignals(order) ? (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+              <span>
+                Đơn đang ở nguồn <strong>Kho VN</strong> nhưng có sản phẩm link TQ (1688/Taobao) hoặc Shop TQ — đơn sẽ không hiện ở mục «Đã đặt» và không bấm được «Đã đặt».
+              </span>
+              <button
+                type="button"
+                disabled={sourceSwitchBusy}
+                onClick={() => void handleQuickSwitchToChina()}
+                className="shrink-0 rounded-md bg-[#ea580c] px-3 py-1.5 font-semibold text-white hover:bg-[#c2410c] disabled:opacity-50"
+              >
+                {sourceSwitchBusy ? 'Đang chuyển…' : 'Chuyển sang Đặt TQ'}
+              </button>
+            </div>
+          ) : null}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
             <div>
               <p className="text-gray-500 text-sm">Mã đơn (hiển thị khách)</p>
-              <p className="font-semibold text-lg tracking-wide">{order.order_code}</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="font-semibold text-lg tracking-wide">{order.order_code}</p>
+                <span
+                  className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-semibold ${
+                    order.fulfillment_source === 'china'
+                      ? 'border-red-200 bg-red-50 text-red-700'
+                      : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                  }`}
+                >
+                  {order.fulfillment_source === 'china' ? 'Đặt TQ' : 'Kho VN'}
+                </span>
+              </div>
               <p className="text-xs text-gray-500 mt-1">ID đơn nội bộ: #{order.id}</p>
               <label className="mt-3 flex cursor-pointer items-center gap-2 text-sm text-gray-800">
                 <input

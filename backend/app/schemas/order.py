@@ -450,6 +450,7 @@ class ExternalProductLookupOut(BaseModel):
     short_ems_name: Optional[str] = None
     weight_grams: Optional[int] = None
     source_site: str = "188"
+    fulfillment_source: Optional[str] = None
 
 
 class AdminOrderEditItemIn(BaseModel):
@@ -473,6 +474,7 @@ class AdminOrderEditIn(BaseModel):
     customer_email: Optional[str] = Field(None, max_length=255)
     customer_address: Optional[str] = Field(None, max_length=2000)
     customer_note: Optional[str] = Field(None, max_length=5000)
+    fulfillment_source: Optional[str] = Field(None, pattern="^(china|vietnam)$")
     shipping_fee: Optional[Decimal] = Field(None, ge=0)
     discount_amount: Optional[Decimal] = Field(None, ge=0)
     deposit_amount: Optional[Decimal] = Field(None, ge=0)

@@ -569,4 +569,35 @@ def test_partial_purchased_multi_item_order_appears_in_purchased_and_need_purcha
     assert ws.cell(row=2, column=18).value == "Đã đặt"
 
 
+def test_vietnam_order_blocks_china_purchase_actions(db):
+    """Đơn Kho VN không bấm «Đã đặt» / nhập mã đơn TQ / mã VC TQ / về kho được; vẫn sửa SKU, hết hàng, đóng gói được."""
+    vn = _order(db, "DH900", n_items=2, source="vietnam")
+    db.commit()
+    i1, i2 = vn.items
+
+    with pytest.raises(pf.PurchaseFlowError, match="Kho VN"):
+        pf.update_items(db, [i1.id], purchased=True)
+    with pytest.raises(pf.PurchaseFlowError, match="Kho VN"):
+        pf.update_items(db, [i1.id], tq_order_no="1688123456")
+    with pytest.raises(pf.PurchaseFlowError, match="Kho VN"):
+        pf.update_items(db, [i1.id], tq_tracking_no="YT998877")
+    with pytest.raises(pf.PurchaseFlowError, match="Kho VN"):
+        pf.update_items(db, [i1.id], received=True)
+
+    # Thao tác không thuộc luồng mua TQ vẫn bình thường
+    pf.update_items(db, [i1.id], product_sku="VN001/M")
+    pf.update_items(db, [i2.id], purchase_status="out_of_stock")
+    pf.update_items(db, [i1.id], packing=True)
+    db.commit()
+    db.refresh(i1)
+    db.refresh(i2)
+    assert i1.product_sku_snapshot == "VN001/M"
+    assert i1.purchased_at is None
+    assert i1.packing_at is not None
+    assert i2.purchase_status == "out_of_stock"
+    assert _codes(db, "purchased") == []
+    assert _codes(db, "out_of_stock") == ["DH900"]
+
+
+
 

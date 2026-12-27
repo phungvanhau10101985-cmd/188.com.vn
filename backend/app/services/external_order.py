@@ -136,23 +136,33 @@ def _parse_weight_grams(raw: Any) -> Optional[int]:
 
 
 def product_lookup_payload(p: Product) -> Dict[str, Any]:
+    from app.services.fulfillment_routing import FULFILLMENT_VIETNAM, fulfillment_source_from_url
+    from app.services.warehouse_clearance import is_warehouse_cart_product
+
     short_ems = None
     for attr in ("sub_subcategory", "subcategory", "category"):
         v = (getattr(p, attr, None) or "").strip()
         if v:
             short_ems = v[:200]
             break
+    source_url = (p.link_default or "").strip() or None
+    source = (
+        FULFILLMENT_VIETNAM
+        if is_warehouse_cart_product(p)
+        else fulfillment_source_from_url(source_url)
+    )
     return {
         "product_id": p.id,
         "code": (p.code or "").strip(),
         "name": (p.name or "").strip(),
         "price": float(p.price or 0),
         "image": (p.main_image or "").strip() or None,
-        "source_url": (p.link_default or "").strip() or None,
+        "source_url": source_url,
         "shop_name_chinese": (p.shop_name_chinese or "").strip() or None,
         "short_ems_name": short_ems,
         "weight_grams": _parse_weight_grams(getattr(p, "weight", None)),
         "source_site": "188",
+        "fulfillment_source": source,
     }
 
 
@@ -281,6 +291,7 @@ def lookup_gudo_product_for_sku(
                 "short_ems_name": short_ems[:200] if short_ems else None,
                 "weight_grams": _parse_weight_grams(matched.get("weight")),
                 "source_site": "gudo",
+                "fulfillment_source": "china",
             }
 
     if use_cache:

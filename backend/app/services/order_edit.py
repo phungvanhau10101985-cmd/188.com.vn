@@ -34,6 +34,7 @@ ORDER_FIELD_LABELS: Dict[str, str] = {
     "customer_email": "Email",
     "customer_address": "Địa chỉ nhận hàng",
     "customer_note": "Ghi chú của khách",
+    "fulfillment_source": "Nguồn kho",
     "subtotal": "Tiền hàng",
     "shipping_fee": "Phí ship",
     "discount_amount": "Giảm giá",
@@ -135,6 +136,7 @@ def build_order_snapshot(order: Order) -> Dict[str, Any]:
         "customer_email": order.customer_email,
         "customer_address": order.customer_address,
         "customer_note": order.customer_note,
+        "fulfillment_source": (order.fulfillment_source or "vietnam").strip().lower(),
         "subtotal": _num(order.subtotal),
         "shipping_fee": _num(order.shipping_fee),
         "discount_amount": _num(order.discount_amount),
@@ -490,6 +492,84 @@ def _load_order(db: Session, order_id: int) -> Optional[Order]:
     )
 
 
+_LOCKED_SOURCE_STATUSES = {
+    OrderStatus.SHIPPING.value,
+    OrderStatus.DELIVERED.value,
+    OrderStatus.COMPLETED.value,
+    OrderStatus.CANCELLED.value,
+    OrderStatus.RETURNED.value,
+}
+
+
+def _order_is_locked_for_source_change(db: Session, order: Order) -> bool:
+    st = _enum_val(order.status) or ""
+    if st in _LOCKED_SOURCE_STATUSES:
+        return True
+    if order.shipped_at is not None or bool((order.tracking_number or "").strip()):
+        return True
+    from app.models.order_shipment import EmsShippingRecord
+
+    has_ems = (
+        db.query(EmsShippingRecord.id)
+        .filter(
+            EmsShippingRecord.order_id == order.id,
+            func.length(func.trim(func.coalesce(EmsShippingRecord.ems_tracking_code, ""))) > 0,
+        )
+        .first()
+    )
+    return has_ems is not None
+
+
+def _item_has_china_purchase_data(item: OrderItem) -> bool:
+    return bool(
+        item.purchased_at is not None
+        or (item.tq_order_no or "").strip()
+        or (item.tq_tracking_no or "").strip()
+        or item.received_at is not None
+    )
+
+
+def _apply_fulfillment_source(db: Session, order: Order, raw_source: Any) -> Tuple[bool, bool]:
+    """Đổi nguồn kho (china ↔ vietnam) cho đơn và toàn bộ dòng SP. Trả (changed, need_reserve)."""
+    new_source = str(raw_source or "").strip().lower()
+    if new_source not in ("china", "vietnam"):
+        raise OrderEditError("Nguồn kho phải là «Đặt TQ» (china) hoặc «Kho VN» (vietnam)")
+    old_source = (order.fulfillment_source or "vietnam").strip().lower()
+    if new_source == old_source:
+        return False, False
+    if _order_is_locked_for_source_change(db, order):
+        raise OrderEditError("Đơn đã gửi / hoàn / huỷ — không thể đổi nguồn kho")
+
+    items = list(order.items or [])
+    if new_source == "vietnam":
+        if any(_item_has_china_purchase_data(it) for it in items):
+            raise OrderEditError(
+                "Đơn đã có dữ liệu đặt hàng TQ (Đã đặt / mã đơn TQ / mã VC / về kho) — "
+                "xoá dữ liệu đặt TQ trước khi chuyển sang Kho VN"
+            )
+        from app.services.warehouse_clearance import is_warehouse_cart_product
+
+        order.fulfillment_source = "vietnam"
+        has_tracked_warehouse_item = False
+        for it in items:
+            it.fulfillment_source = "vietnam"
+            if it.product is not None and (
+                bool(it.is_warehouse_item) or is_warehouse_cart_product(it.product)
+            ):
+                has_tracked_warehouse_item = True
+        return True, has_tracked_warehouse_item
+
+    # vietnam → china
+    if any(it.warehouse_stock_deducted_at is not None for it in items):
+        raise OrderEditError("Đơn đã trừ tồn kho Việt Nam — không thể đổi sang Đặt TQ")
+    for it in items:
+        _release_item_reservation(db, it)
+        it.fulfillment_source = "china"
+        it.is_warehouse_item = False
+    order.fulfillment_source = "china"
+    return True, False
+
+
 def edit_order(
     db: Session,
     order_id: int,
@@ -529,11 +609,19 @@ def edit_order(
     if "customer_note" in payload and payload["customer_note"] is not None:
         order.customer_note = _clean(payload["customer_note"])
 
+    # --- Nguồn kho (đổi trước khi sửa sản phẩm để SP mới kế thừa đúng nguồn) ---
+    source_changed = False
+    need_reserve = False
+    if "fulfillment_source" in payload and payload["fulfillment_source"] is not None:
+        source_changed, source_need_reserve = _apply_fulfillment_source(
+            db, order, payload["fulfillment_source"]
+        )
+        need_reserve = need_reserve or source_need_reserve
+
     # --- Sản phẩm & tiền ---
     totals_changed = False
-    need_reserve = False
     if payload.get("items") is not None:
-        need_reserve = _apply_items(db, order, list(payload["items"]))
+        need_reserve = _apply_items(db, order, list(payload["items"])) or need_reserve
         totals_changed = True
     for field in ("shipping_fee", "discount_amount"):
         if payload.get(field) is not None:
@@ -560,6 +648,11 @@ def edit_order(
             reserve_warehouse_stock_for_order(db, order)
         except WarehouseStockError as exc:
             raise OrderEditError(str(exc)) from exc
+
+    if source_changed:
+        from app.services import order_shipment_timeline as shipment_svc
+
+        shipment_svc.ensure_shipment_timeline(db, order, force=True)
 
     db.flush()
     db.refresh(order)

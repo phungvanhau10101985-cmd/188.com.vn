@@ -30,6 +30,11 @@ const PAYMENT_TEXTS: Record<string, string> = {
   refunded: 'Đã hoàn tiền',
 };
 
+const FULFILLMENT_TEXTS: Record<string, string> = {
+  china: 'Đặt TQ',
+  vietnam: 'Kho VN',
+};
+
 function formatVnd(n: unknown) {
   const x = typeof n === 'number' ? n : parseFloat(String(n ?? 0));
   return new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' }).format(Number.isFinite(x) ? x : 0);
@@ -46,6 +51,7 @@ function displayValue(field: string | undefined, value: unknown): string {
   if (value == null || value === '') return '(trống)';
   if (field && MONEY_FIELDS.has(field)) return formatVnd(value);
   if (field === 'payment_status') return PAYMENT_TEXTS[String(value)] || String(value);
+  if (field === 'fulfillment_source') return FULFILLMENT_TEXTS[String(value).toLowerCase()] || String(value);
   return String(value);
 }
 
@@ -119,6 +125,14 @@ export function OrderSnapshotView({ snapshot, title }: { snapshot: AdminOrderSna
           <p>
             <span className="text-gray-500">Email: </span>
             {snapshot.customer_email}
+          </p>
+        ) : null}
+        {snapshot.fulfillment_source ? (
+          <p>
+            <span className="text-gray-500">Nguồn kho: </span>
+            <span className="font-medium">
+              {FULFILLMENT_TEXTS[String(snapshot.fulfillment_source).toLowerCase()] || snapshot.fulfillment_source}
+            </span>
           </p>
         ) : null}
         {snapshot.customer_note ? (

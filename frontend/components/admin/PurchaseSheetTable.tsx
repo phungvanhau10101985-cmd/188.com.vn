@@ -4,7 +4,19 @@ import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from 'react
 import { adminOrderAPI, type AdminOrder, type AdminOrderItem, type PurchaseStage } from '@/lib/admin-api';
 import { resolveDisplayImageUrl } from '@/lib/cdn-url';
 import { isItemLevelDateBasis, itemMatchesDateBasis, type DateBasisFilter } from '@/lib/purchase-date-basis';
-import { getQuickCodeConflict, isOrderShipped, PACKING_TAG_KEY, PACKING_TAG_NAME } from '@/lib/purchase-quick-codes';
+import {
+  getCodeFieldConfirmPrompt,
+  getQuickCodeConfirmPrompt,
+  getQuickCodeConflict,
+  getVietnamChinaFlowStageLabel,
+  isOrderShipped,
+  isVietnamOrder,
+  orderHasChinaSignals,
+  PACKING_TAG_KEY,
+  PACKING_TAG_NAME,
+  type StatusConfirmPrompt,
+} from '@/lib/purchase-quick-codes';
+import TypedConfirmModal from '@/components/admin/TypedConfirmModal';
 import { truncateWords } from '@/lib/purchase-text-utils';
 
 export type QuickStatusCode =
@@ -16,6 +28,8 @@ type Props = {
   /** Số thứ tự dòng đầu (theo trang). */
   startIndex: number;
   onOpenOrder: (order: AdminOrder) => void;
+  /** Mở thẳng hộp thoại Sửa đơn (vd khi cần đổi nguồn Kho VN → Đặt TQ). */
+  onOpenOrderEdit?: (order: AdminOrder) => void;
   onChanged: (order: AdminOrder) => void;
   onError: (msg: string) => void;
   onCopied?: (msg: string) => void;
@@ -157,6 +171,14 @@ function getStatusBadge(
       label: 'Đã đặt',
       cls: 'border-blue-200 bg-blue-50 font-medium text-blue-800',
       numCls: 'bg-blue-600 text-white',
+    };
+  }
+  if (isVietnamOrder(order)) {
+    return {
+      code: null,
+      label: 'Kho VN',
+      cls: 'border-emerald-200 bg-emerald-50 font-medium text-emerald-800',
+      numCls: 'bg-emerald-600 text-white',
     };
   }
   return {
@@ -385,6 +407,7 @@ export default function PurchaseSheetTable({
   orders,
   startIndex,
   onOpenOrder,
+  onOpenOrderEdit,
   onChanged,
   onError,
   onCopied,
@@ -440,6 +463,48 @@ export default function PurchaseSheetTable({
     left: number;
     above: boolean;
   } | null>(null);
+  const [sourceSwitchPrompt, setSourceSwitchPrompt] = useState<{
+    order: AdminOrder;
+    action:
+      | {
+          kind: 'quick_code';
+          label: string;
+          item: AdminOrderItem | null;
+          itemPatch: {
+            purchase_status?: string;
+            purchased?: boolean;
+            received?: boolean;
+            packing?: boolean;
+            tq_tracking_no?: string;
+          } | null;
+          orderStatusTarget: string | null;
+          nextTags: string[];
+          tagsChanged: boolean;
+          packingTouched: boolean;
+          appliedLabels: string[];
+        }
+      | {
+          kind: 'field';
+          label: string;
+          item: AdminOrderItem;
+          field: 'tq_order_no' | 'tq_tracking_no';
+          value: string;
+        }
+      | {
+          kind: 'manual_switch';
+          targetSource: 'china' | 'vietnam';
+        };
+  } | null>(null);
+  const [sourceSwitchBusy, setSourceSwitchBusy] = useState(false);
+  const [typedConfirm, setTypedConfirm] = useState<{
+    prompt: StatusConfirmPrompt;
+    orderCode: string;
+    itemLabel?: string;
+    confirmButtonLabel?: string;
+    onConfirm: () => Promise<void>;
+    onCancel?: () => void;
+  } | null>(null);
+  const [typedConfirmBusy, setTypedConfirmBusy] = useState(false);
   const hideCustomerTimerRef = useRef<number | null>(null);
   const hideDetailTimerRef = useRef<number | null>(null);
   const inFlightCodeKeysRef = useRef<Set<number>>(new Set());
@@ -534,17 +599,18 @@ export default function PurchaseSheetTable({
   }, [orders]);
 
   useEffect(() => {
-    if (!hoveredSize && !hoveredDetail) return;
+    if (!hoveredSize && !hoveredDetail && !sourceSwitchPrompt) return;
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') {
         setHoveredSize(null);
         cancelHideDetail();
         setHoveredDetail(null);
+        if (!sourceSwitchBusy) setSourceSwitchPrompt(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hoveredSize, hoveredDetail]);
+  }, [hoveredSize, hoveredDetail, sourceSwitchPrompt, sourceSwitchBusy]);
 
   const editingNoteOrderId = editingNote?.order.id ?? null;
   useEffect(() => {
@@ -716,10 +782,159 @@ export default function PurchaseSheetTable({
     }
   };
 
+  const formatItemLabel = (it: AdminOrderItem | null) => {
+    if (!it) return undefined;
+    const variant = [it.selected_color_name || it.selected_color, it.selected_size]
+      .filter(Boolean)
+      .join(' · ');
+    const name = truncateWords(it.product_name, 8).display;
+    return [name, variant].filter(Boolean).join(' — ') || undefined;
+  };
+
+  const handleRunTypedConfirm = async () => {
+    if (!typedConfirm || typedConfirmBusy) return;
+    setTypedConfirmBusy(true);
+    try {
+      await typedConfirm.onConfirm();
+      setTypedConfirm(null);
+    } finally {
+      setTypedConfirmBusy(false);
+    }
+  };
+
+  const handleCancelTypedConfirm = () => {
+    if (typedConfirmBusy) return;
+    const cb = typedConfirm?.onCancel;
+    setTypedConfirm(null);
+    cb?.();
+  };
+
   const saveField = (order: AdminOrder, it: AdminOrderItem, field: Field) => {
     const val = (draft[it.id]?.[field] || '').trim();
-    if (val === (it[field] || '')) return;
+    const prev = (it[field] || '').trim();
+    if (val === prev) return;
+    if (field === 'tq_order_no' || field === 'tq_tracking_no') {
+      const codeConfirm = getCodeFieldConfirmPrompt(field, prev, val);
+      if (codeConfirm) {
+        setTypedConfirm({
+          prompt: codeConfirm,
+          orderCode: order.order_code,
+          itemLabel: formatItemLabel(it),
+          confirmButtonLabel: val ? 'Xác nhận sửa mã' : 'Xác nhận xoá mã',
+          onConfirm: async () => {
+            await save(order, [it.id], { [field]: val });
+          },
+          onCancel: () => {
+            setDraft((d) => ({
+              ...d,
+              [it.id]: { ...d[it.id], [field]: it[field] || '' },
+            }));
+          },
+        });
+        return;
+      }
+    }
+    if (
+      (field === 'tq_order_no' || field === 'tq_tracking_no') &&
+      val &&
+      isVietnamOrder(order) &&
+      !isOrderShipped(order) &&
+      order.status !== 'returned' &&
+      order.status !== 'cancelled'
+    ) {
+      setDraft((d) => ({
+        ...d,
+        [it.id]: { ...d[it.id], [field]: it[field] || '' },
+      }));
+      setSourceSwitchPrompt({
+        order,
+        action: {
+          kind: 'field',
+          label: field === 'tq_order_no' ? 'mã đơn TQ' : 'mã VC TQ',
+          item: it,
+          field,
+          value: val,
+        },
+      });
+      return;
+    }
     void save(order, [it.id], { [field]: val });
+  };
+
+  const handleConfirmSourceSwitch = async () => {
+    if (!sourceSwitchPrompt || sourceSwitchBusy) return;
+    const { order, action } = sourceSwitchPrompt;
+    const targetSource: 'china' | 'vietnam' =
+      action.kind === 'manual_switch' ? action.targetSource : 'china';
+    const reason =
+      action.kind === 'manual_switch'
+        ? `Đổi nguồn kho sang ${targetSource === 'china' ? 'Đặt TQ' : 'Kho VN'} trên bảng quản lý đơn`
+        : `Đổi nguồn kho sang Đặt TQ để cập nhật ${action.label}`;
+
+    setSourceSwitchBusy(true);
+    try {
+      let latest = await adminOrderAPI.editOrder(order.id, {
+        fulfillment_source: targetSource,
+        reason,
+      });
+      if (action.kind === 'field') {
+        const updated = await adminOrderAPI.updateItemsPurchase({
+          item_ids: [action.item.id],
+          [action.field]: action.value,
+        });
+        latest = updated.find((o) => o.id === order.id) ?? latest;
+        onChanged(latest);
+        onCopied?.(`Đã đổi ${order.order_code} sang «Đặt TQ» và lưu ${action.label}`);
+      } else if (action.kind === 'quick_code') {
+        if (action.itemPatch && action.item) {
+          let targetIds = [action.item.id];
+          if (action.itemPatch.packing === true && latest.items.length > 1) {
+            const hadOrderPackingTag = (latest.admin_tags ?? []).some(
+              (t) => t.trim().toLowerCase() === PACKING_TAG_KEY,
+            );
+            const anyItemPacking = latest.items.some((x) => Boolean(x.packing_at));
+            if (
+              hadOrderPackingTag &&
+              !anyItemPacking &&
+              latest.items[0].id !== action.item.id &&
+              !latest.items[0].purchase_status
+            ) {
+              targetIds = [latest.items[0].id, action.item.id];
+            }
+          }
+          const updated = await adminOrderAPI.updateItemsPurchase({
+            item_ids: targetIds,
+            ...action.itemPatch,
+          });
+          latest = updated.find((o) => o.id === order.id) ?? latest;
+          if (action.packingTouched) onTagsChanged();
+        }
+        if (action.orderStatusTarget && action.orderStatusTarget !== latest.status) {
+          latest = await adminOrderAPI.updateOrder(order.id, {
+            status: action.orderStatusTarget,
+            override_reason: 'Cập nhật nhanh bằng mã số trên bảng đặt hàng',
+          });
+        }
+        if (action.tagsChanged) {
+          latest = await adminOrderAPI.setOrderTags(order.id, action.nextTags);
+          onTagsChanged();
+        }
+        onChanged(latest);
+        onCopied?.(
+          `Đã đổi ${order.order_code} sang «Đặt TQ» → ${action.appliedLabels.join(', ')}`,
+        );
+      } else {
+        onChanged(latest);
+        onCopied?.(
+          `Đã đổi nguồn kho ${order.order_code} sang «${targetSource === 'china' ? 'Đặt TQ' : 'Kho VN'}»`,
+        );
+      }
+      setSourceSwitchPrompt(null);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Không đổi được nguồn kho');
+    } finally {
+      setSourceSwitchBusy(false);
+    }
   };
 
   const onCellKey = (e: KeyboardEvent<HTMLInputElement>, col: SheetCol, row: number) => {
@@ -738,47 +953,72 @@ export default function PurchaseSheetTable({
     else (e.target as HTMLInputElement).blur();
   };
 
-  const removeTag = async (order: AdminOrder, tagToRemove: string, busyKey: number) => {
-    setBusy([busyKey], true);
-    try {
-      const nextTags = (order.admin_tags ?? []).filter((t) => t !== tagToRemove);
-      const updated = await adminOrderAPI.setOrderTags(order.id, nextTags);
-      onChanged(updated);
-      onTagsChanged();
-    } catch (err) {
-      onError(err instanceof Error ? err.message : 'Không gỡ được tag');
-    } finally {
-      setBusy([busyKey], false);
-    }
+  const removeTag = (order: AdminOrder, tagToRemove: string, busyKey: number) => {
+    setTypedConfirm({
+      prompt: {
+        title: `Xác nhận gỡ tag «${tagToRemove}»`,
+        summary: `Bạn muốn gỡ bỏ tag «${tagToRemove}» đã gắn trên đơn ${order.order_code}?`,
+      },
+      orderCode: order.order_code,
+      confirmButtonLabel: 'Xác nhận gỡ tag',
+      onConfirm: async () => {
+        setBusy([busyKey], true);
+        try {
+          const nextTags = (order.admin_tags ?? []).filter((t) => t !== tagToRemove);
+          const updated = await adminOrderAPI.setOrderTags(order.id, nextTags);
+          onChanged(updated);
+          onTagsChanged();
+        } catch (err) {
+          onError(err instanceof Error ? err.message : 'Không gỡ được tag');
+        } finally {
+          setBusy([busyKey], false);
+        }
+      },
+    });
   };
 
-  const removeItemPacking = async (order: AdminOrder, it: AdminOrderItem, busyKey: number) => {
-    setBusy([busyKey], true);
-    try {
-      if (it.packing_at) {
-        const updated = await adminOrderAPI.updateItemsPurchase({
-          item_ids: [it.id],
-          packing: false,
-        });
-        const next = updated.find((o) => o.id === order.id);
-        if (next) onChanged(next);
-        onTagsChanged();
-      } else {
-        const nextTags = (order.admin_tags ?? []).filter(
-          (t) => t.trim().toLowerCase() !== PACKING_TAG_KEY,
-        );
-        const updated = await adminOrderAPI.setOrderTags(order.id, nextTags);
-        onChanged(updated);
-        onTagsChanged();
-      }
-    } catch (err) {
-      onError(err instanceof Error ? err.message : 'Không gỡ được trạng thái đang đóng hàng');
-    } finally {
-      setBusy([busyKey], false);
-    }
+  const removeItemPacking = (order: AdminOrder, it: AdminOrderItem, busyKey: number) => {
+    setTypedConfirm({
+      prompt: {
+        title: `Xác nhận gỡ trạng thái «${PACKING_TAG_NAME}»`,
+        summary: `Bạn muốn gỡ bỏ trạng thái «${PACKING_TAG_NAME}» đã đánh dấu trên sản phẩm này?`,
+        warning:
+          order.packing_seq != null
+            ? `Lưu ý: Đơn đang mang gói số ${String(order.packing_seq).padStart(2, '0')} — nếu gỡ hết sản phẩm đang đóng, số gói sẽ bị xoá.`
+            : undefined,
+      },
+      orderCode: order.order_code,
+      itemLabel: formatItemLabel(it),
+      confirmButtonLabel: 'Xác nhận gỡ',
+      onConfirm: async () => {
+        setBusy([busyKey], true);
+        try {
+          if (it.packing_at) {
+            const updated = await adminOrderAPI.updateItemsPurchase({
+              item_ids: [it.id],
+              packing: false,
+            });
+            const next = updated.find((o) => o.id === order.id);
+            if (next) onChanged(next);
+            onTagsChanged();
+          } else {
+            const nextTags = (order.admin_tags ?? []).filter(
+              (t) => t.trim().toLowerCase() !== PACKING_TAG_KEY,
+            );
+            const updated = await adminOrderAPI.setOrderTags(order.id, nextTags);
+            onChanged(updated);
+            onTagsChanged();
+          }
+        } catch (err) {
+          onError(err instanceof Error ? err.message : 'Không gỡ được trạng thái đang đóng hàng');
+        } finally {
+          setBusy([busyKey], false);
+        }
+      },
+    });
   };
 
-  const applyQuickCodes = async (order: AdminOrder, it: AdminOrderItem | null) => {
+  const applyQuickCodes = async (order: AdminOrder, it: AdminOrderItem | null, isFirstRow = false) => {
     const key = it ? it.id : -order.id;
     const raw = (codeDraft[key] || '').trim();
     if (!raw || inFlightCodeKeysRef.current.has(key)) return;
@@ -803,7 +1043,13 @@ export default function PurchaseSheetTable({
       matched.push(entry);
     }
 
-    const conflict = getQuickCodeConflict(order, it, matched, resetToUnpurchased);
+    const vnChinaStageLabel =
+      !isOrderShipped(order) && order.status !== 'returned' && order.status !== 'cancelled'
+        ? getVietnamChinaFlowStageLabel(order, matched, resetToUnpurchased)
+        : null;
+    const conflict = vnChinaStageLabel
+      ? getQuickCodeConflict({ ...order, fulfillment_source: 'china' }, it, matched, resetToUnpurchased)
+      : getQuickCodeConflict(order, it, matched, resetToUnpurchased);
     if (conflict) {
       inFlightCodeKeysRef.current.delete(key);
       onError(conflict);
@@ -891,56 +1137,110 @@ export default function PurchaseSheetTable({
       }
     }
 
-    setBusy([key], true);
-    try {
-      let latest: AdminOrder | null = null;
-      if (itemPatch && it) {
-        let targetIds = [it.id];
-        if (itemPatch.packing === true && order.items.length > 1) {
-          const hadOrderPackingTag = (order.admin_tags ?? []).some(
-            (t) => t.trim().toLowerCase() === PACKING_TAG_KEY,
-          );
-          const anyItemPacking = order.items.some((x) => Boolean(x.packing_at));
-          // Đơn cũ đang hiện [8] Đang đóng hàng ở dòng đầu (chưa có packing_at) → giữ lại dòng đầu khi đánh 8 dòng khác.
-          if (hadOrderPackingTag && !anyItemPacking && order.items[0].id !== it.id && !order.items[0].purchase_status) {
-            targetIds = [order.items[0].id, it.id];
+    if (vnChinaStageLabel) {
+      const appliedLabels = [
+        ...(resetToUnpurchased ? ['Chưa đặt'] : []),
+        ...matched.map((m) => m.label),
+      ];
+      inFlightCodeKeysRef.current.delete(key);
+      setSourceSwitchPrompt({
+        order,
+        action: {
+          kind: 'quick_code',
+          label: `«${vnChinaStageLabel}»`,
+          item: it,
+          itemPatch,
+          orderStatusTarget,
+          nextTags,
+          tagsChanged,
+          packingTouched,
+          appliedLabels,
+        },
+      });
+      return;
+    }
+
+    const executeApply = async () => {
+      inFlightCodeKeysRef.current.add(key);
+      setBusy([key], true);
+      try {
+        let latest: AdminOrder | null = null;
+        if (itemPatch && it) {
+          let targetIds = [it.id];
+          if (itemPatch.packing === true && order.items.length > 1) {
+            const hadOrderPackingTag = (order.admin_tags ?? []).some(
+              (t) => t.trim().toLowerCase() === PACKING_TAG_KEY,
+            );
+            const anyItemPacking = order.items.some((x) => Boolean(x.packing_at));
+            // Đơn cũ đang hiện [8] Đang đóng hàng ở dòng đầu (chưa có packing_at) → giữ lại dòng đầu khi đánh 8 dòng khác.
+            if (hadOrderPackingTag && !anyItemPacking && order.items[0].id !== it.id && !order.items[0].purchase_status) {
+              targetIds = [order.items[0].id, it.id];
+            }
+          }
+          const updated = await adminOrderAPI.updateItemsPurchase({ item_ids: targetIds, ...itemPatch });
+          latest = updated.find((o) => o.id === order.id) ?? latest;
+          if (packingTouched) onTagsChanged();
+        }
+        if (orderStatusTarget && orderStatusTarget !== order.status) {
+          latest = await adminOrderAPI.updateOrder(order.id, {
+            status: orderStatusTarget,
+            override_reason: 'Cập nhật nhanh bằng mã số trên bảng đặt hàng',
+          });
+        }
+        if (tagsChanged) {
+          latest = await adminOrderAPI.setOrderTags(order.id, nextTags);
+          onTagsChanged();
+        }
+        if (latest) {
+          onChanged(latest);
+          const appliedLabels = [
+            ...(resetToUnpurchased ? ['Chưa đặt'] : []),
+            ...matched.map((m) => m.label),
+          ];
+          if (appliedLabels.length > 0) {
+            const variantHint = it
+              ? [it.selected_color_name || it.selected_color, it.selected_size].filter(Boolean).join(' · ')
+              : '';
+            onCopied?.(
+              `Đã cập nhật ${order.order_code}${variantHint ? ` (${variantHint})` : ''} → ${appliedLabels.join(', ')}`,
+            );
           }
         }
-        const updated = await adminOrderAPI.updateItemsPurchase({ item_ids: targetIds, ...itemPatch });
-        latest = updated.find((o) => o.id === order.id) ?? latest;
-        if (packingTouched) onTagsChanged();
+      } catch (err) {
+        onError(err instanceof Error ? err.message : 'Không cập nhật được trạng thái');
+      } finally {
+        inFlightCodeKeysRef.current.delete(key);
+        setBusy([key], false);
       }
-      if (orderStatusTarget && orderStatusTarget !== order.status) {
-        latest = await adminOrderAPI.updateOrder(order.id, {
-          status: orderStatusTarget,
-          override_reason: 'Cập nhật nhanh bằng mã số trên bảng đặt hàng',
-        });
-      }
-      if (tagsChanged) {
-        latest = await adminOrderAPI.setOrderTags(order.id, nextTags);
-        onTagsChanged();
-      }
-      if (latest) {
-        onChanged(latest);
-        const appliedLabels = [
-          ...(resetToUnpurchased ? ['Chưa đặt'] : []),
-          ...matched.map((m) => m.label),
-        ];
-        if (appliedLabels.length > 0) {
-          const variantHint = it
-            ? [it.selected_color_name || it.selected_color, it.selected_size].filter(Boolean).join(' · ')
-            : '';
-          onCopied?.(
-            `Đã cập nhật ${order.order_code}${variantHint ? ` (${variantHint})` : ''} → ${appliedLabels.join(', ')}`,
-          );
-        }
-      }
-    } catch (err) {
-      onError(err instanceof Error ? err.message : 'Không cập nhật được trạng thái');
-    } finally {
+    };
+
+    const anyOrderItemPackingAt = order.items.some((x) => Boolean(x.packing_at));
+    const orderHasPackingTagNow = (order.admin_tags ?? []).some(
+      (t) => t.trim().toLowerCase() === PACKING_TAG_KEY,
+    );
+    const isCurrentlyPacking = Boolean(
+      it && (it.packing_at || (!anyOrderItemPackingAt && orderHasPackingTagNow && isFirstRow)),
+    );
+    const confirmPrompt = getQuickCodeConfirmPrompt(
+      order,
+      it,
+      matched,
+      resetToUnpurchased,
+      isCurrentlyPacking,
+    );
+    if (confirmPrompt) {
       inFlightCodeKeysRef.current.delete(key);
-      setBusy([key], false);
+      setTypedConfirm({
+        prompt: confirmPrompt,
+        orderCode: order.order_code,
+        itemLabel: formatItemLabel(it),
+        confirmButtonLabel: 'Xác nhận cập nhật',
+        onConfirm: executeApply,
+      });
+      return;
     }
+
+    await executeApply();
   };
 
   const handleCopyShop = async (itemId: number, shopName: string) => {
@@ -1162,6 +1462,9 @@ export default function PurchaseSheetTable({
               (order.order_channel ? channelLabel[order.order_channel] : '');
             const packingGroup = getPackingGroup(order);
             const zebra = packingGroup ? packingGroup.color.row : oi % 2 === 1 ? 'bg-gray-50/70' : 'bg-white';
+            const isVnOrder = isVietnamOrder(order);
+            const canSwitchSource =
+              !isOrderShipped(order) && order.status !== 'returned' && order.status !== 'cancelled';
             const orderCells = (
               <td
                 className={`${td} w-[5.8rem] max-w-[6.2rem] whitespace-nowrap ${packingGroup ? packingGroup.color.bar : ''}`}
@@ -1180,13 +1483,41 @@ export default function PurchaseSheetTable({
                   {order.order_code}
                 </button>
                 <div className="mt-0.5 flex flex-wrap gap-0.5">
-                  <span
-                    className={`rounded px-1 text-[10px] ${
-                      order.fulfillment_source === 'china' ? 'bg-red-50 text-red-700' : 'bg-emerald-50 text-emerald-700'
-                    }`}
-                  >
-                    {order.fulfillment_source === 'china' ? 'TQ' : 'VN'}
-                  </span>
+                  {canSwitchSource ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSourceSwitchPrompt({
+                          order,
+                          action: {
+                            kind: 'manual_switch',
+                            targetSource: isVnOrder ? 'china' : 'vietnam',
+                          },
+                        })
+                      }
+                      title={
+                        isVnOrder
+                          ? 'Nguồn: Kho VN — bấm để đổi sang Đặt TQ'
+                          : 'Nguồn: Đặt TQ — bấm để đổi sang Kho VN'
+                      }
+                      aria-label={`Đổi nguồn kho đơn ${order.order_code} (hiện tại ${isVnOrder ? 'Kho VN' : 'Đặt TQ'})`}
+                      className={`rounded px-1 text-[10px] font-medium transition-colors ${
+                        isVnOrder
+                          ? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200 hover:bg-emerald-100'
+                          : 'bg-red-50 text-red-700 hover:bg-red-100'
+                      }`}
+                    >
+                      {isVnOrder ? 'VN' : 'TQ'}
+                    </button>
+                  ) : (
+                    <span
+                      className={`rounded px-1 text-[10px] ${
+                        isVnOrder ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700'
+                      }`}
+                    >
+                      {isVnOrder ? 'VN' : 'TQ'}
+                    </span>
+                  )}
                   {channel ? (
                     <span
                       className="max-w-[4.5rem] truncate rounded bg-blue-50 px-1 text-[10px] text-blue-700"
@@ -1499,7 +1830,7 @@ export default function PurchaseSheetTable({
                         inputMode="numeric"
                         value={codeDraft[busyKey] ?? ''}
                         onChange={(e) => setCodeDraft((d) => ({ ...d, [busyKey]: e.target.value }))}
-                        onBlur={() => void applyQuickCodes(order, null)}
+                        onBlur={() => void applyQuickCodes(order, null, true)}
                         onKeyDown={(e) => onCellKey(e, 'status_code', r)}
                         data-sheet-col="status_code"
                         data-sheet-row={r}
@@ -1724,14 +2055,16 @@ export default function PurchaseSheetTable({
                           onKeyDown={(e) => onCellKey(e, 'tq_order_no', r)}
                           data-sheet-col="tq_order_no"
                           data-sheet-row={r}
-                          placeholder="Mã đơn 1688"
+                          placeholder={isVnOrder ? 'Kho VN' : 'Mã đơn 1688'}
                           disabled={busy}
                           title={
                             isTqOrderCopied
                               ? 'Đã copy mã đơn TQ'
                               : tqOrderNo
                                 ? `Bấm để copy: ${tqOrderNo}`
-                                : undefined
+                                : isVnOrder
+                                  ? 'Đơn đang ở Kho VN — nhập mã sẽ hỏi chuyển sang Đặt TQ trước'
+                                  : undefined
                           }
                           aria-label={`Mã đơn TQ — ${order.order_code} — ${it.product_name}${tqOrderNo ? ' — bấm để copy' : ''}`}
                         />
@@ -1744,7 +2077,7 @@ export default function PurchaseSheetTable({
                             />
                           ) : null}
                         </div>
-                        {siblingsToFill.length > 0 ? (
+                        {!isVnOrder && siblingsToFill.length > 0 ? (
                           <button
                             type="button"
                             className="mx-1 mb-1 text-[10px] font-medium text-[#ea580c] hover:underline"
@@ -1783,14 +2116,16 @@ export default function PurchaseSheetTable({
                           onKeyDown={(e) => onCellKey(e, 'tq_tracking_no', r)}
                           data-sheet-col="tq_tracking_no"
                           data-sheet-row={r}
-                          placeholder="YT…, SF…"
+                          placeholder={isVnOrder ? 'Kho VN' : 'YT…, SF…'}
                           disabled={busy}
                           title={
                             isTqTrackingCopied
                               ? 'Đã copy mã VC TQ'
                               : tqTrackingNo
                                 ? `Bấm để copy: ${tqTrackingNo}`
-                                : undefined
+                                : isVnOrder
+                                  ? 'Đơn đang ở Kho VN — nhập mã sẽ hỏi chuyển sang Đặt TQ trước'
+                                  : undefined
                           }
                           aria-label={`Mã vận chuyển TQ — ${order.order_code} — ${it.product_name}${tqTrackingNo ? ' — bấm để copy' : ''}`}
                         />
@@ -1821,7 +2156,7 @@ export default function PurchaseSheetTable({
                             inputMode="numeric"
                             value={codeDraft[it.id] ?? ''}
                             onChange={(e) => setCodeDraft((d) => ({ ...d, [it.id]: e.target.value }))}
-                            onBlur={() => void applyQuickCodes(order, it)}
+                            onBlur={() => void applyQuickCodes(order, it, ii === 0)}
                             onKeyDown={(e) => onCellKey(e, 'status_code', r)}
                             data-sheet-col="status_code"
                             data-sheet-row={r}
@@ -2054,6 +2389,131 @@ export default function PurchaseSheetTable({
         >
           {hoveredSize.text}
         </div>
+      ) : null}
+      {sourceSwitchPrompt ? (
+        <div
+          role="presentation"
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/45 p-3"
+          onClick={() => {
+            if (!sourceSwitchBusy) setSourceSwitchPrompt(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="source-switch-title"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-xl border border-gray-200 bg-white p-4 shadow-2xl"
+          >
+            {(() => {
+              const { order, action } = sourceSwitchPrompt;
+              const isManual = action.kind === 'manual_switch';
+              const targetIsChina = isManual ? action.targetSource === 'china' : true;
+              const hasChina = orderHasChinaSignals(order);
+              return (
+                <>
+                  <div className="flex items-start justify-between gap-2">
+                    <h3 id="source-switch-title" className="text-sm font-bold text-gray-900">
+                      {isManual
+                        ? `Đổi nguồn kho đơn ${order.order_code}`
+                        : `Đơn ${order.order_code} đang ở «Kho VN»`}
+                    </h3>
+                    <button
+                      type="button"
+                      disabled={sourceSwitchBusy}
+                      onClick={() => setSourceSwitchPrompt(null)}
+                      aria-label="Đóng"
+                      className="rounded px-1.5 text-lg leading-none text-gray-400 hover:bg-gray-100 hover:text-gray-700 disabled:opacity-40"
+                    >
+                      ×
+                    </button>
+                  </div>
+
+                  {isManual ? (
+                    <p className="mt-2 text-xs leading-relaxed text-gray-700">
+                      Chuyển đơn <strong className="font-mono">{order.order_code}</strong> từ{' '}
+                      <strong>{targetIsChina ? 'Kho VN' : 'Đặt TQ'}</strong> sang{' '}
+                      <strong>{targetIsChina ? 'Đặt TQ' : 'Kho VN'}</strong>? Lịch trình vận chuyển sẽ
+                      được đồng bộ lại và lưu vào lịch sử sửa đơn.
+                    </p>
+                  ) : (
+                    <p className="mt-2 text-xs leading-relaxed text-gray-700">
+                      Đơn đang ở nguồn <strong>Kho VN</strong> nên không thể cập nhật{' '}
+                      <strong>{action.label}</strong> (thuộc luồng đặt hàng TQ). Bạn cần đổi nguồn
+                      đơn sang <strong>Đặt TQ</strong> trước để đơn hiện đúng trong các mục đặt hàng
+                      TQ và bộ lọc ngày.
+                    </p>
+                  )}
+
+                  {targetIsChina && hasChina ? (
+                    <p className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                      Phát hiện đơn có sản phẩm link 1688/Taobao hoặc Shop TQ — chuyển sang{' '}
+                      <strong>Đặt TQ</strong> để quản lý đúng luồng.
+                    </p>
+                  ) : null}
+
+                  {!targetIsChina && hasChina ? (
+                    <p className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                      Lưu ý: Đơn này đang có sản phẩm link 1688/Taobao hoặc Shop TQ. Nếu chuyển sang{' '}
+                      <strong>Kho VN</strong>, đơn sẽ rời khỏi mục «Chưa đặt hàng» / «Đã đặt».
+                    </p>
+                  ) : null}
+
+                  <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={sourceSwitchBusy}
+                      onClick={() => setSourceSwitchPrompt(null)}
+                      className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                    >
+                      Huỷ
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sourceSwitchBusy}
+                      onClick={() => {
+                        setSourceSwitchPrompt(null);
+                        (onOpenOrderEdit ?? onOpenOrder)(order);
+                      }}
+                      className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50"
+                    >
+                      Mở Sửa đơn
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sourceSwitchBusy}
+                      onClick={() => void handleConfirmSourceSwitch()}
+                      className="rounded-lg bg-[#ea580c] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#c2410c] disabled:opacity-50"
+                    >
+                      {sourceSwitchBusy
+                        ? 'Đang xử lý…'
+                        : action.kind === 'quick_code'
+                          ? `Đổi sang Đặt TQ & cập nhật`
+                          : action.kind === 'field'
+                            ? `Đổi sang Đặt TQ & lưu`
+                            : targetIsChina
+                              ? 'Đổi sang Đặt TQ'
+                              : 'Đổi sang Kho VN'}
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      ) : null}
+      {typedConfirm ? (
+        <TypedConfirmModal
+          title={typedConfirm.prompt.title}
+          orderCode={typedConfirm.orderCode}
+          itemLabel={typedConfirm.itemLabel}
+          summary={typedConfirm.prompt.summary}
+          warning={typedConfirm.prompt.warning}
+          confirmButtonLabel={typedConfirm.confirmButtonLabel}
+          busy={typedConfirmBusy}
+          onConfirm={handleRunTypedConfirm}
+          onCancel={handleCancelTypedConfirm}
+        />
       ) : null}
     </div>
   );

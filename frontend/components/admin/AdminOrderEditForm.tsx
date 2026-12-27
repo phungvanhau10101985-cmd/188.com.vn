@@ -8,6 +8,7 @@ import {
   type AdminOrderEditItemInput,
 } from '@/lib/admin-api';
 import { partialDepositAmount } from '@/lib/order-deposit';
+import { isChinaSourceUrl } from '@/lib/purchase-quick-codes';
 
 type Notify = (type: 'ok' | 'err', msg: string) => void;
 
@@ -106,6 +107,9 @@ const inputCls =
   'mt-1 w-full rounded border border-gray-200 px-2 py-1.5 text-sm text-gray-900 focus:border-[#ea580c] focus:outline-none';
 
 export default function AdminOrderEditForm({ order, onCancel, onSaved, notify }: Props) {
+  const originalSource: 'china' | 'vietnam' =
+    (order.fulfillment_source || '').trim().toLowerCase() === 'china' ? 'china' : 'vietnam';
+  const [fulfillmentSource, setFulfillmentSource] = useState<'china' | 'vietnam'>(originalSource);
   const [customerName, setCustomerName] = useState(order.customer_name || '');
   const [customerPhone, setCustomerPhone] = useState(order.customer_phone || '');
   const [customerEmail, setCustomerEmail] = useState(order.customer_email || '');
@@ -120,6 +124,22 @@ export default function AdminOrderEditForm({ order, onCancel, onSaved, notify }:
   const [itemsDirty, setItemsDirty] = useState(false);
   const [reason, setReason] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const isSourceLocked =
+    SHIPPED_STATUSES.includes(order.status) ||
+    order.status === 'cancelled' ||
+    Boolean(order.shipped_at) ||
+    Boolean((order.tracking_number || '').trim());
+  const hasChinaPurchaseData = (order.items || []).some(
+    (it) =>
+      Boolean(it.purchased_at) ||
+      Boolean((it.tq_order_no || '').trim()) ||
+      Boolean((it.tq_tracking_no || '').trim()) ||
+      Boolean(it.received_at),
+  );
+  const hasChinaSignals = rows.some(
+    (r) => isChinaSourceUrl(r.source_url) || Boolean(r.shop_name_chinese.trim()),
+  );
 
   const originalPaid = num(order.deposit_paid);
   const wallet = num(order.wallet_amount_used);
@@ -230,6 +250,7 @@ export default function AdminOrderEditForm({ order, onCancel, onSaved, notify }:
       discount_amount: discount,
       reason: reason.trim() || undefined,
     };
+    if (fulfillmentSource !== originalSource) payload.fulfillment_source = fulfillmentSource;
     if (depositPaid !== originalPaid) payload.deposit_paid = depositPaid;
     if (depositTouched) payload.deposit_amount = depositAmount;
     if (itemsDirty) {
@@ -268,6 +289,75 @@ export default function AdminOrderEditForm({ order, onCancel, onSaved, notify }:
           Đơn đã gửi đi — sửa ở đây chỉ cập nhật dữ liệu trên hệ thống, không tự sửa vận đơn/COD bên EMS.
         </div>
       ) : null}
+
+      <section className="rounded-lg border border-gray-200 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-semibold text-gray-900">Nguồn kho xử lý</h3>
+            <p className="text-xs text-gray-500">
+              Đơn «Đặt TQ» đi luồng đặt hàng TQ (Chưa đặt / Đã đặt / mã VC TQ). Đơn «Kho VN» lấy sẵn tại kho Việt Nam, không bấm «Đã đặt».
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {(
+              [
+                ['china', 'Đặt TQ'],
+                ['vietnam', 'Kho VN'],
+              ] as const
+            ).map(([k, label]) => {
+              const disabled =
+                isSourceLocked || (k === 'vietnam' && originalSource === 'china' && hasChinaPurchaseData);
+              const active = fulfillmentSource === k;
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => setFulfillmentSource(k)}
+                  aria-pressed={active}
+                  className={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                    active
+                      ? k === 'china'
+                        ? 'border-[#ea580c] bg-orange-50 text-[#c2410c]'
+                        : 'border-emerald-600 bg-emerald-50 text-emerald-800'
+                      : 'border-gray-300 bg-white text-gray-700 hover:bg-gray-50'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        {isSourceLocked ? (
+          <p className="mt-2 text-xs text-gray-500">Đơn đã gửi / hoàn / huỷ — không thể đổi nguồn kho.</p>
+        ) : originalSource === 'china' && hasChinaPurchaseData ? (
+          <p className="mt-2 text-xs text-gray-500">
+            Đơn đã có dữ liệu đặt hàng TQ (Đã đặt / mã đơn TQ / mã VC / về kho) — cần xoá dữ liệu đặt TQ trước mới chuyển sang Kho VN được.
+          </p>
+        ) : null}
+        {fulfillmentSource === 'vietnam' && hasChinaSignals ? (
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+            <span>
+              Phát hiện sản phẩm có link TQ (1688/Taobao/Tmall) hoặc Shop TQ nhưng nguồn đang là <strong>Kho VN</strong> — đơn sẽ không hiện ở mục «Đã đặt».
+            </span>
+            {!isSourceLocked ? (
+              <button
+                type="button"
+                onClick={() => setFulfillmentSource('china')}
+                className="shrink-0 rounded-md bg-[#ea580c] px-2.5 py-1 font-semibold text-white hover:bg-[#c2410c]"
+              >
+                Chuyển sang Đặt TQ
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {fulfillmentSource !== originalSource ? (
+          <p className="mt-2 text-xs font-medium text-blue-700">
+            Khi bấm «Lưu thay đổi», nguồn đơn và toàn bộ sản phẩm sẽ chuyển sang «{fulfillmentSource === 'china' ? 'Đặt TQ' : 'Kho VN'}», đồng bộ lại lịch trình vận chuyển và lưu lịch sử sửa.
+          </p>
+        ) : null}
+      </section>
 
       <section className="rounded-lg border border-gray-200 p-4">
         <h3 className="mb-3 font-semibold text-gray-900">Người nhận</h3>
