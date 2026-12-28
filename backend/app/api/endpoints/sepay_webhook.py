@@ -2,6 +2,7 @@
 import logging
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
@@ -54,7 +55,8 @@ async def _handle_sepay_webhook_post(
         return JSONResponse({"success": False, "message": "unauthorized"}, status_code=401)
 
     data = sepay_svc.parse_webhook_payload(raw, request.headers.get("content-type", ""))
-    ok, msg, order_id = sepay_svc.apply_sepay_incoming_transfer(db, data)
+    # Chạy ngoài event loop: chờ khoá đơn hoặc chờ kết nối DB không được làm đứng cả API.
+    ok, msg, order_id = await run_in_threadpool(sepay_svc.apply_sepay_incoming_transfer, db, data)
     logger.info("SePay webhook processed applied=%s detail=%s order_id=%s", ok, msg, order_id)
 
     if ok:

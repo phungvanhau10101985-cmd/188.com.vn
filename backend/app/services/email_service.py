@@ -84,6 +84,17 @@ def _connect_smtp() -> smtplib.SMTP:
     raise OSError("SMTP connect failed")
 
 
+def new_message_id() -> str:
+    """Message-ID theo tên miền người gửi; gửi lại dùng cùng ID để hộp thư nhận ra mail trùng."""
+    from email.utils import make_msgid
+
+    domain = "188.com.vn"
+    from_header = _build_from_header() or ""
+    if "@" in from_header:
+        domain = from_header.rsplit("@", 1)[-1].strip().strip(">") or domain
+    return make_msgid(domain=domain)
+
+
 def send_email(
     to_email: str,
     subject: str,
@@ -92,10 +103,9 @@ def send_email(
     *,
     extra_headers: Optional[dict[str, str]] = None,
     prevent_threading: bool = False,
+    message_id: Optional[str] = None,
 ) -> bool:
     """Trả True nếu đã gửi SMTP; False nếu bỏ qua (cấu hình thiếu / không có người nhận)."""
-    from email.utils import make_msgid
-
     recipient = (to_email or "").strip()
     if not recipient:
         logger.warning("send_email skip: empty recipient")
@@ -114,15 +124,10 @@ def send_email(
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = from_header
-    domain = "188.com.vn"
-    if "@" in from_header:
-        parsed = from_header.rsplit("@", 1)[-1].strip().strip(">")
-        if parsed:
-            domain = parsed
-    msg["Message-ID"] = make_msgid(domain=domain)
+    msg["Message-ID"] = message_id or new_message_id()
     if prevent_threading:
         # Không set In-Reply-To / References — mỗi thông báo là email độc lập.
-        msg["X-Entity-Ref-ID"] = make_msgid(domain=domain).strip("<>")
+        msg["X-Entity-Ref-ID"] = new_message_id().strip("<>")
     if extra_headers:
         for key, value in extra_headers.items():
             if key and value:
@@ -143,13 +148,17 @@ def send_email(
 def send_account_email(to_email: str, subject: str, message: str) -> None:
     text_body = message
     html_body = f"<p>{message}</p>"
-    send_email(to_email, subject, text_body, html_body)
+    from app.services.email_outbox import PRIORITY_ACCOUNT, send_now_or_retry
+
+    send_now_or_retry(to_email, subject, text_body, html_body, kind="account", priority=PRIORITY_ACCOUNT)
 
 
 def send_order_email(to_email: str, subject: str, message: str) -> None:
     text_body = message
     html_body = f"<p>{message}</p>"
-    send_email(to_email, subject, text_body, html_body)
+    from app.services.email_outbox import send_now_or_retry
+
+    send_now_or_retry(to_email, subject, text_body, html_body, kind="order_notice")
 
 
 def send_order_delivered_email_task(order_id: int, *, source: str = "customer_confirm") -> None:
@@ -268,9 +277,12 @@ def send_order_delivered_email_task(order_id: int, *, source: str = "customer_co
             "<p>Trân trọng,<br>188.com.vn</p>"
         )
 
-        send_email(customer_to, subject, text_body, html_body)
+        from app.services.email_outbox import send_now_or_retry
+
+        outcome = send_now_or_retry(customer_to, subject, text_body, html_body, kind="order_delivered")
         logger.info(
-            "order_delivered_email sent order_id=%s to=%s source=%s",
+            "order_delivered_email outcome=%s order_id=%s to=%s source=%s",
+            outcome,
             order_id,
             customer_to,
             source,
@@ -363,7 +375,9 @@ def send_order_review_reminder_email(
         "<p>Nếu đã đánh giá rồi, xin bỏ qua email này.</p>"
         "<p>Trân trọng,<br>188.com.vn</p>"
     )
-    return bool(send_email(to_email, subject, text_body, html_body))
+    from app.services.email_outbox import SKIPPED, queue_bulk
+
+    return queue_bulk(to_email, subject, text_body, html_body, kind="review_reminder") != SKIPPED
 
 
 def send_order_shipper_confirmed_email_task(order_id: int) -> None:
@@ -460,8 +474,10 @@ def send_order_shipper_confirmed_email_task(order_id: int) -> None:
             "<p>Trân trọng,<br>188.com.vn</p>"
         )
 
-        send_email(customer_to, subject, text_body, html_body)
-        logger.info("order_shipper_confirmed_email sent order_id=%s to=%s", order_id, customer_to)
+        from app.services.email_outbox import send_now_or_retry
+
+        outcome = send_now_or_retry(customer_to, subject, text_body, html_body, kind="order_shipper_confirmed")
+        logger.info("order_shipper_confirmed_email outcome=%s order_id=%s to=%s", outcome, order_id, customer_to)
     except Exception:
         logger.exception("order_shipper_confirmed_email failed order_id=%s", order_id)
     finally:
@@ -635,8 +651,10 @@ def send_order_created_email_task(order_id: int) -> None:
                 "<p>Trân trọng,<br>188.com.vn</p>"
             )
 
-        send_email(customer_to, subject, text_body, html_body)
-        logger.info("order_created_email sent order_id=%s to=%s waiting_deposit=%s", order_id, customer_to, waiting_deposit)
+        from app.services.email_outbox import send_now_or_retry
+
+        outcome = send_now_or_retry(customer_to, subject, text_body, html_body, kind="order_created")
+        logger.info("order_created_email outcome=%s order_id=%s to=%s waiting_deposit=%s", outcome, order_id, customer_to, waiting_deposit)
     except Exception:
         logger.exception("order_created_email failed order_id=%s", order_id)
     finally:
@@ -649,7 +667,10 @@ def send_birthday_promo_email(
     percent: int,
     next_birthday_label: str,
     website_url: str,
+    *,
+    immediate: bool = False,
 ) -> None:
+    """immediate=True: admin gửi thử, cần biết kết quả ngay. Mặc định xếp hàng gửi giãn cách."""
     if not to_email or not settings.is_smtp_configured():
         return
     if _skip_marketing_email(to_email, kind="birthday"):
@@ -680,7 +701,12 @@ def send_birthday_promo_email(
   {_marketing_unsubscribe_html(to_email)}
 </div>
 """
-    send_email(to_email, subject, text_body, html_body)
+    if immediate:
+        send_email(to_email, subject, text_body, html_body)
+        return
+    from app.services.email_outbox import queue_bulk
+
+    queue_bulk(to_email, subject, text_body, html_body, kind="birthday")
 
 
 def _frontend_origin() -> str:
@@ -714,97 +740,6 @@ def _skip_marketing_email(to_email: str, *, kind: str) -> bool:
         logger.info("%s_email skip suppressed to=%s", kind, to_email)
         return True
     return False
-
-
-def _cart_item_summary_lines(cart: "Cart", *, max_items: int = 5) -> List[str]:
-    lines: List[str] = []
-    items = list(cart.items or [])
-    for item in items[:max_items]:
-        name = (getattr(item, "product_name", None) or "").strip()
-        if not name:
-            pdata = getattr(item, "product_data", None) or {}
-            if isinstance(pdata, dict):
-                name = (
-                    str(pdata.get("name") or pdata.get("product_name") or pdata.get("title") or "")
-                ).strip()
-        if not name:
-            name = "Sản phẩm"
-        qty = int(getattr(item, "quantity", None) or 1)
-        lines.append(f"{name} × {qty}")
-    extra = len(items) - max_items
-    if extra > 0:
-        lines.append(f"... và {extra} sản phẩm khác")
-    return lines
-
-
-def send_cart_abandon_email(
-    to_email: str,
-    *,
-    customer_name: str,
-    cart: "Cart",
-    promo_code: str,
-    discount_percent: int,
-    max_discount_amount: int,
-    valid_days: int,
-) -> None:
-    """Email nhắc giỏ bỏ dở — CTA mở /cart nhanh + mã ưu đãi trong ví."""
-    if not to_email or not settings.is_smtp_configured():
-        return
-    if not getattr(settings, "CART_ABANDON_EMAIL_ENABLED", True):
-        return
-    if _skip_marketing_email(to_email, kind="cart_abandon"):
-        return
-
-    origin = _frontend_origin()
-    cart_url = f"{origin}/cart"
-    wallet_url = f"{origin}/account/khuyen-mai"
-    display_name = (customer_name or "Quý khách").strip() or "Quý khách"
-    item_lines = _cart_item_summary_lines(cart)
-    max_discount_label = _format_vnd_plain(max_discount_amount) if max_discount_amount else "0"
-
-    subject = "Bạn còn sản phẩm trong giỏ — hoàn tất đơn tại 188.com.vn"
-    items_text = "\n".join(f"  • {line}" for line in item_lines) if item_lines else "  • (xem chi tiết trên giỏ hàng)"
-    text_body = (
-        f"Xin chào {display_name},\n\n"
-        "Bạn còn sản phẩm trong giỏ hàng nhưng chưa hoàn tất đặt hàng.\n\n"
-        f"{items_text}\n\n"
-        f"Shop tặng thêm mã {promo_code} — giảm {discount_percent}% "
-        f"(tối đa {max_discount_label}đ, hết hạn sau {valid_days} ngày). "
-        f"Mã đã có trong ví khuyến mãi của bạn.\n\n"
-        f"Xem giỏ hàng và đặt hàng ngay: {cart_url}\n"
-        f"Ví mã ưu đãi: {wallet_url}\n\n"
-        "Trân trọng,\n188.com.vn\n"
-        f"--\nTin nhắn tự động từ 188.com.vn · {origin}"
-        f"{_marketing_unsubscribe_text(to_email)}"
-    )
-
-    items_html = ""
-    if item_lines:
-        lis = "".join(f"<li style=\"margin:4px 0;\">{html.escape(line)}</li>" for line in item_lines)
-        items_html = f'<ul style="margin:12px 0;padding-left:20px;color:#374151;">{lis}</ul>'
-
-    html_body = f"""
-<div style="font-family:system-ui,-apple-system,'Segoe UI',sans-serif;font-size:15px;line-height:1.55;color:#111827;max-width:560px;">
-  <p>Xin chào <strong>{html.escape(display_name)}</strong>,</p>
-  <p>Bạn còn sản phẩm trong giỏ hàng nhưng chưa hoàn tất đặt hàng.</p>
-  {items_html}
-  <p>Shop gửi thêm mã <strong>{html.escape(promo_code)}</strong> — giảm <strong>{discount_percent}%</strong>
-     (tối đa <strong>{html.escape(max_discount_label)}đ</strong>, hết hạn sau <strong>{valid_days}</strong> ngày).
-     Mã đã nằm trong <a href="{html.escape(wallet_url)}">ví khuyến mãi</a> của bạn.</p>
-  <p style="margin:20px 0 12px;">
-    <a href="{html.escape(cart_url)}" style="display:inline-block;padding:12px 22px;background:#ea580c;color:#ffffff !important;text-decoration:none;border-radius:10px;font-weight:600;">
-      Xem giỏ hàng &amp; đặt hàng
-    </a>
-  </p>
-  <p style="font-size:12px;color:#6b7280;word-break:break-all;">Hoặc sao chép liên kết giỏ hàng: <a href="{html.escape(cart_url)}">{html.escape(cart_url)}</a></p>
-  <p style="margin-top:24px;">Trân trọng,<br/>188.com.vn</p>
-  <hr style="border:none;border-top:1px solid #e5e7eb;margin:20px 0;" />
-  <p style="font-size:12px;color:#9ca3af;">Tin nhắn tự động từ 188.com.vn</p>
-  {_marketing_unsubscribe_html(to_email)}
-</div>
-"""
-    send_email(to_email, subject, text_body, html_body)
-    logger.info("cart_abandon_email sent to=%s promo=%s", to_email, promo_code)
 
 
 def send_comeback_email(
@@ -863,8 +798,10 @@ def send_comeback_email(
   {_marketing_unsubscribe_html(to_email)}
 </div>
 """
-    send_email(to_email, subject, text_body, html_body)
-    logger.info("comeback_email sent to=%s promo=%s", to_email, promo_code)
+    from app.services.email_outbox import queue_bulk
+
+    queue_bulk(to_email, subject, text_body, html_body, kind="comeback")
+    logger.info("comeback_email queued to=%s promo=%s", to_email, promo_code)
 
 
 def send_newsletter_welcome_email(to_email: str) -> None:
@@ -900,12 +837,16 @@ def send_newsletter_welcome_email(to_email: str) -> None:
   <p style="font-size:12px;color:#9ca3af;">Tin nhắn tự động từ 188.com.vn</p>
 </div>
 """
-    send_email(to_email, subject, text_body, html_body)
+    from app.services.email_outbox import PRIORITY_ACCOUNT, send_now_or_retry
+
+    send_now_or_retry(
+        to_email, subject, text_body, html_body, kind="newsletter_welcome", priority=PRIORITY_ACCOUNT
+    )
     logger.info("newsletter_welcome_email sent to=%s", to_email)
 
 
-def send_marketing_email(to_email: str, *, subject: str, message: str) -> None:
-    """Email marketing / broadcast — nội dung do admin nhập."""
+def send_marketing_email(to_email: str, *, subject: str, message: str, immediate: bool = False) -> None:
+    """Email marketing / broadcast — nội dung do admin nhập. immediate=True cho nút gửi thử."""
     if not to_email or not settings.is_smtp_configured():
         return
     if _skip_marketing_email(to_email, kind="marketing"):
@@ -938,7 +879,12 @@ def send_marketing_email(to_email: str, *, subject: str, message: str) -> None:
   {_marketing_unsubscribe_html(to_email)}
 </div>
 """
-    send_email(to_email, safe_subject, text_body, html_body)
+    if immediate:
+        send_email(to_email, safe_subject, text_body, html_body)
+        return
+    from app.services.email_outbox import queue_bulk
+
+    queue_bulk(to_email, safe_subject, text_body, html_body, kind="marketing")
 
 
 def _format_vnd_plain(n) -> str:
@@ -1062,6 +1008,7 @@ def send_deposit_confirmed_email_task(order_id: int) -> DepositEmailDeliveryResu
     from app.db.session import SessionLocal
     from app.models.order import Order, OrderStatus
     from app.schemas.notification import NotificationCreate
+    from app.services.email_outbox import QUEUED, SENT, send_now_or_retry
 
     customer_result: DepositEmailDeliveryResult = {
         "sent": False,
@@ -1191,9 +1138,13 @@ def send_deposit_confirmed_email_task(order_id: int) -> DepositEmailDeliveryResu
                 logger.warning("deposit_confirmed_email skip: SMTP not configured order_id=%s", order_id)
             else:
                 try:
-                    sent = send_email(customer_to, subject, text_body, html_body)
-                    customer_result["sent"] = sent
-                    if sent:
+                    outcome = send_now_or_retry(
+                        customer_to, subject, text_body, html_body, kind="deposit_confirmed"
+                    )
+                    customer_result["sent"] = outcome == SENT
+                    if outcome == QUEUED:
+                        customer_result["detail"] = "Máy chủ mail đang tạm từ chối, hệ thống sẽ tự gửi lại"
+                    elif outcome == SENT:
                         customer_result["detail"] = "Đã gửi email xác nhận cọc"
                         logger.info("deposit_confirmed_email sent order_id=%s to=%s", order_id, customer_to)
                     else:
@@ -1236,8 +1187,10 @@ def send_deposit_confirmed_email_task(order_id: int) -> DepositEmailDeliveryResu
             )
             for addr in alert_emails:
                 try:
-                    send_email(addr.strip(), shop_subj, shop_text, shop_html)
-                    logger.info("deposit_shop_alert sent order_id=%s to=%s", order_id, addr)
+                    outcome = send_now_or_retry(
+                        addr.strip(), shop_subj, shop_text, shop_html, kind="deposit_shop_alert"
+                    )
+                    logger.info("deposit_shop_alert outcome=%s order_id=%s to=%s", outcome, order_id, addr)
                 except Exception:
                     logger.exception("deposit_shop_alert failed order_id=%s to=%s", order_id, addr)
 

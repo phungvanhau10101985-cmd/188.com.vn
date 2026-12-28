@@ -16,7 +16,6 @@ from app.models.order import Order, OrderStatus
 from app.models.notification import Notification
 from app.models.order_shipment import EmsShippingRecord
 from app.schemas.notification import NotificationCreate
-from app.services import email_service
 
 logger = logging.getLogger(__name__)
 
@@ -287,8 +286,10 @@ def _send_ems_status_email(order_id: int, title: str, content: str) -> None:
             html_parts.append(f'<p><a href="{detail_url}">Xem hành trình vận chuyển</a></p>')
         html_body = "".join(html_parts)
 
-        email_service.send_email(customer_to, subject, text_body, html_body)
-        logger.info("ems_shipment email sent order_id=%s to=%s", order_id, customer_to)
+        from app.services.email_outbox import send_now_or_retry
+
+        outcome = send_now_or_retry(customer_to, subject, text_body, html_body, kind="ems_shipment")
+        logger.info("ems_shipment email outcome=%s order_id=%s to=%s", outcome, order_id, customer_to)
     except Exception:
         logger.exception("ems_shipment email failed order_id=%s", order_id)
     finally:

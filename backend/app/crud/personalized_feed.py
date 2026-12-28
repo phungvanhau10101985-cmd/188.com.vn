@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import List, Optional, Tuple
 
-from sqlalchemy import case, or_, and_
+from sqlalchemy import and_, false, not_, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import func as sql_func
 
@@ -104,6 +104,34 @@ def _fallback_popularity(db: Session, skip: int, limit: int) -> Tuple[List[Produ
     return products, total, False
 
 
+# Tổng catalog chỉ dùng để biết còn trang sau hay không; đếm hết bảng mất ~4s.
+_CATALOG_TOTAL_TTL_SEC = 600
+
+
+def _tiered_page_ids(base, tiers: list, skip: int, limit: int) -> List[int]:
+    """Id của một trang, xếp theo nhóm ưu tiên (tiers[0] cao nhất) rồi tới độ bán chạy.
+
+    Lấy từng nhóm và dừng khi đủ trang, thay vì xếp hạng cả catalog bằng CASE:
+    trang đầu gần như luôn nằm trọn trong nhóm đầu và dùng được index danh mục.
+    """
+    need = skip + limit
+    ids: List[int] = []
+    higher: list = []
+    for tier in [*tiers, None]:
+        q = base.with_entities(Product.id)
+        if tier is not None:
+            q = q.filter(tier)
+        for cond in higher:
+            q = q.filter(not_(sql_func.coalesce(cond, false())))
+        rows = q.order_by(Product.purchases.desc().nullslast(), Product.id).limit(need - len(ids)).all()
+        ids.extend(int(r[0]) for r in rows)
+        if len(ids) >= need:
+            break
+        if tier is not None:
+            higher.append(tier)
+    return ids[skip:need]
+
+
 def get_personalized_home_products(
     db: Session,
     *,
@@ -171,32 +199,23 @@ def get_personalized_home_products(
         if not pair_conditions and not cat_conditions and not shop_conditions:
             return _fallback_popularity(db, skip, limit)
 
-        whens = []
-        if pair_conditions:
-            whens.append((or_(*pair_conditions), 3))
-        if cat_conditions:
-            whens.append((or_(*cat_conditions), 2))
-        if shop_conditions:
-            whens.append((or_(*shop_conditions), 1))
-
-        tier_col = case(*whens, else_=0)
+        tiers = [or_(*conds) for conds in (pair_conditions, cat_conditions, shop_conditions) if conds]
 
         from app.services.warehouse_clearance import apply_catalog_visibility_filter
 
         base = apply_catalog_visibility_filter(db.query(Product).filter(Product.is_active == True))  # noqa: E712
-        total = _count_products_query(base, cache_seconds=45)
-        products = (
-            base.options(*card_listing_query_options())
+        total = _count_products_query(base, cache_seconds=_CATALOG_TOTAL_TTL_SEC)
+        ids = _tiered_page_ids(base, tiers, skip, limit)
+        if not ids:
+            return [], total, True
+        loaded = (
+            db.query(Product)
+            .options(*card_listing_query_options())
             .populate_existing()
-            .order_by(
-                tier_col.desc(),
-                Product.purchases.desc().nullslast(),
-                Product.id,
-            )
-            .offset(skip)
-            .limit(limit)
+            .filter(Product.id.in_(ids), Product.is_active == True)  # noqa: E712
             .all()
         )
-        return products, total, True
+        by_id = {p.id: p for p in loaded}
+        return [by_id[i] for i in ids if i in by_id], total, True
     except Exception:
         return _fallback_popularity(db, skip, limit)

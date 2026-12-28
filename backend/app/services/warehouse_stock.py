@@ -109,6 +109,8 @@ def reserve_warehouse_stock_for_order(db: Session, order: Order) -> None:
     """Giữ tồn hàng Việt Nam từ checkout; idempotent."""
     if not _order_needs_reserve(order):
         return
+    if getattr(order.status, "value", order.status) != OrderStatus.WAITING_DEPOSIT.value:
+        order.deposit_hold_overdue = False  # đã cọc, kể cả đơn không có hàng kho Việt Nam
     items = _warehouse_order_items(order)
     if not items:
         return

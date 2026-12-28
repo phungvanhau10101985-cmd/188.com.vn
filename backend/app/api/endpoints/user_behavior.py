@@ -874,7 +874,11 @@ def get_search_history(
 
     def _run(sess: Session) -> list[SearchHistoryResponse]:
         if current_user:
-            return get_user_search_history(sess, current_user.id, limit)
+            # Dựng schema khi phiên DB còn mở; trả ORM ra ngoài sẽ lỗi DetachedInstanceError (500).
+            return [
+                SearchHistoryResponse.model_validate(row)
+                for row in get_user_search_history(sess, current_user.id, limit)
+            ]
         rows = guest_behavior_crud.get_guest_search_history(sess, sid, limit)
         return [
             SearchHistoryResponse(

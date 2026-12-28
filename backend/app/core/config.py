@@ -155,6 +155,12 @@ class Settings:
         self.DATABASE_MAX_OVERFLOW: int = int(os.getenv("DATABASE_MAX_OVERFLOW", "15"))
         self.DATABASE_POOL_RECYCLE: int = int(os.getenv("DATABASE_POOL_RECYCLE", "1800"))
         self.DATABASE_POOL_TIMEOUT: int = int(os.getenv("DATABASE_POOL_TIMEOUT", "8"))
+        # Số request khách xử lý cùng lúc mỗi worker; phần dư xếp hàng ngoài cổng, không giữ luồng/kết nối.
+        # Phải nhỏ hơn API_THREADPOOL_SIZE (phần chênh dành cho admin, webhook tiền). 0 = tắt cổng.
+        self.API_MAX_IN_FLIGHT_REQUESTS: int = int(os.getenv("API_MAX_IN_FLIGHT_REQUESTS", "40"))
+        self.API_QUEUE_MAX_REQUESTS: int = int(os.getenv("API_QUEUE_MAX_REQUESTS", "400"))
+        self.API_QUEUE_WAIT_SECONDS: float = float(os.getenv("API_QUEUE_WAIT_SECONDS", "10"))
+        self.API_THREADPOOL_SIZE: int = int(os.getenv("API_THREADPOOL_SIZE", "64"))
         # Postgres tự đóng session kẹt. 12s > request storefront (vài trăm ms)
         # và ngắn hơn khoảng watchdog đợi /health, để pool được trả trước khi restart API.
         self.DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS: int = int(
@@ -277,16 +283,8 @@ class Settings:
         self.AUTH_COOKIE_SAMESITE: str = _ss if _ss in ("lax", "strict", "none") else "lax"
         self.FRONTEND_BASE_URL: str = (os.getenv("FRONTEND_BASE_URL", "http://localhost:3001").strip().rstrip("/") or "http://localhost:3001")
         self.CRON_SECRET: str = os.getenv("CRON_SECRET", "").strip()
-        remind_raw = os.getenv("DEPOSIT_REMIND_HOURS", "2,20")
-        self.DEPOSIT_REMIND_HOURS: List[int] = sorted(
-            {
-                int(part.strip())
-                for part in remind_raw.split(",")
-                if part.strip().isdigit() and int(part.strip()) > 0
-            }
-        ) or [2, 20]
         self.VN_STOCK_HOLD_HOURS: int = max(
-            1, int(os.getenv("VN_STOCK_HOLD_HOURS", "24") or "24")
+            1, int(os.getenv("VN_STOCK_HOLD_HOURS", "48") or "48")
         )
         self.AUTO_CANCEL_EXPIRED_DEPOSIT: bool = os.getenv(
             "AUTO_CANCEL_EXPIRED_DEPOSIT", "false"
@@ -1013,10 +1011,29 @@ class Settings:
             os.getenv("EMAIL_SUBJECT_PREFIX", "").strip() or os.getenv("EMAIL_SUBJECT", "").strip()
         )
         self.TEST_EMAIL: str = os.getenv("TEST_EMAIL", "").strip()
-        # Email nhắc giỏ bỏ dở (CARTSAVE188) — cần SMTP + FRONTEND_BASE_URL
-        self.CART_ABANDON_EMAIL_ENABLED: bool = (
-            os.getenv("CART_ABANDON_EMAIL_ENABLED", "true").strip().lower()
+        # Nhắc khách tự động (giỏ chưa đặt / đơn chưa cọc) — mặc định TẮT, bật khi đã xem thử danh sách.
+        self.CUSTOMER_REMINDERS_ENABLED: bool = (
+            os.getenv("CUSTOMER_REMINDERS_ENABLED", "false").strip().lower()
             in ("1", "true", "yes", "on")
+        )
+        self.CUSTOMER_REMINDER_HOLDOUT_PERCENT: int = min(
+            50, max(0, int(os.getenv("CUSTOMER_REMINDER_HOLDOUT_PERCENT", "10") or 10))
+        )
+        self.CUSTOMER_REMINDER_BACKLOG_PER_DAY: int = max(
+            0, int(os.getenv("CUSTOMER_REMINDER_BACKLOG_PER_DAY", "50") or 50)
+        )
+        self.CUSTOMER_REMINDER_MAX_PER_RUN: int = max(
+            1, int(os.getenv("CUSTOMER_REMINDER_MAX_PER_RUN", "5") or 5)
+        )
+        # Hàng đợi email: mail đơn hàng gửi lại khi lỗi tạm thời, mail nhắc / khuyến mãi gửi giãn cách.
+        self.EMAIL_OUTBOX_ENABLED: bool = (
+            os.getenv("EMAIL_OUTBOX_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+        )
+        self.EMAIL_BULK_INTERVAL_SECONDS: int = max(
+            10, int(os.getenv("EMAIL_BULK_INTERVAL_SECONDS", "90") or 90)
+        )
+        self.DEPOSIT_OVERDUE_HOURS: int = max(
+            1, int(os.getenv("DEPOSIT_OVERDUE_HOURS", "72") or 72)
         )
         # Email «nhớ bạn quay lại» (COMEBACK10) — 1 lần / chu kỳ, không trùng giỏ bỏ dở
         self.COMEBACK_EMAIL_ENABLED: bool = (

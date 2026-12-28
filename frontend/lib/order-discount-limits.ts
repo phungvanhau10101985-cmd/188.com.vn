@@ -136,8 +136,34 @@ export function applyGrandOrderDiscountCap(
 }
 
 /**
+ * Mỗi đơn chỉ MỘT ưu đãi: giữ mức lợi nhất giữa hạng / sinh nhật / mã sau khi áp trần 15%.
+ * Bằng nhau thì ưu tiên hạng, sinh nhật rồi mới tới mã. Đồng bộ pick_single_offer ở backend.
+ */
+export function pickSingleOffer(
+  listSubtotal: number,
+  siteSaleSavings: number,
+  welcome: number,
+  birthday: number,
+  loyalty: number,
+): { welcome: number; birthday: number; loyalty: number; capped: boolean } {
+  let best = { welcome: 0, birthday: 0, loyalty: 0, capped: false };
+  for (const [w, b, l] of [
+    [0, 0, loyalty],
+    [0, birthday, 0],
+    [welcome, 0, 0],
+  ]) {
+    const next = applyGrandOrderDiscountCap(listSubtotal, siteSaleSavings, w, b, l);
+    if (next.welcome + next.birthday + next.loyalty > best.welcome + best.birthday + best.loyalty) {
+      best = next;
+    }
+  }
+  return best;
+}
+
+/**
  * Trần 15% cho 1 SP (lưới / PDP): sale/flash dòng + sinh nhật không vượt 15% giá gốc.
- * Hạng thành viên tính sau, trên phần còn lại của ngân sách trần.
+ * Mỗi đơn chỉ một ưu đãi: loyaltySavings là phần hạng thành viên giảm NHIỀU HƠN sinh nhật (đã trừ
+ * trong displayPrice), nên displayPrice − loyaltySavings đúng bằng giá ở giỏ hàng.
  */
 export function applyCatalogStackedDiscount(params: {
   listPrice: number;
@@ -159,26 +185,17 @@ export function applyCatalogStackedDiscount(params: {
     params.birthdayActive && params.birthdayPercent > 0
       ? (afterLine * params.birthdayPercent) / 100
       : 0;
-  const afterBirthdayRaw = Math.max(0, afterLine - rawBirthday);
-  const rawLoyalty =
-    (params.loyaltyPercent ?? 0) > 0
-      ? (afterBirthdayRaw * (params.loyaltyPercent ?? 0)) / 100
-      : 0;
-  const capped = applyGrandOrderDiscountCap(
-    listPrice,
-    siteSavings,
-    0,
-    rawBirthday,
-    rawLoyalty,
-  );
+  const rawLoyalty = (afterLine * Math.max(0, params.loyaltyPercent ?? 0)) / 100;
+  const capped = applyGrandOrderDiscountCap(listPrice, siteSavings, 0, rawBirthday, 0);
+  const loyalty = applyGrandOrderDiscountCap(listPrice, siteSavings, 0, 0, rawLoyalty);
   const displayPrice = Math.max(0, afterLine - capped.birthday);
   const effectiveBirthdayPercent =
     afterLine > 0 ? (capped.birthday / afterLine) * 100 : 0;
   return {
     displayPrice,
     birthdaySavings: capped.birthday,
-    loyaltySavings: capped.loyalty,
-    capped: capped.capped,
+    loyaltySavings: Math.max(0, loyalty.loyalty - capped.birthday),
+    capped: capped.capped || loyalty.capped,
     effectiveBirthdayPercent,
   };
 }

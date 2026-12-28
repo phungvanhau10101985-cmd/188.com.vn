@@ -101,6 +101,34 @@ def apply_grand_discount_cap(
     return welcome, birthday, loyalty, capped
 
 
+def pick_single_offer(
+    *,
+    list_subtotal: Decimal,
+    site_sale_savings: Decimal,
+    welcome: Decimal,
+    birthday: Decimal,
+    loyalty: Decimal,
+) -> tuple[Decimal, Decimal, Decimal, bool]:
+    """
+    Mỗi đơn chỉ MỘT ưu đãi: giữ mức lợi nhất cho khách giữa mã / sinh nhật / hạng, sau khi áp trần 15%.
+    Bằng nhau thì ưu tiên hạng, sinh nhật rồi mới tới mã (khỏi tốn lượt mã của khách).
+    Đồng bộ với pickSingleOffer ở frontend/lib/order-discount-limits.ts.
+    """
+    zero = Decimal("0")
+    best = (zero, zero, zero, False)
+    for cand in ((zero, zero, loyalty), (zero, birthday, zero), (welcome, zero, zero)):
+        w, b, l, capped = apply_grand_discount_cap(
+            list_subtotal=list_subtotal,
+            site_sale_savings=site_sale_savings,
+            welcome=cand[0],
+            birthday=cand[1],
+            loyalty=cand[2],
+        )
+        if w + b + l > best[0] + best[1] + best[2]:
+            best = (w, b, l, capped)
+    return best
+
+
 @dataclass
 class OrderDiscountBreakdown:
     subtotal: Decimal
@@ -139,10 +167,12 @@ def calculate_order_discounts(
     subtotal: Decimal,
     promo_code: Optional[str] = None,
     list_subtotal: Optional[Decimal] = None,
+    full_price_subtotal: Optional[Decimal] = None,
 ) -> OrderDiscountBreakdown:
     """
-    Mã ví HOẶC sinh nhật, sau đó có thể cộng hạng thành viên trên phần còn lại.
-    Tổng giảm (site sale / Google / … + promo) tối đa 15% giá gốc list_subtotal.
+    Chỉ một ưu đãi có lợi nhất: mã ví HOẶC sinh nhật HOẶC hạng thành viên (không cộng dồn).
+    Tổng giảm (site sale / Google / … + ưu đãi) tối đa 15% giá gốc list_subtotal.
+    full_price_subtotal: tiền các dòng không sale — mã nhắc giỏ chỉ giảm trên phần này.
     """
     breakdown = OrderDiscountBreakdown(subtotal=subtotal)
     if user is None or subtotal <= 0:
@@ -154,8 +184,6 @@ def calculate_order_discounts(
     welcome_amount = Decimal("0")
     birthday_amount = Decimal("0")
     loyalty_amount = Decimal("0")
-    remaining = subtotal
-    promo_applied = False
     promo_note: Optional[str] = None
 
     normalized_code = (promo_code or "").strip().upper()
@@ -166,6 +194,7 @@ def calculate_order_discounts(
                 user_id=user.id,
                 code=normalized_code,
                 subtotal=subtotal,
+                full_price_subtotal=full_price_subtotal,
             )
         except PromoValidationError:
             raise
@@ -177,33 +206,40 @@ def calculate_order_discounts(
             breakdown.applied_promotion = promo
             breakdown.applied_grant_id = grant.id if grant else None
             promo_note = note
-            remaining = max(Decimal("0"), subtotal - welcome_amount)
-            promo_applied = True
 
-    if not promo_applied:
-        birthday_discount = get_birthday_discount_for_user(db, user)
-        breakdown.birthday_active = birthday_discount.active
-        if birthday_discount.active and birthday_discount.percent > 0:
-            birthday_percent = Decimal(str(birthday_discount.percent))
-            birthday_amount = (subtotal * birthday_percent) / 100
-            breakdown.birthday_discount_percent = float(birthday_discount.percent)
-            remaining = max(Decimal("0"), subtotal - birthday_amount)
+    birthday_discount = get_birthday_discount_for_user(db, user)
+    breakdown.birthday_active = birthday_discount.active
+    if birthday_discount.active and birthday_discount.percent > 0:
+        birthday_amount = (subtotal * Decimal(str(birthday_discount.percent))) / 100
+        breakdown.birthday_discount_percent = float(birthday_discount.percent)
 
     total_spent_6_months = crud_loyalty.calculate_user_spend_6_months(db, user.id)
     current_tier = crud_loyalty.get_tier_by_spend(db, total_spent_6_months)
-    if current_tier and current_tier.discount_percent > 0 and remaining > 0:
+    if current_tier and current_tier.discount_percent > 0:
         discount_percent = Decimal(str(current_tier.discount_percent))
-        loyalty_amount = (remaining * discount_percent) / 100
+        loyalty_amount = (subtotal * discount_percent) / 100
         breakdown.loyalty_discount_percent = float(current_tier.discount_percent)
         breakdown.loyalty_tier_name = current_tier.name
 
-    welcome_amount, birthday_amount, loyalty_amount, breakdown.discount_capped = apply_grand_discount_cap(
+    welcome_amount, birthday_amount, loyalty_amount, breakdown.discount_capped = pick_single_offer(
         list_subtotal=list_base,
         site_sale_savings=site_sale_savings,
         welcome=welcome_amount,
         birthday=birthday_amount,
         loyalty=loyalty_amount,
     )
+
+    if breakdown.welcome_applied and welcome_amount <= 0:
+        # Ưu đãi khác lợi hơn: giữ nguyên lượt mã trong ví khách.
+        breakdown.welcome_applied = False
+        breakdown.applied_promotion = None
+        breakdown.applied_grant_id = None
+        if birthday_amount > 0 or loyalty_amount > 0:
+            breakdown.discount_notes.append(
+                f"Mã {breakdown.welcome_code} chưa dùng — ưu đãi khác có lợi hơn cho khách"
+            )
+        breakdown.welcome_code = None
+        breakdown.welcome_discount_percent = 0.0
 
     breakdown.welcome_discount_amount = welcome_amount
     breakdown.birthday_discount_amount = birthday_amount

@@ -17,6 +17,7 @@ def build_cart_discount_fields(
     total_price: float,
     list_subtotal: Optional[float] = None,
     promo_code: Optional[str] = None,
+    full_price_subtotal: Optional[float] = None,
 ) -> dict:
     subtotal = Decimal(str(total_price))
     list_base = Decimal(str(list_subtotal if list_subtotal is not None else total_price))
@@ -26,6 +27,9 @@ def build_cart_discount_fields(
         subtotal=subtotal,
         list_subtotal=list_base,
         promo_code=promo_code,
+        full_price_subtotal=(
+            Decimal(str(full_price_subtotal)) if full_price_subtotal is not None else None
+        ),
     )
     from app.crud import promotion as crud_promotion
 

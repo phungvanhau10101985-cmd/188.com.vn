@@ -208,7 +208,6 @@ def main() -> None:
             fail("Cron missing voucher_grants")
         ok(
             "Cron daily: "
-            f"cart={cron_result['voucher_grants']['cart_abandon']} "
             f"comeback={cron_result['voucher_grants']['comeback']} "
             f"backfill={cron_result['voucher_grants']['welcome_backfill']}"
         )

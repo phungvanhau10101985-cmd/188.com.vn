@@ -29,6 +29,7 @@ class AutoGrantTrigger(enum.Enum):
     FIRST_DELIVERED = "first_delivered"
     COMEBACK = "comeback"
     CART_ABANDON = "cart_abandon"
+    DEPOSIT_REMINDER = "deposit_reminder"
 
 
 class Promotion(Base):

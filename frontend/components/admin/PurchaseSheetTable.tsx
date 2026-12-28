@@ -46,6 +46,8 @@ type Props = {
   activeDateFilter?: DateBasisFilter | null;
   /** Từ khóa đang tìm (dùng highlight ô Mã VC TQ / Mã đơn TQ khớp). */
   searchQuery?: string;
+  /** Dòng hàng khớp mô tả / ảnh đang tìm — tô nổi để nhận ra ngay trong đơn nhiều SP. */
+  matchedItemIds?: ReadonlySet<number>;
   /** Bấm kính lúp cạnh tên shop TQ để lọc toàn bộ đơn của shop đó. */
   onFilterShop?: (shopName: string) => void;
   /** Bấm kính lúp ở ô Mã đơn TQ / Mã VC TQ để tìm các đơn có cùng mã. */
@@ -418,6 +420,7 @@ export default function PurchaseSheetTable({
   activeShopFilter,
   activeDateFilter,
   searchQuery,
+  matchedItemIds,
   onFilterShop,
   onSearchCode,
   selectedOrderIds,
@@ -1888,7 +1891,9 @@ export default function PurchaseSheetTable({
                         </>
                       ) : null}
                       <td
-                        className={`${td} w-[6.75rem] ${inactiveCls}`}
+                        className={`${td} w-[6.75rem] ${inactiveCls}${
+                          matchedItemIds?.has(it.id) ? ' bg-amber-50 ring-1 ring-inset ring-amber-400' : ''
+                        }`}
                         onMouseEnter={
                           shortName.full
                             ? (e) =>

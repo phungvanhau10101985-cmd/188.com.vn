@@ -66,8 +66,8 @@ def test_checkout_and_deposit_sla_golden_invariants():
     assert checkout["deposit_base_excludes_shipping"] is True
 
     deposit = _scenario(fixture, "deposit_sla")["expected"]
-    assert deposit["reminder_hours"] == [2, 20]
-    assert deposit["vietnam_stock_release_hour"] == 24
+    assert deposit["reminder_hours"] == [1, 24, 42]
+    assert deposit["vietnam_stock_release_hour"] == 48
     assert deposit["china_stock_release"] is False
     assert deposit["auto_cancel_china"] is False
 

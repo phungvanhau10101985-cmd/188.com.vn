@@ -36,11 +36,13 @@ from app.services.pdp_outfit_visual import (
     schedule_outfit_visual_warm,
     visual_rank_score,
 )
+from app.utils.ttl_cache import cache as ttl_cache
 
 logger = logging.getLogger(__name__)
 
 PRICE_BAND_VND = 300_000
 SLOT_FETCH_LIMIT = 60
+CATEGORY_CANDIDATES_TTL_SEC = 60 * 60
 NANO_FILL_THRESHOLD = 4
 CACHE_TTL_SEC = 12 * 60
 PICKS_TTL_SEC = 7 * 24 * 3600
@@ -619,6 +621,32 @@ def _snapshot_outfit_row(row: Any, *, include_gallery: bool = False) -> Any:
     return SimpleNamespace(**data)
 
 
+def _fetch_listing_snapshots(
+    db: Session,
+    category: str,
+    *,
+    style: Optional[str],
+    q: Optional[str],
+    filter_style_tag: Optional[str],
+    limit: int,
+) -> List[Any]:
+    result = crud.product.get_products(
+        db,
+        skip=0,
+        limit=limit,
+        category=category,
+        style=style,
+        q=q,
+        filter_style_tag=filter_style_tag,
+        is_active=True,
+        skip_total=True,
+        sort="purchases_desc",
+        card_listing=True,
+    )
+    products = result.get("products") if isinstance(result, dict) else None
+    return [_snapshot_outfit_row(r) for r in products or []]
+
+
 def _listing_rows(
     db: Session,
     category: str,
@@ -630,19 +658,20 @@ def _listing_rows(
     limit: int = SLOT_FETCH_LIMIT,
 ) -> List[Any]:
     try:
-        result = crud.product.get_products(
-            db,
-            skip=0,
-            limit=limit,
-            category=category,
-            style=style,
-            q=q,
-            filter_style_tag=filter_style_tag,
-            is_active=True,
-            skip_total=True,
-            sort="purchases_desc",
-            card_listing=True,
-        )
+        if style is None and q is None and limit <= SLOT_FETCH_LIMIT:
+            # Danh sách ứng viên theo danh mục giống nhau cho mọi SP đang xem (quét ~2,7s mỗi lần).
+            # SP được chọn vẫn nạp lại theo id khi trả về nên giá / ẩn SP luôn mới.
+            rows = ttl_cache.get_or_fetch(
+                f"outfit_listing:{category}:{filter_style_tag or ''}",
+                CATEGORY_CANDIDATES_TTL_SEC,
+                lambda: _fetch_listing_snapshots(
+                    db, category, style=None, q=None, filter_style_tag=filter_style_tag, limit=SLOT_FETCH_LIMIT
+                ),
+            )[:limit]
+        else:
+            rows = _fetch_listing_snapshots(
+                db, category, style=style, q=q, filter_style_tag=filter_style_tag, limit=limit
+            )
     except Exception as exc:
         if is_transient_db_error(exc):
             logger.warning("outfit listing transient db error category=%s q=%s: %s", category, q, exc)
@@ -653,13 +682,7 @@ def _listing_rows(
         except Exception:
             pass
         return []
-    products = result.get("products") if isinstance(result, dict) else None
-    rows = list(products or [])
-    return [
-        _snapshot_outfit_row(r)
-        for r in rows
-        if int(getattr(r, "id", 0) or 0) != exclude_id
-    ]
+    return [r for r in rows if int(getattr(r, "id", 0) or 0) != exclude_id]
 
 
 def _collect_slot_rows(

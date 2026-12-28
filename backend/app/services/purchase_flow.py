@@ -147,21 +147,22 @@ def china_open_orders_clause():
     )
 
 
-def _ems_link_condition():
-    """Khớp EmsShippingRecord với Order (qua order_id, order_code hoặc mã tham chiếu H... đã lưu trên tracking_number)."""
-    from app.models.order_shipment import EmsShippingRecord
+def _has_ems_record(*conditions):
+    """Đơn có vận đơn EMS thoả `conditions` (khớp qua order_id, order_code hoặc mã tham chiếu H... trên tracking_number).
 
+    Ba tập con độc lập thay cho một EXISTS nối bằng OR: Postgres lập bảng băm một lần,
+    không phải quét lại toàn bộ bảng vận đơn cho từng đơn hàng.
+    """
+    from app.models.order_shipment import EmsShippingRecord as Ems
+
+    def _codes(col):
+        return select(func.upper(col)).where(func.length(func.trim(func.coalesce(col, ""))) > 0, *conditions)
+
+    tracking = func.coalesce(Order.tracking_number, "")
     return or_(
-        EmsShippingRecord.order_id == Order.id,
-        and_(
-            func.length(func.trim(func.coalesce(EmsShippingRecord.order_code, ""))) > 0,
-            func.upper(EmsShippingRecord.order_code) == func.upper(Order.order_code),
-        ),
-        and_(
-            func.length(func.trim(func.coalesce(Order.tracking_number, ""))) > 0,
-            func.upper(func.coalesce(EmsShippingRecord.reference_code, ""))
-            == func.upper(func.coalesce(Order.tracking_number, "")),
-        ),
+        Order.id.in_(select(Ems.order_id).where(Ems.order_id.isnot(None), *conditions)),
+        func.upper(func.coalesce(Order.order_code, "")).in_(_codes(Ems.order_code)),
+        and_(func.length(func.trim(tracking)) > 0, func.upper(tracking).in_(_codes(Ems.reference_code))),
     )
 
 
@@ -170,8 +171,7 @@ def returned_orders_clause():
     from app.models.order_shipment import EmsShippingRecord
 
     status_text = func.lower(func.coalesce(EmsShippingRecord.ems_status, ""))
-    ems_return = exists().where(
-        _ems_link_condition(),
+    ems_return = _has_ems_record(
         or_(
             EmsShippingRecord.shop_return_received_at.isnot(None),
             func.lower(func.coalesce(EmsShippingRecord.order_status, "")) == OrderStatus.RETURNED.value,
@@ -359,7 +359,7 @@ def date_basis_clause(basis: str, date_from: Optional[datetime], date_to: Option
         if key == COD_EDITED_TAG_KEY:
             clause = or_(
                 clause,
-                exists().where(_ems_link_condition(), _between(EmsShippingRecord.cod_edited_at, start, end)),
+                _has_ems_record(_between(EmsShippingRecord.cod_edited_at, start, end)),
             )
         elif key == PACKING_TAG_KEY:
             clause = or_(
@@ -843,11 +843,7 @@ def tag_filter_clause(tag: str):
     if low == COD_EDITED_TAG_KEY:
         from app.models.order_shipment import EmsShippingRecord
 
-        ems_cod_edited = exists().where(
-            _ems_link_condition(),
-            EmsShippingRecord.cod_edited_at.isnot(None),
-        )
-        return or_(tag_match, ems_cod_edited)
+        return or_(tag_match, _has_ems_record(EmsShippingRecord.cod_edited_at.isnot(None)))
     return tag_match
 
 

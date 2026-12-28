@@ -94,7 +94,7 @@ def fetch_image(body: FetchImageBody):
 
 
 @router.post("/image-search")
-async def image_search(
+def image_search(
     file: UploadFile = File(...),
     limit: int = Form(24),
     db: Session = Depends(get_db),
@@ -103,7 +103,7 @@ async def image_search(
         _not_configured()
     if limit < 1 or limit > 100:
         raise HTTPException(status_code=400, detail="limit phải từ 1 đến 100")
-    raw = await file.read()
+    raw = file.file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="Thiếu file ảnh")
     if len(raw) > nanoai.MAX_IMAGE_BYTES:
@@ -134,7 +134,7 @@ def customer_token(current_user: User = Depends(get_current_user)):
 
 
 @router.post("/text-search")
-async def text_search(body: TextSearchBody, db: Session = Depends(get_db)):
+def text_search(body: TextSearchBody, db: Session = Depends(get_db)):
     if not nanoai.is_configured():
         return _empty_search_response("Tìm theo chữ NanoAI chưa cấu hình.")
     try:

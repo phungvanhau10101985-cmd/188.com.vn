@@ -313,7 +313,7 @@ def admin_send_newsletter_campaign(
         try:
             from app.services.email_service import send_marketing_email
 
-            send_marketing_email(test_to, subject=subject, message=message)
+            send_marketing_email(test_to, subject=subject, message=message, immediate=True)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Gửi thử thất bại: {exc}") from exc
         return AdminNewsletterCampaignResponse(

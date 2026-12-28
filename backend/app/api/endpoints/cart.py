@@ -160,6 +160,16 @@ def _cart_items_with_site_sale_pricing(
     return cart_items_response, total_price, sale_state.to_public_dict()
 
 
+def _full_price_subtotal(rows: List[CartItemResponse]) -> float:
+    """Tiền các dòng không sale / không thanh lý — phần mã nhắc giỏ được giảm."""
+    return sum(
+        float(r.product_price or 0) * int(r.quantity or 0)
+        for r in rows
+        if not (r.product_data or {}).get("is_warehouse_clearance")
+        and float(r.product_price or 0) >= float(r.list_price or 0)
+    )
+
+
 def _single_cart_item_response(db: Session, user: User, item: CartItem) -> CartItemResponse:
     responses, _, _ = _cart_items_with_site_sale_pricing(db, user, [item])
     return responses[0]
@@ -229,6 +239,7 @@ def get_user_cart(
         user=current_user,
         total_price=total_price,
         list_subtotal=list_total,
+        full_price_subtotal=_full_price_subtotal(cart_items_response),
         promo_code=promo_code,
     )
 
@@ -352,6 +363,7 @@ def migrate_guest_cart(
             user=current_user,
             total_price=total_price,
             list_subtotal=list_total,
+            full_price_subtotal=_full_price_subtotal(cart_items_response),
         )
 
         return schemas.CartMergeResponse(

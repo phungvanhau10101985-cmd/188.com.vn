@@ -116,15 +116,16 @@
       "topic": "deposit",
       "input": {
         "status": "waiting_deposit",
-        "age_hours": 25
+        "age_hours": 49
       },
       "expected": {
         "reminder_hours": [
-          2,
-          20
+          1,
+          24,
+          42
         ],
         "reminders_once_each": true,
-        "vietnam_stock_release_hour": 24,
+        "vietnam_stock_release_hour": 48,
         "vietnam_stock_release_once": true,
         "china_stock_release": false,
         "auto_cancel_vietnam": false,
@@ -136,7 +137,7 @@
       "topic": "deposit",
       "input": {
         "source": "vietnam",
-        "age_hours": 25,
+        "age_hours": 49,
         "stock_released": true,
         "payment_event": "deposit_received"
       },

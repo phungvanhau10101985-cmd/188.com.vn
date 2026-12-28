@@ -4,6 +4,7 @@ import PromoCodesManager from '@/components/admin/PromoCodesManager';
 import SaleCalendarSettingsPanel from '@/components/admin/SaleCalendarSettingsPanel';
 import MarketingBannerManager from '@/components/admin/MarketingBannerManager';
 import MarketingIconManager from '@/components/admin/MarketingIconManager';
+import CustomerRemindersPanel from '@/components/admin/CustomerRemindersPanel';
 import { useEffect, useState } from 'react';
 import { adminPromotionsAPI, AdminPromotionCode } from '@/lib/admin-api';
 
@@ -30,6 +31,7 @@ export default function AdminPromotionsPage() {
       </p>
 
       <PromoCodesManager />
+      <CustomerRemindersPanel />
 
       <SaleCalendarSettingsPanel embedded />
       <MarketingBannerManager />
@@ -45,10 +47,14 @@ export default function AdminPromotionsPage() {
 {`0 9 * * * curl -fsS -m 300 -H "Authorization: Bearer YOUR_CRON_SECRET" \\
   "http://127.0.0.1:8001/api/v1/promotions/cron/daily-all"
 5-59/10 * * * * curl -fsS -m 300 -H "Authorization: Bearer YOUR_CRON_SECRET" \\
-  "http://127.0.0.1:8001/api/v1/promotions/cron/daily-banners"`}
+  "http://127.0.0.1:8001/api/v1/promotions/cron/daily-banners"
+*/15 * * * * curl -fsS -m 200 -H "Authorization: Bearer YOUR_CRON_SECRET" \\
+  "http://127.0.0.1:8001/api/v1/promotions/cron/customer-reminders"
+7-59/15 * * * * curl -fsS -m 120 -H "Authorization: Bearer YOUR_CRON_SECRET" \\
+  "http://127.0.0.1:8001/api/v1/orders/cron/process-deposit-sla"`}
         </pre>
         <p className="text-xs text-gray-500">
-          Endpoint gộp: CARTSAVE188 + COMEBACK10 + backfill WELCOME + email sinh nhật (7 ngày trước SN)
+          Endpoint gộp: COMEBACK10 + backfill WELCOME + email sinh nhật (7 ngày trước SN)
           + nhắc đánh giá đơn đã giao 3–7 ngày chưa review.
           Banner / favicon sale AI gọi localhost mỗi 10 phút, mỗi lần tối đa 1 ảnh — tránh timeout Cloudflare 524.
           WELCOME (đăng ký), THANKYOU (giao hàng lần đầu), CMSN giảm giá — chạy tự động trong app, không cần cron.
@@ -66,7 +72,6 @@ export default function AdminPromotionsPage() {
         <GrantToUserForm />
         <WelcomeBackfillForm />
         <ComebackSegmentForm />
-        <CartAbandonForm />
         <UserGrantHistory />
       </div>
     </div>
@@ -274,59 +279,6 @@ function ComebackSegmentForm() {
           className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700 disabled:opacity-50"
         >
           {running ? 'Đang chạy...' : 'Chạy tặng mã'}
-        </button>
-      </div>
-      {result ? <p className="text-sm text-gray-700">{result}</p> : null}
-    </div>
-  );
-}
-
-function CartAbandonForm() {
-  const [hours, setHours] = useState('24');
-  const [running, setRunning] = useState(false);
-  const [result, setResult] = useState<string | null>(null);
-
-  const run = async () => {
-    setRunning(true);
-    setResult(null);
-    try {
-      const res = await adminPromotionsAPI.runCartAbandon(Number(hours) || 24);
-      const emailPart =
-        typeof res.emails_sent === 'number' ? `, gửi ${res.emails_sent} email nhắc giỏ.` : '.';
-      setResult(`Đã tặng ${res.granted} khách, bỏ qua ${res.skipped}${emailPart}`);
-    } catch {
-      setResult('Chạy nhắc giỏ hàng thất bại.');
-    } finally {
-      setRunning(false);
-    }
-  };
-
-  return (
-    <div className="rounded-xl border border-gray-100 bg-gray-50 p-4 space-y-3">
-      <p className="text-sm font-semibold text-gray-800">Nhắc bỏ giỏ hàng (CARTSAVE188)</p>
-      <p className="text-xs text-gray-500">
-        Tặng mã cho khách có sản phẩm trong giỏ nhưng không đặt hàng sau X giờ. Khách có email sẽ nhận
-        thêm mail nhắc kèm link vào giỏ (<code className="text-xs bg-gray-100 px-1 rounded">/cart</code>) — cần
-        SMTP + <code className="text-xs bg-gray-100 px-1 rounded">FRONTEND_BASE_URL</code>. Đã gộp trong cron{' '}
-        <code className="text-xs bg-gray-100 px-1 rounded">/promotions/cron/daily-all</code>.
-      </p>
-      <div className="flex flex-wrap items-center gap-3">
-        <input
-          type="number"
-          min={6}
-          max={168}
-          value={hours}
-          onChange={(e) => setHours(e.target.value)}
-          className="w-28 rounded-lg border border-gray-200 px-3 py-2 text-sm"
-        />
-        <span className="text-sm text-gray-600">giờ không checkout</span>
-        <button
-          type="button"
-          onClick={() => void run()}
-          disabled={running}
-          className="px-4 py-2 bg-orange-600 text-white rounded-lg text-sm font-medium hover:bg-orange-700 disabled:opacity-50"
-        >
-          {running ? 'Đang chạy...' : 'Chạy nhắc giỏ'}
         </button>
       </div>
       {result ? <p className="text-sm text-gray-700">{result}</p> : null}

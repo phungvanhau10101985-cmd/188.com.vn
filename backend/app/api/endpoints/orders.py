@@ -1,5 +1,6 @@
 # backend/app/api/endpoints/orders.py - COMPLETE ORDER API WITH DEPOSIT
 import io
+import logging
 import re
 from fastapi import APIRouter, Depends, HTTPException, Query, Body, status, BackgroundTasks, Header, UploadFile, File, Form, Request
 from fastapi.responses import Response, StreamingResponse
@@ -8,7 +9,7 @@ from typing import List, Optional
 from datetime import datetime
 from decimal import Decimal
 
-from app.db.session import get_db
+from app.db.session import get_db, release_db_connection_for_slow_work
 from app import crud, models, schemas
 from app.crud.deposit_settings import apply_partial_deposit, clamp_partial_percent, get_min_amount, get_partial_percent
 from app.models.order import (
@@ -51,6 +52,8 @@ from app.services import checkout_fulfillment as checkout_fulfillment_svc
 from app.services import deposit_sla as deposit_sla_svc
 from app.services import review_reminder as review_reminder_svc
 from app.schemas import order_shipment as shipment_schemas
+
+logger = logging.getLogger(__name__)
 
 
 def _serialize_user_order(db: Session, order: models.Order) -> schemas.OrderResponse:
@@ -139,8 +142,20 @@ def _coerce_received_deposit_amount(raw: object, *, total: Decimal) -> Decimal:
     return amount.quantize(Decimal("0.01"))
 
 
-def _apply_admin_deposit_received(order: models.Order, received: Decimal) -> None:
+def _apply_admin_deposit_received(
+    db: Session,
+    order: models.Order,
+    received: Decimal,
+    *,
+    paid_at: Optional[datetime] = None,
+) -> None:
     """Ghi nhận cọc thực nhận và số tiền khách trả khi nhận hàng (total − cọc)."""
+    from app.services.deposit_offer import ADMIN_GRACE, SEPAY_GRACE, apply_deposit_offer
+
+    # Khách đã gửi form báo chuyển khoản thì tính theo giờ gửi, không theo giờ admin bấm duyệt.
+    apply_deposit_offer(
+        db, order, received, paid_at=paid_at, grace=SEPAY_GRACE if paid_at else ADMIN_GRACE
+    )
     total = _dec(order.total_amount)
     remaining = (total - received).quantize(Decimal("0.01"))
     if remaining < 0:
@@ -497,6 +512,12 @@ def read_order(
     return _serialize_user_order(db, order)
 
 # ========== ADMIN ORDER ENDPOINTS ==========
+def _parse_id_list(raw: Optional[str]) -> Optional[List[int]]:
+    if not raw:
+        return None
+    return [n for n in dict.fromkeys(int(x) for x in raw.split(",")) if n <= 2_147_483_647]
+
+
 @router.get("/admin/all", response_model=schemas.AdminOrderListResponse)
 def admin_get_orders(
     db: Session = Depends(get_db),
@@ -546,12 +567,19 @@ def admin_get_orders(
         max_length=120,
         description="Mốc ngày lọc theo dữ liệu admin nhập: confirmed|purchased|tq_order|tq_tracking|received_full|shipped|out_of_stock|returned|tag:<tên tag>. Bỏ trống = ngày khách đặt.",
     ),
+    match_item_ids: Optional[str] = Query(
+        None,
+        max_length=4000,
+        pattern=r"^\d{1,10}(,\d{1,10})*$",
+        description="ID dòng hàng từ tìm bằng ảnh, giống nhất trước, cách nhau dấu phẩy",
+    ),
 ):
     """
     Admin: Get all orders with filters + pagination
     """
     from app.services.purchase_flow import PurchaseFlowError
 
+    search_info: dict = {}
     try:
         items, filtered_total = crud.order.get_orders_admin_paginated(
             db=db,
@@ -575,6 +603,8 @@ def admin_get_orders(
             shop_name_chinese=shop_name_chinese,
             include_external_synced=include_external_synced,
             date_basis=date_basis,
+            match_item_ids=_parse_id_list(match_item_ids),
+            search_info=search_info,
         )
     except PurchaseFlowError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -589,6 +619,8 @@ def admin_get_orders(
             "filtered_total": filtered_total,
         },
     }
+    if (q or "").strip() or match_item_ids:
+        payload["search"] = search_info
     if (
         preset in ("deposited_no_ems", "awaiting_ship")
         or (include_external_synced and bool(purchase_stage))
@@ -680,6 +712,12 @@ def admin_purchase_export_excel(
     shop_name_chinese: Optional[str] = Query(None, max_length=200),
     q: Optional[str] = Query(None, description="Tra mã vận chuyển (TQ/EMS), mã đơn, mã SP, ID SP, mã 1688/Taobao, mã đơn TQ, tên hoặc SĐT khách"),
     date_basis: Optional[str] = Query(None, max_length=120),
+    match_item_ids: Optional[str] = Query(
+        None,
+        max_length=4000,
+        pattern=r"^\d{1,10}(,\d{1,10})*$",
+        description="ID dòng hàng từ tìm bằng ảnh, giống nhất trước, cách nhau dấu phẩy",
+    ),
 ):
     """Xuất Excel (.xlsx) danh sách đơn đặt & gửi theo trạng thái / tag / bộ lọc đã chọn."""
     from io import BytesIO
@@ -704,6 +742,7 @@ def admin_purchase_export_excel(
             q=q,
             include_external_synced=True,
             date_basis=date_basis,
+            match_item_ids=_parse_id_list(match_item_ids),
         )
     except purchase_flow.PurchaseFlowError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -729,6 +768,44 @@ def admin_purchase_export_excel(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@router.post("/admin/purchase/visual-search", response_model=schemas.order.PurchaseVisualSearchOut)
+def admin_purchase_visual_search(
+    db: Session = Depends(get_db),
+    current_admin: models.AdminUser = Depends(require_module_permission("orders", need="view")),
+    file: Optional[UploadFile] = File(None),
+    q: Optional[str] = Form(None, max_length=300),
+):
+    """Tìm dòng hàng trong đơn theo ảnh (file) hoặc theo nghĩa câu mô tả (q), giống nhất trước."""
+    from app.services import order_image_search as image_search
+
+    text = (q or "").strip()
+    if file is None and len(text) < 2:
+        raise HTTPException(status_code=400, detail="Cần gửi ảnh hoặc mô tả sản phẩm")
+    if not image_search.is_configured():
+        raise HTTPException(status_code=503, detail="Chưa cấu hình GEMINI_API_KEY trên server.")
+    raw = b""
+    if file is not None:
+        max_bytes = 10 * 1024 * 1024
+        raw = file.file.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise HTTPException(status_code=400, detail="Ảnh vượt quá 10 MB")
+    release_db_connection_for_slow_work(db)  # Gemini có thể trả lời chậm hàng chục giây
+    try:
+        vector = image_search.embed_image(raw) if file is not None else image_search.embed_text(text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="File không phải ảnh đọc được.") from exc
+    except image_search.EmbeddingError as exc:
+        logger.warning("visual-search: %s", exc)
+        raise HTTPException(status_code=502, detail="Gemini tạm thời không phản hồi, thử lại sau ít giây.") from exc
+    margin = image_search.IMAGE_SCORE_MARGIN if file is not None else image_search.TEXT_SCORE_MARGIN
+    ready, total = image_search.vector_progress(db)
+    return {
+        "item_ids": image_search.rank_order_items(db, vector, margin=margin),
+        "images_ready": ready,
+        "images_total": total,
+    }
 
 
 @router.get("/admin/order-tags")
@@ -2337,7 +2414,12 @@ def admin_confirm_deposit(
     
     if payment_data.is_confirmed and received is not None:
         payment.amount = received
-        _apply_admin_deposit_received(order, received)
+        _apply_admin_deposit_received(
+            db,
+            order,
+            received,
+            paid_at=payment.created_at if payment.payment_type == "deposit" else None,
+        )
         _append_deposit_confirm_admin_note(order, received, payment_data.confirmation_note)
         commission = affiliate_svc.grant_deposit_commission_for_order(db, order)
         shipment_svc.ensure_shipment_timeline(db, order)
@@ -2423,7 +2505,7 @@ def admin_confirm_deposit_manual(
         body.received_amount,
         total=_dec(order.total_amount),
     )
-    _apply_admin_deposit_received(order, received)
+    _apply_admin_deposit_received(db, order, received)
     _append_deposit_confirm_admin_note(
         order,
         received,

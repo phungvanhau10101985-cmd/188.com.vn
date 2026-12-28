@@ -7,10 +7,12 @@ import EmsDispatchModal from '@/components/admin/EmsDispatchModal';
 import ExternalOrderModal from '@/components/admin/ExternalOrderModal';
 import PurchaseSheetTable, { type QuickStatusCode } from '@/components/admin/PurchaseSheetTable';
 import PurchaseScanBar from '@/components/admin/PurchaseScanBar';
+import OrderImageSearchButton from '@/components/admin/OrderImageSearchButton';
 import OrderSourcesModal from '@/components/admin/OrderSourcesModal';
 import {
   adminOrderAPI,
   type AdminOrder,
+  type AdminOrderSearchMode,
   type DepositedNoEmsReceivable,
   type EmsDispatchDateGroup,
   type EmsDispatchResult,
@@ -396,6 +398,38 @@ function orderMatchesSearchInstant(order: AdminOrder, rawQuery: string): boolean
     .every((tok) => haystackMatchesToken(hay, hayCompact, tok));
 }
 
+type VisualMatch = {
+  kind: 'image' | 'text';
+  /** Tên ảnh hoặc câu mô tả đã gửi đi tìm. */
+  label: string;
+  previewUrl?: string;
+  itemIds: number[];
+  /** Số ảnh trong đơn đã có vector / tổng — chưa đủ thì báo để biết có thể sót. */
+  imagesReady: number;
+  imagesTotal: number;
+};
+
+/** Thu ảnh về tối đa 1280px trước khi gửi: ảnh điện thoại thường vượt giới hạn 5 MB. */
+async function shrinkSearchImage(file: File): Promise<File> {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, 1280 / Math.max(bitmap.width, bitmap.height));
+    if (scale === 1 && file.size < 1_500_000) return file;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return file;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.88));
+    return blob ? new File([blob], 'search.jpg', { type: 'image/jpeg' }) : file;
+  } catch {
+    return file;
+  }
+}
+
 function tagPillPalette(tag: string): PillPalette {
   const k = tag.trim().toLowerCase();
   if (k === 'sửa cod') {
@@ -445,6 +479,10 @@ export default function UnshippedReceivablePage() {
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
+  const [searchMode, setSearchMode] = useState<AdminOrderSearchMode>('exact');
+  const [matchedItemIds, setMatchedItemIds] = useState<ReadonlySet<number>>(new Set());
+  const [visualMatch, setVisualMatch] = useState<VisualMatch | null>(null);
+  const [visualBusy, setVisualBusy] = useState<'image' | 'text' | null>(null);
   const [dateFilterMode, setDateFilterMode] = useState<OrderDateFilterMode>('all');
   const [selectedDayYmd, setSelectedDayYmd] = useState<string>(() => formatYmd(new Date()));
   const [selectedWeekMondayYmd, setSelectedWeekMondayYmd] = useState<string>(() => getCurrentWeekYmd().fromYmd);
@@ -492,6 +530,7 @@ export default function UnshippedReceivablePage() {
   const loadSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
   const lastSearchSyncRef = useRef(0);
+  const visualAbortRef = useRef<AbortController | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const dateFilterRef = useRef<HTMLDivElement>(null);
 
@@ -705,6 +744,7 @@ export default function UnshippedReceivablePage() {
         date_to: dateToParam,
         date_basis: dateBasis,
         q: appliedSearch || undefined,
+        match_item_ids: visualMatch?.itemIds,
         skip: (page - 1) * PAGE_SIZE,
         limit: PAGE_SIZE,
         signal: ac.signal,
@@ -717,6 +757,8 @@ export default function UnshippedReceivablePage() {
         return;
       }
       setOrders(data.items);
+      setSearchMode(data.search?.mode ?? 'exact');
+      setMatchedItemIds(new Set(data.search?.matched_item_ids ?? []));
       setSelectedOrderCache((prev) => {
         const next = { ...prev };
         for (const o of data.items) {
@@ -747,6 +789,7 @@ export default function UnshippedReceivablePage() {
     selectedStages,
     selectedTags,
     shopFilter,
+    visualMatch,
   ]);
 
   const handleSyncGoogleSheet = async () => {
@@ -801,6 +844,73 @@ export default function UnshippedReceivablePage() {
     return () => window.clearTimeout(timer);
   }, [search, appliedSearch]);
 
+  const clearVisualMatch = useCallback(() => {
+    visualAbortRef.current?.abort();
+    visualAbortRef.current = null;
+    setVisualBusy(null);
+    setVisualMatch(null);
+    setPage(1);
+  }, []);
+
+  useEffect(() => () => visualAbortRef.current?.abort(), []);
+
+  // Ảnh xem trước là blob URL: trả bộ nhớ khi đổi ảnh / bỏ tìm / rời trang.
+  useEffect(() => {
+    const url = visualMatch?.previewUrl;
+    return () => {
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [visualMatch]);
+
+  const runVisualSearch = async (input: { file: File } | { q: string }) => {
+    visualAbortRef.current?.abort();
+    const ac = new AbortController();
+    visualAbortRef.current = ac;
+    const isImage = 'file' in input;
+    setVisualBusy(isImage ? 'image' : 'text');
+    try {
+      const file = isImage ? await shrinkSearchImage(input.file) : undefined;
+      if (ac.signal.aborted) return;
+      const res = await adminOrderAPI.visualSearchPurchase({
+        file,
+        q: isImage ? undefined : input.q,
+        signal: ac.signal,
+      });
+      if (ac.signal.aborted) return;
+      if (res.item_ids.length === 0) {
+        notify(
+          'err',
+          res.images_ready < res.images_total
+            ? `Đang chuẩn bị ảnh trong đơn (${res.images_ready}/${res.images_total}), thử lại sau ít phút.`
+            : 'Không tìm thấy sản phẩm giống.',
+        );
+        return;
+      }
+      setVisualMatch({
+        kind: isImage ? 'image' : 'text',
+        label: isImage ? 'Ảnh đã gửi' : input.q,
+        previewUrl: file ? URL.createObjectURL(file) : undefined,
+        itemIds: res.item_ids,
+        imagesReady: res.images_ready,
+        imagesTotal: res.images_total,
+      });
+      // Câu mô tả đã chuyển thành danh sách SP gần nghĩa; giữ lại chữ sẽ lọc về rỗng như cũ.
+      if (!isImage) {
+        setSearch('');
+        setAppliedSearch('');
+      }
+      setPage(1);
+    } catch (err: unknown) {
+      if (ac.signal.aborted) return;
+      notify('err', err instanceof Error ? err.message : 'Không tìm được sản phẩm giống');
+    } finally {
+      if (visualAbortRef.current === ac) {
+        visualAbortRef.current = null;
+        setVisualBusy(null);
+      }
+    }
+  };
+
   const handleExportExcel = async () => {
     setExporting(true);
     try {
@@ -819,6 +929,7 @@ export default function UnshippedReceivablePage() {
           order_channel: platformOrderChannel,
           external_source_id: platformExternalSourceId,
           q: appliedSearch || undefined,
+          match_item_ids: visualMatch?.itemIds,
         });
       } else if (exportTarget === 'preset:awaiting_ship') {
         await adminOrderAPI.exportPurchaseExcel({ preset: 'awaiting_ship' });
@@ -1000,14 +1111,16 @@ export default function UnshippedReceivablePage() {
 
   // Khi toàn bộ kết quả đã nằm trên trang hiện tại và người dùng đang gõ thêm ký tự, lọc tức thì 0ms trước khi server trả kết quả xác nhận.
   const trimmedSearch = search.trim();
-  const useInstantNarrow =
+  const canNarrow =
     trimmedSearch.length > 0 &&
     trimmedSearch !== appliedSearch &&
+    searchMode === 'exact' &&
     filteredTotal <= orders.length &&
     (!appliedSearch || trimmedSearch.toLowerCase().includes(appliedSearch.toLowerCase()));
-  const displayedOrders = useInstantNarrow
-    ? orders.filter((o) => orderMatchesSearchInstant(o, trimmedSearch))
-    : orders;
+  const narrowedOrders = canNarrow ? orders.filter((o) => orderMatchesSearchInstant(o, trimmedSearch)) : [];
+  // Ở đây chỉ so được mã / khách; không ra gì có thể là đang gõ mô tả → chờ server, đừng báo «không có».
+  const useInstantNarrow = narrowedOrders.length > 0;
+  const displayedOrders = useInstantNarrow ? narrowedOrders : orders;
   const displayedTotal = useInstantNarrow ? displayedOrders.length : filteredTotal;
 
   const totalPages = Math.max(1, Math.ceil(displayedTotal / PAGE_SIZE));
@@ -1042,6 +1155,7 @@ export default function UnshippedReceivablePage() {
             !shopFilter &&
             dateFilterMode !== 'range' &&
             !appliedSearch &&
+            !visualMatch &&
             page === 1;
           setSelectedStages([]);
           setSelectedTags([]);
@@ -1051,7 +1165,7 @@ export default function UnshippedReceivablePage() {
           }
           setSearch('');
           setAppliedSearch('');
-          setPage(1);
+          clearVisualMatch();
           refreshCounts();
           refreshTags();
           if (alreadyDefault) {
@@ -1478,9 +1592,10 @@ export default function UnshippedReceivablePage() {
 
       <div className="mt-3">
         <label htmlFor="unshipped-search" className="sr-only">
-          Tìm mã vận chuyển, mã đơn, mã sản phẩm, ID sản phẩm, mã Taobao hoặc 1688, tên hoặc số điện thoại
+          Tìm theo mô tả sản phẩm, màu, size, mã vận chuyển, mã đơn, mã sản phẩm, mã Taobao hoặc 1688, tên hoặc số điện thoại
         </label>
-        <div className="relative">
+        <div className="flex items-stretch gap-2">
+        <div className="relative min-w-0 flex-1">
           <input
             id="unshipped-search"
             type="text"
@@ -1496,7 +1611,13 @@ export default function UnshippedReceivablePage() {
                 setPage(1);
               }
             }}
-            placeholder="Gõ mã VC, mã đơn, mã SP, ID SP, mã 1688/Taobao, mã đơn TQ, tên, SĐT — tự lọc ngay không cần Enter"
+            onPaste={(e) => {
+              const image = Array.from(e.clipboardData.files).find((f) => f.type.startsWith('image/'));
+              if (!image) return;
+              e.preventDefault();
+              void runVisualSearch({ file: image });
+            }}
+            placeholder="Gõ mô tả (áo khoác nữ, size xl, màu đen) hoặc mã VC, mã đơn, mã SP, tên, SĐT"
             className="w-full rounded-lg border border-gray-300 bg-white py-2 pl-3 pr-36 text-sm focus:border-[#ea580c] focus:outline-none focus:ring-1 focus:ring-[#ea580c]"
           />
           {search.trim() ? (
@@ -1528,6 +1649,52 @@ export default function UnshippedReceivablePage() {
             </div>
           ) : null}
         </div>
+        <OrderImageSearchButton
+          busy={visualBusy === 'image'}
+          onImage={(file) => void runVisualSearch({ file })}
+        />
+        </div>
+
+        {visualMatch ? (
+          <div className="mt-1.5 flex flex-wrap items-center gap-2 rounded-lg border border-orange-200 bg-orange-50 px-2.5 py-1.5 text-xs text-gray-700">
+            {visualMatch.previewUrl ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={visualMatch.previewUrl} alt="Ảnh đang tìm" className="h-9 w-9 rounded object-cover" />
+            ) : null}
+            <span>
+              {visualMatch.kind === 'image' ? 'Đơn có sản phẩm giống ảnh' : `Đơn có sản phẩm gần nghĩa «${visualMatch.label}»`}
+              , giống nhất ở trên. Gõ thêm màu, size để lọc tiếp.
+              {visualMatch.imagesReady < visualMatch.imagesTotal
+                ? ` Mới chuẩn bị xong ${visualMatch.imagesReady}/${visualMatch.imagesTotal} ảnh trong đơn, có thể còn sót.`
+                : ''}
+            </span>
+            <button type="button" onClick={clearVisualMatch} className="font-semibold text-[#ea580c] hover:underline">
+              {visualMatch.kind === 'image' ? 'Bỏ tìm theo ảnh' : 'Bỏ tìm theo nghĩa'}
+            </button>
+          </div>
+        ) : null}
+
+        {appliedSearch && !refreshing && !visualMatch && (searchMode !== 'exact' || filteredTotal === 0) ? (
+          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-gray-600">
+            {filteredTotal > 0 ? (
+              <span>
+                {searchMode === 'partial'
+                  ? 'Không có đơn khớp hết mô tả. Đang hiện các đơn khớp nhiều ý nhất.'
+                  : 'Không có đơn khớp đúng dấu. Đang hiện kết quả khi bỏ qua dấu.'}
+              </span>
+            ) : null}
+            {/\p{L}{2,}/u.test(appliedSearch) ? (
+              <button
+                type="button"
+                onClick={() => void runVisualSearch({ q: appliedSearch })}
+                disabled={visualBusy !== null}
+                className="font-semibold text-[#ea580c] hover:underline disabled:opacity-60"
+              >
+                {visualBusy === 'text' ? 'Đang tìm theo nghĩa…' : 'Tìm theo nghĩa bằng AI'}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
       <section className="mt-3" aria-label="Danh sách đơn chưa gửi">
@@ -1559,6 +1726,7 @@ export default function UnshippedReceivablePage() {
               selectedStages[0] === 'all_orders' &&
               selectedTags.length === 0 &&
               !shopFilter &&
+              !visualMatch &&
               !platformFilter &&
               dateFilterMode === 'all'
             ) ? (
@@ -1568,6 +1736,7 @@ export default function UnshippedReceivablePage() {
                   setSelectedStages(['all_orders']);
                   setSelectedTags([]);
                   setShopFilter(null);
+                  clearVisualMatch();
                   setPlatformFilter('');
                   setDateFilterMode('all');
                   setDateBasisOverride(null);
@@ -2131,6 +2300,7 @@ export default function UnshippedReceivablePage() {
               activeShopFilter={shopFilter}
               activeDateFilter={activeDateFilter}
               searchQuery={trimmedSearch || appliedSearch}
+              matchedItemIds={matchedItemIds}
               onFilterShop={(shopName) => {
                 setShopFilter((cur) => (cur?.toLowerCase() === shopName.toLowerCase() ? null : shopName));
                 setPage(1);

@@ -456,7 +456,7 @@ export default function SaleCalendarSettingsPanel({ embedded = false }: SaleCale
           <>
             <h2 className="text-lg font-bold text-gray-900">Sale ngày trùng tháng (site-wide)</h2>
             <p className="text-sm text-gray-600 mt-1">
-              Bật/tắt từng ngày {`{tháng}/{tháng}`} hoặc đặt sale một ngày bất kỳ. Cộng dồn với mã ví/sinh nhật/hạng
+              Bật/tắt từng ngày {`{tháng}/{tháng}`} hoặc đặt sale một ngày bất kỳ. Dùng chung với một ưu đãi lợi nhất (mã ví, sinh nhật hoặc hạng)
               — tổng giảm tối đa 15% giá gốc đơn. Favicon / ảnh đại diện trong app tự đổi theo{' '}
               <a href="#ai-icons" className="font-medium text-amber-800 underline">
                 icon AI vuông

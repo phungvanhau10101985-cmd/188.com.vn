@@ -210,7 +210,11 @@ class MigrationManager:
         if t == Text:
             return "TEXT" + default_empty
         if t == DateTime:
-            return "DATETIME" + default_empty if not IS_POSTGRESQL else "TIMESTAMP" + default_empty
+            if not IS_POSTGRESQL:
+                return "DATETIME" + default_empty
+            # Thiếu WITH TIME ZONE thì giờ đọc lên mất múi giờ, code hiểu là UTC → lệch 7 tiếng.
+            tz = " WITH TIME ZONE" if col.type.timezone else ""
+            return f"TIMESTAMP{tz}{default_empty}"
         impl = getattr(col.type, "impl", None)
         if t == Date or impl == Date or getattr(impl, "__visit_name__", None) == "date":
             return "DATE" + default_empty
@@ -221,6 +225,33 @@ class MigrationManager:
         if t == EnumType:
             return "VARCHAR(50)" + default_empty
         return "TEXT" + default_empty
+
+    def _orders_deadlines_with_time_zone(self, conn, existing_columns) -> None:
+        """Các mốc hạn trên orders từng được thêm thiếu múi giờ; giá trị cũ là giờ của phiên Postgres."""
+        if not IS_POSTGRESQL:
+            return
+        deadlines = {
+            "stock_hold_expires_at",
+            "stock_hold_released_at",
+            "deposit_offer_expires_at",
+            "deposit_offer_applied_at",
+        }
+        for col in existing_columns:
+            name = col["name"]
+            if name not in deadlines or getattr(col["type"], "timezone", False):
+                continue
+            try:
+                conn.execute(
+                    text(
+                        f"ALTER TABLE orders ALTER COLUMN {name} TYPE TIMESTAMP WITH TIME ZONE "
+                        f"USING {name} AT TIME ZONE current_setting('TimeZone')"
+                    )
+                )
+                conn.commit()
+                logger.info("  orders.%s → TIMESTAMP WITH TIME ZONE", name)
+            except Exception as e:
+                logger.warning("  orders.%s giữ kiểu cũ: %s", name, e)
+                conn.rollback()
 
     def migrate_orders_sync_columns(self) -> bool:
         """Thêm mọi cột thiếu của bảng orders theo model Order."""
@@ -233,6 +264,7 @@ class MigrationManager:
                 return True
             existing_names = {col['name'] for col in existing_columns}
             with engine.connect() as conn:
+                self._orders_deadlines_with_time_zone(conn, existing_columns)
                 for col in Order.__table__.columns:
                     if col.name in existing_names:
                         continue
@@ -1640,6 +1672,20 @@ class MigrationManager:
             logger.warning("migrate_product_search_document_trgm: %s", e)
             return True
 
+    def migrate_order_items_search_text(self) -> bool:
+        """Chuẩn hóa mô tả/màu/size của dòng đơn cũ để tìm theo chữ (chỉ chạy trên dòng chưa có)."""
+        try:
+            from app.services.order_item_search import backfill_search_text
+
+            with engine.connect() as conn:
+                updated = backfill_search_text(conn)
+            if updated:
+                logger.info("✅ order_items.search_text backfill: %s dòng", updated)
+            return True
+        except Exception as e:
+            logger.warning("migrate_order_items_search_text: %s", e)
+            return True
+
     def migrate_strip_oos_source_variants_with_warehouse(self) -> bool:
         """Một lần: SP gốc đang hết nguồn nhưng còn kho thanh lý thì cất và xóa colors/sizes."""
         backfill_name = "strip_oos_source_variants_warehouse_v1"
@@ -1942,6 +1988,14 @@ class MigrationManager:
         results['user_promotion_grants_create'] = self._create_table_if_not_exists(
             "user_promotion_grants", UserPromotionGrant
         )
+        from app.models.customer_reminder import CustomerReminderLog
+
+        results['customer_reminder_logs_create'] = self._create_table_if_not_exists(
+            "customer_reminder_logs", CustomerReminderLog
+        )
+        from app.models.email_outbox import EmailOutbox
+
+        results['email_outbox_create'] = self._create_table_if_not_exists("email_outbox", EmailOutbox)
         results['promotion_usages_sync'] = self._sync_table_columns("promotion_usages", PromotionUsage)
         results['welcome_promo_seed'] = self._seed_welcome_promotion()
         results['welcome_grants_backfill'] = self._backfill_welcome_promotion_grants()
@@ -1990,6 +2044,14 @@ class MigrationManager:
         from app.models.product_outfit_pick import ProductOutfitPick
         from app.models.product_outfit_visual import ProductOutfitVisual
 
+        from app.models.order_image_vector import OrderImageVector
+
+        results['order_image_vectors_create'] = self._create_table_if_not_exists(
+            "order_image_vectors", OrderImageVector
+        )
+        results['order_image_vectors_sync'] = self._sync_table_columns(
+            "order_image_vectors", OrderImageVector
+        )
         results['product_outfit_visuals_create'] = self._create_table_if_not_exists(
             "product_outfit_visuals", ProductOutfitVisual
         )
@@ -2024,6 +2086,7 @@ class MigrationManager:
         )
         results['order_items_product_id_index'] = self.migrate_order_items_product_id_index()
         results['product_search_document_trgm'] = self.migrate_product_search_document_trgm()
+        results['order_items_search_text'] = self.migrate_order_items_search_text()
 
         from app.models.home_recommendation_snapshot import UserHomeRecommendationSnapshot
 

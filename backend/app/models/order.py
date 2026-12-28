@@ -1,5 +1,5 @@
 # backend/app/models/order.py - COMPLETE WITH FIXED RELATIONSHIPS
-from sqlalchemy import Column, Integer, String, Boolean, Date, DateTime, Enum, Text, Float, ForeignKey, JSON, Numeric
+from sqlalchemy import Column, Integer, String, Boolean, Date, DateTime, Enum, Text, Float, ForeignKey, JSON, Numeric, event, inspect
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 import enum
@@ -118,6 +118,10 @@ class Order(Base):
     deposit_reminded_at_20h = Column(DateTime(timezone=True), nullable=True)
     deposit_hold_overdue = Column(Boolean, nullable=False, default=False, index=True)
     stock_hold_released_at = Column(DateTime(timezone=True), nullable=True)
+    # Ưu đãi cọc sớm (nhắc lần 2): trừ vào tiền còn lại nếu cọc trước hạn — xem services/deposit_offer.py.
+    deposit_offer_amount = Column(Numeric(12, 2), nullable=True)
+    deposit_offer_expires_at = Column(DateTime(timezone=True), nullable=True)
+    deposit_offer_applied_at = Column(DateTime(timezone=True), nullable=True)
     deposit_exception = Column(Boolean, nullable=False, default=False, index=True)
     deposit_exception_note = Column(Text, nullable=True)
     
@@ -245,6 +249,9 @@ class OrderItem(Base):
     warehouse_stock_reserved_at = Column(DateTime(timezone=True), nullable=True)
     warehouse_stock_deducted_at = Column(DateTime(timezone=True), nullable=True)
     warehouse_stock_additive = Column(Boolean, nullable=False, default=False)
+
+    # Mô tả + màu + size đã chuẩn hóa để tìm theo chữ — tự ghi khi lưu dòng (xem services/order_item_search.py).
+    search_text = Column(Text, nullable=True)
     
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     
@@ -308,6 +315,23 @@ class OrderItem(Base):
         if self.weight_grams_snapshot and int(self.weight_grams_snapshot) > 0:
             return int(self.weight_grams_snapshot)
         return None
+
+
+@event.listens_for(OrderItem, "before_insert")
+def _order_item_search_text_on_insert(_mapper, connection, target):
+    from app.services.order_item_search import refresh_item_before_save
+
+    refresh_item_before_save(connection, target)
+
+
+@event.listens_for(OrderItem, "before_update")
+def _order_item_search_text_on_update(_mapper, connection, target):
+    from app.services.order_item_search import ITEM_SOURCE_FIELDS, refresh_item_before_save
+
+    attrs = inspect(target).attrs
+    if any(attrs[f].history.has_changes() for f in ITEM_SOURCE_FIELDS):
+        refresh_item_before_save(connection, target)
+
 
 class Payment(Base):
     __tablename__ = "payments"

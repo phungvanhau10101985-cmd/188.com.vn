@@ -30,6 +30,7 @@ from app.schemas.promotion import (
     PromotionVoucherListResponse,
     WelcomeEligibilityResponse,
 )
+from app.services import customer_reminders as reminder_svc
 from app.services import promotion_grants as grant_svc
 from app.services.promotion_cron import run_daily_promotion_cron, run_daily_voucher_grants
 
@@ -43,6 +44,18 @@ def _require_cron_secret(authorization: str | None) -> None:
     scheme, _, token = (authorization or "").partition(" ")
     if scheme.lower() != "bearer" or not secret_equals(token, expected):
         raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _run_cart_reminders(db: Session) -> dict:
+    result = reminder_svc.run_customer_reminders(db, flows=("cart",))
+    if result.get("reason") == "disabled":
+        raise HTTPException(
+            status_code=400,
+            detail="Nhắc khách tự động đang tắt (CUSTOMER_REMINDERS_ENABLED trong backend/.env).",
+        )
+    if result.get("reason") == "quiet_hours":
+        raise HTTPException(status_code=400, detail="Email nhắc chỉ gửi từ 8h đến 21h.")
+    return {"granted": 0, "skipped": result["skipped"], "emails_sent": result["sent"]}
 
 
 def _welcome_to_eligibility(status: dict) -> WelcomeEligibilityResponse:
@@ -289,10 +302,7 @@ def admin_grant_segment(
     elif segment == "welcome_backfill":
         result = grant_svc.process_welcome_backfill(db)
     elif segment == "cart_abandon":
-        result = grant_svc.process_cart_abandon_grants_for_all(
-            db,
-            abandon_hours=payload.abandon_hours or 24,
-        )
+        result = _run_cart_reminders(db)
     else:
         raise HTTPException(status_code=400, detail="Segment không hỗ trợ.")
     return AdminGrantSegmentResponse(**result)
@@ -300,14 +310,37 @@ def admin_grant_segment(
 
 @router.get("/cron/cart-abandon", response_model=AdminGrantSegmentResponse)
 def cron_cart_abandon_grants(
-    abandon_hours: int = Query(24, ge=6, le=168),
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ):
-    """Cron: tặng mã nhắc giỏ hàng. Authorization: Bearer CRON_SECRET."""
+    """Cron cũ, giữ tương thích: chạy riêng luồng nhắc giỏ. Authorization: Bearer CRON_SECRET."""
     _require_cron_secret(authorization)
-    result = grant_svc.process_cart_abandon_grants_for_all(db, abandon_hours=abandon_hours)
-    return AdminGrantSegmentResponse(**result)
+    return AdminGrantSegmentResponse(**_run_cart_reminders(db))
+
+
+@router.get("/cron/customer-reminders")
+def cron_customer_reminders(
+    dry_run: bool = Query(False, description="Chỉ đếm khách sẽ được nhắc, không gửi và không ghi gì"),
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """Cron mỗi 15 phút: nhắc giỏ chưa đặt + đơn chưa cọc. Authorization: Bearer CRON_SECRET."""
+    _require_cron_secret(authorization)
+    return reminder_svc.run_customer_reminders(db, dry_run=dry_run)
+
+
+@router.get("/admin/reminders")
+def admin_reminder_overview(
+    days: int = Query(30, ge=1, le=180),
+    db: Session = Depends(get_db),
+    _: AdminUser = Depends(require_module_permission("promotions")),
+):
+    """Xem trước danh sách sắp nhắc (không gửi) và hiệu quả các lần đã gửi."""
+    return {
+        "preview": reminder_svc.run_customer_reminders(db, dry_run=True),
+        "stats": reminder_svc.reminder_stats(db, days=days),
+        "days": days,
+    }
 
 
 @router.get("/cron/comeback", response_model=AdminGrantSegmentResponse)

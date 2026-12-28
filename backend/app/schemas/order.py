@@ -150,6 +150,9 @@ class OrderResponse(BaseModel):
     actual_delivery: Optional[datetime]
     stock_hold_expires_at: Optional[datetime] = None
     deposit_hold_overdue: bool = False
+    deposit_offer_amount: Optional[Decimal] = None
+    deposit_offer_expires_at: Optional[datetime] = None
+    deposit_offer_applied_at: Optional[datetime] = None
     deposit_exception: bool = False
     deposit_exception_note: Optional[str] = None
     
@@ -266,9 +269,23 @@ class DepositedNoEmsReceivable(BaseModel):
     periods: List[ReceivablePeriodStat] = []
 
 
+class AdminOrderSearchInfo(BaseModel):
+    """exact = khớp đủ | loose = khớp khi bỏ qua dấu | partial = không có đơn khớp hết, đang hiện đơn gần nhất."""
+    mode: str = "exact"
+    matched_item_ids: List[int] = []
+
+
+class PurchaseVisualSearchOut(BaseModel):
+    """Kết quả tìm bằng vector ảnh: dòng hàng trong đơn, giống nhất trước."""
+    item_ids: List[int] = []
+    images_ready: int = 0
+    images_total: int = 0
+
+
 class AdminOrderListResponse(BaseModel):
     items: List[AdminOrderResponse]
     pagination: AdminOrderListPagination
+    search: Optional[AdminOrderSearchInfo] = None
     receivable: Optional[DepositedNoEmsReceivable] = None
 
 
@@ -298,6 +315,7 @@ class AdminOrderStats(BaseModel):
     orders_including_cancelled: int = 0
     pending_orders: int
     waiting_deposit_orders: int
+    deposit_overdue_orders: int = 0
     deposit_paid_orders: int
     confirmed_orders: int
     processing_orders: int

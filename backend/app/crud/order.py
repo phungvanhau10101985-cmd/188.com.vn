@@ -1,6 +1,6 @@
 # backend/app/crud/order.py - COMPLETE ORDER CRUD WITH DEPOSIT
 from sqlalchemy.orm import Session, selectinload
-from sqlalchemy import and_, case, exists, or_, func, desc, nullslast
+from sqlalchemy import and_, case, exists, or_, func, desc, nullslast, select
 from typing import List, Optional, Dict, Any
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -349,6 +349,41 @@ def _admin_search_pk(needle: str) -> Optional[int]:
     return None
 
 
+def _description_match_clause(search_mode: str, q: str, min_score: Optional[int] = None):
+    """Điều kiện trên OrderItem.search_text cho một mức tìm: exact | prefix | loose | partial."""
+    from app.services.order_item_search import like_groups
+
+    groups = like_groups(
+        q,
+        prefix_last=search_mode != "exact",
+        ignore_accents=search_mode in ("loose", "partial"),
+    )
+    if not groups:
+        return None
+    clauses = [or_(*(OrderItem.search_text.like(p) for p in patterns)) for patterns in groups]
+    if search_mode != "partial":
+        return and_(*clauses)
+    if min_score is None:
+        return None
+    return _description_score(clauses) >= min_score
+
+
+def _description_score(clauses):
+    score = case((clauses[0], 1), else_=0)
+    for clause in clauses[1:]:
+        score = score + case((clause, 1), else_=0)
+    return score
+
+
+def _description_partial_score_expr(q: str):
+    from app.services.order_item_search import like_groups
+
+    groups = like_groups(q, prefix_last=True, ignore_accents=True)
+    return _description_score(
+        [or_(*(OrderItem.search_text.like(p) for p in patterns)) for patterns in groups]
+    )
+
+
 def _admin_orders_filtered_query(
     db: Session,
     *,
@@ -370,6 +405,9 @@ def _admin_orders_filtered_query(
     shop_name_chinese: Optional[str] = None,
     include_external_synced: bool = False,
     date_basis: Optional[str] = None,
+    match_item_ids: Optional[List[int]] = None,
+    search_mode: str = "exact",
+    search_min_score: Optional[int] = None,
 ):
     """Query đơn admin sau bộ lọc (chưa order/limit)."""
     query = db.query(Order)
@@ -475,13 +513,22 @@ def _admin_orders_filtered_query(
         if date_to:
             query = query.filter(Order.created_at <= _aware_vn(date_to))
 
+    if match_item_ids is not None:
+        query = query.filter(
+            exists().where(OrderItem.order_id == Order.id, OrderItem.id.in_(match_item_ids))
+        )
+
     term = (q or "").strip()
     if term:
         from app.models.order_shipment import EmsShippingRecord
 
         # Hỗ trợ gõ liền hoặc nhiều cụm số/chữ cách nhau bằng dấu cách: mỗi cụm đều phải khớp để thu hẹp dần kết quả.
         # Mỗi cụm khớp mã đơn, khách, mã VC, mã SP, ID SP, mã/link 1688-Taobao hoặc mã đơn TQ.
-        for tok in [t for t in term.split() if t]:
+        code_clauses = []
+        tokens = term.split()
+        # Nhiều từ mà không có cụm số nào = câu mô tả / tên khách: khỏi dò bảng mã VC, link (chậm, vô ích).
+        words_only = len(tokens) > 1 and not re.search(r"\d{3,}", term)
+        for tok in tokens:
             needles = admin_order_search_needles(tok)
             item_clauses = []
             product_clauses = []
@@ -498,7 +545,6 @@ def _admin_orders_filtered_query(
                         OrderItem.tq_order_no.ilike(like),
                         func.replace(func.coalesce(OrderItem.tq_order_no, ""), " ", "").ilike(compact_like),
                         OrderItem.product_sku_snapshot.ilike(like),
-                        OrderItem.source_url.ilike(like),
                     ]
                 )
                 product_clauses.extend(
@@ -506,9 +552,12 @@ def _admin_orders_filtered_query(
                         Product.code.ilike(like),
                         Product.product_id.ilike(like),
                         Product.base_sku.ilike(like),
-                        Product.link_default.ilike(like),
                     ]
                 )
+                # Link chỉ so khi có số: chữ «ao», «m» có sẵn trong mọi link taobao.com.
+                if any(ch.isdigit() for ch in needle):
+                    item_clauses.append(OrderItem.source_url.ilike(like))
+                    product_clauses.append(Product.link_default.ilike(like))
                 ems_clauses.extend(
                     [
                         EmsShippingRecord.ems_tracking_code.ilike(like),
@@ -530,6 +579,9 @@ def _admin_orders_filtered_query(
                 if pk is not None:
                     item_clauses.append(OrderItem.product_id == pk)
                     product_clauses.append(Product.id == pk)
+            if words_only:
+                code_clauses.append(or_(*order_clauses))
+                continue
             has_item_match = exists().where(
                 OrderItem.order_id == Order.id,
                 or_(*item_clauses),
@@ -543,7 +595,7 @@ def _admin_orders_filtered_query(
                 EmsShippingRecord.order_id == Order.id,
                 or_(*ems_clauses),
             )
-            query = query.filter(
+            code_clauses.append(
                 or_(
                     *order_clauses,
                     has_item_match,
@@ -551,6 +603,16 @@ def _admin_orders_filtered_query(
                     has_ems_match,
                 )
             )
+
+        # Hoặc: có một dòng hàng khớp toàn bộ mô tả (tên, màu, size đã đặt…).
+        search_clause = and_(*code_clauses)
+        description = _description_match_clause(search_mode, term, search_min_score)
+        if description is not None:
+            same_item = [OrderItem.order_id == Order.id, description]
+            if match_item_ids is not None:
+                same_item.append(OrderItem.id.in_(match_item_ids))
+            search_clause = or_(search_clause, exists().where(*same_item))
+        query = query.filter(search_clause)
 
     return query
 
@@ -760,10 +822,17 @@ def get_orders_admin_paginated(
     shop_name_chinese: Optional[str] = None,
     include_external_synced: bool = False,
     date_basis: Optional[str] = None,
+    match_item_ids: Optional[List[int]] = None,
+    search_info: Optional[Dict[str, Any]] = None,
 ) -> tuple[List[Order], int]:
-    """Admin: danh sách đơn + tổng sau lọc (phân trang)."""
-    query = _admin_orders_filtered_query(
-        db,
+    """
+    Admin: danh sách đơn + tổng sau lọc (phân trang).
+
+    `q` không khớp gì thì nới dần: khớp đủ từ → từ cuối gõ dở → bỏ qua dấu → khớp gần đúng.
+    `match_item_ids`: order_items.id tìm bằng vector ảnh (giống nhất trước). `search_info` (nếu truyền) nhận
+    `mode` = exact | loose | partial và `matched_item_ids` của trang đang xem.
+    """
+    filters: Dict[str, Any] = dict(
         status=status,
         payment_status=payment_status,
         requires_deposit=requires_deposit,
@@ -774,7 +843,6 @@ def get_orders_admin_paginated(
         deposit_preset=deposit_preset,
         date_from=date_from,
         date_to=date_to,
-        q=q,
         order_channel=order_channel,
         external_source_id=external_source_id,
         purchase_stage=purchase_stage,
@@ -782,8 +850,40 @@ def get_orders_admin_paginated(
         shop_name_chinese=shop_name_chinese,
         include_external_synced=include_external_synced,
         date_basis=date_basis,
+        match_item_ids=match_item_ids,
     )
+    query = _admin_orders_filtered_query(db, q=q, **filters)
     filtered_total = query.count()
+    term = (q or "").strip()
+    search_mode = "exact"
+    min_score: Optional[int] = None
+    if term and filtered_total == 0:
+        from app.services.order_item_search import like_groups, partial_min_score
+
+        group_count = len(like_groups(term))
+        for mode in ("prefix", "loose", "partial") if group_count else ():
+            if mode == "partial":
+                min_score = partial_min_score(group_count)
+                if min_score is None:
+                    break
+                scope = _admin_orders_filtered_query(db, **filters).with_entities(Order.id)
+                best_query = db.query(func.max(_description_partial_score_expr(term))).filter(
+                    OrderItem.order_id.in_(scope)
+                )
+                if match_item_ids is not None:
+                    best_query = best_query.filter(OrderItem.id.in_(match_item_ids))
+                best = best_query.scalar() or 0
+                if best < min_score:
+                    break
+                # Chỉ giữ nhóm sát nhất, tránh đổ cả trăm đơn chỉ trúng «áo nữ».
+                min_score = max(min_score, best - 1)
+            candidate = _admin_orders_filtered_query(
+                db, q=q, search_mode=mode, search_min_score=min_score, **filters
+            )
+            filtered_total = candidate.count()
+            if filtered_total:
+                query, search_mode = candidate, mode
+                break
     stage_list = [s.strip() for s in str(purchase_stage or "").split(",") if s.strip()]
     if "shipped" in stage_list:
         # Đơn đã gửi: gửi gần nhất lên trên
@@ -807,7 +907,46 @@ def get_orders_admin_paginated(
         )
     else:
         ordered = _admin_orders_ordered(query, preset)
+    relevance = []
+    if search_mode == "partial":
+        relevance.append(
+            select(func.max(_description_partial_score_expr(term)))
+            .where(OrderItem.order_id == Order.id)
+            .correlate(Order)
+            .scalar_subquery()
+            .desc()
+        )
+    if match_item_ids:
+        rank = {item_id: idx for idx, item_id in enumerate(match_item_ids)}
+        relevance.append(
+            select(func.min(case(rank, value=OrderItem.id, else_=len(rank))))
+            .where(OrderItem.order_id == Order.id)
+            .correlate(Order)
+            .scalar_subquery()
+            .asc()
+        )
+    if relevance:
+        by_date = ordered._order_by_clauses
+        ordered = ordered.order_by(None).order_by(*relevance, *by_date)
     items = ordered.offset(skip).limit(limit).all()
+
+    if search_info is not None:
+        search_info["mode"] = "exact" if search_mode == "prefix" else search_mode
+        search_info["matched_item_ids"] = []
+        item_filters = []
+        if match_item_ids is not None:
+            item_filters.append(OrderItem.id.in_(match_item_ids))
+        if term:
+            description = _description_match_clause(search_mode, term, min_score)
+            if description is not None:
+                item_filters.append(description)
+        if items and item_filters:
+            search_info["matched_item_ids"] = [
+                row[0]
+                for row in db.query(OrderItem.id).filter(
+                    OrderItem.order_id.in_([o.id for o in items]), *item_filters
+                )
+            ]
     return items, filtered_total
 
 def admin_update_order(
@@ -1440,9 +1579,13 @@ def get_order_stats(
 
     status_counts: Dict[str, int] = {f"{status.value}_orders": 0 for status in OrderStatus}
     status_counts["cancelled_orders"] = cancelled_orders
+    deposit_overdue_orders = 0
     for order in representatives:
         key = f"{_enum_value(order.status)}_orders"
-        if key in status_counts and key != "cancelled_orders":
+        if key == "waiting_deposit_orders" and order.deposit_hold_overdue:
+            # Quá 72 giờ chưa cọc: đếm ở tab riêng, không lẫn vào đơn đang chờ cọc.
+            deposit_overdue_orders += 1
+        elif key in status_counts and key != "cancelled_orders":
             status_counts[key] += 1
 
     deposited_orders_list = [order for order in representatives if order_counts_as_deposited(order)]
@@ -1469,6 +1612,7 @@ def get_order_stats(
 
     return {
         "total_orders": total_orders,
+        "deposit_overdue_orders": deposit_overdue_orders,
         "total_revenue": total_revenue,
         "orders_including_cancelled": orders_including_cancelled,
         "deposited_orders": deposited_orders,

@@ -16,6 +16,8 @@ PROMO_CODE_PATTERN = re.compile(r"^[A-Z0-9_]{2,50}$")
 VALID_AUTO_GRANT_TRIGGERS = {t.value for t in AutoGrantTrigger}
 
 WELCOME_PROMO_CODE = "WELCOME188"
+# Mã nhắc giỏ: chỉ giảm hàng nguyên giá, không chồng lên hàng đang sale.
+FULL_PRICE_ONLY_CODES = {"CARTSAVE188"}
 WELCOME_DISCOUNT_PERCENT = Decimal("10")
 WELCOME_MAX_DISCOUNT = Decimal("200000")
 WELCOME_DEFAULT_ELIGIBLE_DAYS = 7
@@ -342,6 +344,7 @@ def validate_welcome_promo(
     user_id: int,
     code: str,
     subtotal: Decimal,
+    full_price_subtotal: Optional[Decimal] = None,
 ) -> Tuple[Optional[Promotion], Decimal, str, Optional[UserPromotionGrant]]:
     normalized = normalize_promo_code(code)
     if not normalized:
@@ -355,6 +358,13 @@ def validate_welcome_promo(
     eligible, reason = is_promotion_eligible(db, user_id, promotion, grant=grant)
     if not eligible:
         raise PromoValidationError(reason)
+
+    if normalized in FULL_PRICE_ONLY_CODES and full_price_subtotal is not None:
+        subtotal = min(subtotal, full_price_subtotal)
+        if subtotal <= 0:
+            raise PromoValidationError(
+                f"Mã {normalized} chỉ áp dụng cho sản phẩm chưa giảm giá. Vui lòng bỏ mã để tiếp tục."
+            )
 
     amount = calculate_percent_discount(
         subtotal,

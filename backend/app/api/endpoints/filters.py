@@ -9,7 +9,7 @@ from app.models.category import Category
 router = APIRouter()
 
 @router.get("/filters", response_model=Dict[str, List[str]])
-async def get_all_filters(db: Session = Depends(get_db)):
+def get_all_filters(db: Session = Depends(get_db)):
     """
     Lấy tất cả filters available từ database
     """

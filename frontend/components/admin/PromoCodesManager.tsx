@@ -13,6 +13,7 @@ const AUTO_GRANT_OPTIONS: { value: string; label: string }[] = [
   { value: 'first_delivered', label: 'Giao hàng lần đầu' },
   { value: 'comeback', label: 'Khách quay lại' },
   { value: 'cart_abandon', label: 'Bỏ giỏ hàng' },
+  { value: 'deposit_reminder', label: 'Nhắc đặt cọc' },
 ];
 
 const EMPTY_FORM: AdminPromotionCodeInput = {
@@ -23,7 +24,7 @@ const EMPTY_FORM: AdminPromotionCodeInput = {
   max_discount_amount: 100000,
   first_order_only: false,
   stack_with_birthday: false,
-  stack_with_loyalty: true,
+  stack_with_loyalty: false,
   is_active: true,
   usage_limit: null,
   per_user_limit: 1,
@@ -510,26 +511,10 @@ export default function PromoCodesManager() {
                   />
                   Chỉ áp dụng đơn đầu tiên
                 </label>
-                <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={editing.stack_with_loyalty}
-                    onChange={(e) =>
-                      setEditing((f) => f && { ...f, stack_with_loyalty: e.target.checked })
-                    }
-                  />
-                  Cộng dồn với giảm hạng thành viên
-                </label>
-                <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={editing.stack_with_birthday}
-                    onChange={(e) =>
-                      setEditing((f) => f && { ...f, stack_with_birthday: e.target.checked })
-                    }
-                  />
-                  Cộng dồn với giảm sinh nhật
-                </label>
+                <p className="text-xs text-gray-500">
+                  Mỗi đơn chỉ dùng một ưu đãi: mã, sinh nhật hoặc hạng thành viên, lấy mức lợi nhất cho khách.
+                  Tính cả giá sale, tổng giảm tối đa 15% giá gốc.
+                </p>
               </div>
 
               <div className="flex justify-end gap-2 pt-2">

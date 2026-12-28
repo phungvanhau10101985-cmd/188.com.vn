@@ -127,13 +127,13 @@ def test_split_checkout_service_rolls_back_on_any_group_failure(monkeypatch):
 
 def _sla_query_for(order: Order) -> MagicMock:
     query = MagicMock()
-    query.options.return_value.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [
-        order
-    ]
+    query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [(order.id,)]
+    locked = query.options.return_value.filter.return_value.populate_existing.return_value.with_for_update.return_value
+    locked.first.return_value = order
     return query
 
 
-def test_china_waiting_deposit_gets_reminders_but_never_release_or_auto_cancel(monkeypatch):
+def test_china_waiting_deposit_marked_overdue_but_never_release_or_auto_cancel(monkeypatch):
     order = Order(
         id=41,
         order_code="DH041",
@@ -143,25 +143,23 @@ def test_china_waiting_deposit_gets_reminders_but_never_release_or_auto_cancel(m
         customer_address="Hà Nội",
         fulfillment_source="china",
         status=OrderStatus.WAITING_DEPOSIT,
-        created_at=datetime.now(timezone.utc) - timedelta(hours=30),
+        created_at=datetime.now(timezone.utc) - timedelta(hours=80),
+        deposit_hold_overdue=False,
     )
     db = MagicMock()
     db.query.return_value = _sla_query_for(order)
-    sent: list[int] = []
     released: list[int] = []
-    monkeypatch.setattr(deposit_sla, "_send_reminder", lambda _o, h: sent.append(h) or True)
     monkeypatch.setattr(
         deposit_sla,
         "release_warehouse_stock_for_order",
         lambda _db, row: released.append(row.id),
     )
-    monkeypatch.setattr(deposit_sla.settings, "DEPOSIT_REMIND_HOURS", [2, 20])
     monkeypatch.setattr(deposit_sla.settings, "VN_STOCK_HOLD_HOURS", 24)
     monkeypatch.setattr(deposit_sla.settings, "AUTO_CANCEL_EXPIRED_DEPOSIT", True)
 
     result = deposit_sla.process_deposit_sla(db)
 
-    assert sent == [2, 20]
+    assert result["overdue"] == 1
     assert released == []
     assert result["cancelled"] == 0
     assert getattr(order.status, "value", order.status) == "waiting_deposit"
@@ -176,15 +174,12 @@ def test_vietnam_auto_cancel_is_an_explicit_opt_in_policy(monkeypatch):
         customer_address="Hà Nội",
         fulfillment_source="vietnam",
         status=OrderStatus.WAITING_DEPOSIT,
-        created_at=datetime.now(timezone.utc) - timedelta(hours=25),
-        deposit_reminded_at_2h=datetime.now(timezone.utc),
-        deposit_reminded_at_20h=datetime.now(timezone.utc),
+        created_at=datetime.now(timezone.utc) - timedelta(hours=80),
         deposit_hold_overdue=False,
     )
     db = MagicMock()
     db.query.return_value = _sla_query_for(order)
     monkeypatch.setattr(deposit_sla, "release_warehouse_stock_for_order", lambda *_args: None)
-    monkeypatch.setattr(deposit_sla.settings, "DEPOSIT_REMIND_HOURS", [2, 20])
     monkeypatch.setattr(deposit_sla.settings, "VN_STOCK_HOLD_HOURS", 24)
     monkeypatch.setattr(deposit_sla.settings, "AUTO_CANCEL_EXPIRED_DEPOSIT", True)
     monkeypatch.setattr(

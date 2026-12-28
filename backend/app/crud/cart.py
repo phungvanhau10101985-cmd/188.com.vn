@@ -2,7 +2,7 @@
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from typing import List, Optional, Dict, Any, Tuple
-from datetime import datetime
+from datetime import datetime, timezone
 import re
 from app.models.cart import CartItem, Cart
 from app.models.product import Product
@@ -286,7 +286,7 @@ class CartItemCRUD:
 
                     wh_clearance_svc.apply_warehouse_cart_product_data_slug(db, product, pd)
                 existing.product_data = pd
-            existing.updated_at = datetime.now()
+            existing.updated_at = datetime.now(timezone.utc)
             db.commit()
             db.refresh(existing)
             return existing
@@ -355,7 +355,7 @@ class CartItemCRUD:
                 if quote.get("price_cny"):
                     product_data["price_cny"] = quote["price_cny"]
 
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
         db_cart_item = CartItem(
             cart_id=cart.id,  # QUAN TRỌNG: phải có cart_id (notnull)
             user_id=user_id,
@@ -461,7 +461,7 @@ class CartItemCRUD:
                     db_cart_item.quantity or 0
                 )
 
-            db_cart_item.updated_at = datetime.now()
+            db_cart_item.updated_at = datetime.now(timezone.utc)
             db.commit()
             db.refresh(db_cart_item)
         return db_cart_item

@@ -7,7 +7,7 @@ import ipaddress
 import json
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, Optional, Set, Tuple
 from urllib.parse import parse_qsl, urlencode, urlparse, parse_qs
@@ -788,6 +788,9 @@ def _apply_sepay_deposit_finalize(
     """Ghi nhận cọc + giữ tồn kho. Trả (ok, message_code)."""
     from app.services.warehouse_stock import WarehouseStockError
 
+    # Khoá đơn để cron nhả giữ hàng không chen vào giữa lúc xác nhận cọc.
+    db.refresh(order, with_for_update={"of": Order})
+    db.expire(order, ["items"])
     try:
         _finalize_sepay_deposit_success(
             db, order, amount, sepay_id_str, reference, data, pending_payment
@@ -870,6 +873,17 @@ def _apply_sepay_deposit_finalize(
         return False, "warehouse_out_of_stock"
 
 
+def _bank_transfer_time(data: Dict[str, Any]) -> Optional[datetime]:
+    """Giờ ngân hàng ghi nhận (giờ VN). None khi SePay không gửi hoặc sai định dạng."""
+    raw = str(_pick(data, "transactionDate", "transaction_date") or "").strip()
+    try:
+        paid = datetime.strptime(raw[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    vn = timezone(timedelta(hours=7))
+    return min(paid.replace(tzinfo=vn), datetime.now(vn))
+
+
 def _finalize_sepay_deposit_success(
     db: Session,
     order: Order,
@@ -907,6 +921,9 @@ def _finalize_sepay_deposit_success(
             commit=False,
         )
 
+    from app.services.deposit_offer import apply_deposit_offer
+
+    apply_deposit_offer(db, order, amount, paid_at=_bank_transfer_time(data))
     total = Decimal(str(order.total_amount or 0))
     remaining = max(Decimal("0.00"), (total - amount).quantize(Decimal("0.01")))
     order.deposit_paid = amount

@@ -21,8 +21,10 @@ PROMO_WELCOME = "WELCOME188"
 PROMO_THANKYOU = "THANKYOU188"
 PROMO_COMEBACK = "COMEBACK10"
 PROMO_CART_ABANDON = "CARTSAVE188"
+PROMO_DEPOSIT = "DEPOSIT10"
 
 LEGACY_WALLET_BDAY_CODE = "BDAY188"
+LEGACY_CARTSAVE_DESCRIPTION = "Giảm 5% — quà riêng khi bạn để sản phẩm trong giỏ quá lâu chưa đặt."
 
 PROMO_TEMPLATES: List[Dict[str, Any]] = [
     {
@@ -64,14 +66,29 @@ PROMO_TEMPLATES: List[Dict[str, Any]] = [
     {
         "code": PROMO_CART_ABANDON,
         "name": "Quà nhắc giỏ hàng",
-        "description": "Giảm 5% — quà riêng khi bạn để sản phẩm trong giỏ quá lâu chưa đặt.",
-        "discount_percent": Decimal("5"),
-        "max_discount_amount": Decimal("80000"),
+        "description": "Giảm 10% cho sản phẩm chưa giảm giá trong giỏ hàng của bạn.",
+        "discount_percent": Decimal("10"),
+        "max_discount_amount": Decimal("150000"),
         "first_order_only": False,
         "stack_with_birthday": False,
-        "stack_with_loyalty": True,
-        "grant_valid_days": 3,
+        "stack_with_loyalty": False,
+        "grant_valid_days": 2,
+        "per_user_limit": 10,
         "auto_grant_trigger": AutoGrantTrigger.CART_ABANDON,
+    },
+    {
+        # Không vào ví, khách không nhập được: tự trừ vào đơn khi cọc đúng hạn (services/deposit_offer.py).
+        "code": PROMO_DEPOSIT,
+        "name": "Ưu đãi cọc sớm",
+        "description": "Giảm 10% vào tiền khi nhận hàng nếu khách cọc trong hạn sau email nhắc lần 2.",
+        "discount_percent": Decimal("10"),
+        "max_discount_amount": Decimal("150000"),
+        "first_order_only": False,
+        "stack_with_birthday": False,
+        "stack_with_loyalty": False,
+        "grant_valid_days": 1,
+        "per_user_limit": 10,
+        "auto_grant_trigger": AutoGrantTrigger.DEPOSIT_REMINDER,
     },
 ]
 
@@ -93,19 +110,18 @@ def ensure_promotion_templates(db: Session) -> None:
         code = tpl["code"]
         existing = crud_promotion.get_promotion_by_code(db, code)
         if existing:
-            existing.name = tpl["name"]
-            existing.description = tpl["description"]
-            existing.discount_percent = tpl["discount_percent"]
-            existing.max_discount_amount = tpl["max_discount_amount"]
-            existing.first_order_only = tpl["first_order_only"]
-            existing.stack_with_birthday = tpl["stack_with_birthday"]
-            existing.stack_with_loyalty = tpl["stack_with_loyalty"]
-            existing.requires_wallet_grant = True
-            existing.grant_valid_days = tpl["grant_valid_days"]
-            existing.auto_grant_trigger = tpl["auto_grant_trigger"].value
-            existing.is_active = True
-            if code == PROMO_WELCOME:
-                existing.eligible_within_days = tpl["grant_valid_days"]
+            # Không ghi đè cấu hình admin đã sửa. Chỉ nâng CARTSAVE188 bản cũ (5%/80k/3 ngày) một lần:
+            # sau khi nâng, mô tả đổi nên điều kiện không khớp lại nữa.
+            if code == PROMO_CART_ABANDON and (existing.description or "") == LEGACY_CARTSAVE_DESCRIPTION:
+                for key in (
+                    "description",
+                    "discount_percent",
+                    "max_discount_amount",
+                    "stack_with_loyalty",
+                    "grant_valid_days",
+                    "per_user_limit",
+                ):
+                    setattr(existing, key, tpl[key])
         else:
             db.add(
                 Promotion(
@@ -121,7 +137,7 @@ def ensure_promotion_templates(db: Session) -> None:
                     grant_valid_days=tpl["grant_valid_days"],
                     auto_grant_trigger=tpl["auto_grant_trigger"].value,
                     is_active=True,
-                    per_user_limit=1,
+                    per_user_limit=tpl.get("per_user_limit", 1),
                     eligible_within_days=tpl["grant_valid_days"] if code == PROMO_WELCOME else None,
                 )
             )
@@ -337,7 +353,7 @@ def _user_eligible_for_cart_abandon(
     user_id: int,
     *,
     abandon_hours: int,
-    cooldown_days: int = 7,
+    cooldown_days: int = 60,
 ) -> bool:
     """True nếu user đủ điều kiện nhận CARTSAVE (giỏ treo) — ưu tiên hơn comeback."""
     cart = (
@@ -352,7 +368,7 @@ def _user_eligible_for_cart_abandon(
     now = _utc_now()
     cutoff = now - timedelta(hours=abandon_hours)
     last_touch = _cart_last_touch(cart)
-    if last_touch > cutoff:
+    if last_touch > cutoff or last_touch < now - timedelta(days=30):
         return False
 
     ordered_after_cart = (
@@ -433,7 +449,8 @@ def process_comeback_grants_for_all(
     for (user_id,) in users_with_orders:
         if not user_id:
             continue
-        if _user_eligible_for_cart_abandon(
+        # Nhường cho luồng nhắc giỏ, chỉ khi luồng đó đang chạy.
+        if settings.CUSTOMER_REMINDERS_ENABLED and _user_eligible_for_cart_abandon(
             db,
             user_id,
             abandon_hours=abandon_hours,
@@ -565,37 +582,6 @@ def _cart_last_touch(cart: Cart) -> datetime:
     return max(touches) if touches else _utc_now()
 
 
-def _maybe_send_cart_abandon_email(
-    db: Session,
-    *,
-    user: User,
-    cart: Cart,
-    promotion: Promotion,
-    valid_days: int,
-) -> bool:
-    if not getattr(settings, "CART_ABANDON_EMAIL_ENABLED", True):
-        return False
-    to_email = _resolve_user_email(db, user)
-    if not to_email:
-        return False
-    try:
-        from app.services.email_service import send_cart_abandon_email
-
-        send_cart_abandon_email(
-            to_email,
-            customer_name=user.full_name or "",
-            cart=cart,
-            promo_code=promotion.code,
-            discount_percent=int(promotion.discount_percent or 0),
-            max_discount_amount=int(promotion.max_discount_amount or 0),
-            valid_days=int(valid_days),
-        )
-        return True
-    except Exception as exc:
-        logger.warning("cart_abandon email failed user=%s: %s", user.id, exc)
-        return False
-
-
 def _maybe_send_comeback_email(
     db: Session,
     *,
@@ -636,99 +622,6 @@ def _maybe_send_comeback_email(
     except Exception as exc:
         logger.warning("comeback email failed user=%s: %s", user.id, exc)
         return False
-
-
-def process_cart_abandon_grants_for_all(
-    db: Session,
-    *,
-    abandon_hours: int = 24,
-    cooldown_days: int = 7,
-) -> Dict[str, int]:
-    """Tặng CARTSAVE188 cho khách có giỏ treo lâu chưa đặt hàng."""
-    ensure_promotion_templates(db)
-    promo = db.query(Promotion).filter(Promotion.code == PROMO_CART_ABANDON).first()
-    if not promo:
-        return {"granted": 0, "skipped": 0, "emails_sent": 0}
-
-    now = _utc_now()
-    cutoff = now - timedelta(hours=abandon_hours)
-    cooldown_cutoff = now - timedelta(days=cooldown_days)
-    valid_days = int(promo.grant_valid_days or promo.eligible_within_days or 7)
-
-    carts = (
-        db.query(Cart)
-        .options(joinedload(Cart.items), joinedload(Cart.user))
-        .join(CartItem)
-        .distinct()
-        .all()
-    )
-    granted = 0
-    skipped = 0
-    emails_sent = 0
-    for cart in carts:
-        user_id = cart.user_id
-        if not cart.items:
-            skipped += 1
-            continue
-
-        last_touch = _cart_last_touch(cart)
-        if last_touch > cutoff:
-            skipped += 1
-            continue
-
-        ordered_after_cart = (
-            db.query(Order.id)
-            .filter(
-                Order.user_id == user_id,
-                Order.status != OrderStatus.CANCELLED,
-                Order.created_at >= last_touch,
-            )
-            .first()
-        )
-        if ordered_after_cart:
-            skipped += 1
-            continue
-
-        recent_abandon_grant = (
-            db.query(UserPromotionGrant.id)
-            .filter(
-                UserPromotionGrant.user_id == user_id,
-                UserPromotionGrant.promotion_id == promo.id,
-                UserPromotionGrant.source == "cart_abandon",
-                UserPromotionGrant.granted_at >= cooldown_cutoff,
-            )
-            .first()
-        )
-        if recent_abandon_grant:
-            skipped += 1
-            continue
-
-        if _has_active_grant(db, user_id, promo.id):
-            skipped += 1
-            continue
-
-        g = grant_voucher(
-            db,
-            user_id=user_id,
-            promo_code=PROMO_CART_ABANDON,
-            source="cart_abandon",
-            skip_if_active=False,
-            grant_message="Bạn còn sản phẩm trong giỏ — shop gửi thêm ưu đãi để bạn hoàn tất đơn nhé.",
-        )
-        if g:
-            granted += 1
-            user = cart.user or db.query(User).filter(User.id == user_id).first()
-            if user and _maybe_send_cart_abandon_email(
-                db,
-                user=user,
-                cart=cart,
-                promotion=promo,
-                valid_days=valid_days,
-            ):
-                emails_sent += 1
-        else:
-            skipped += 1
-    return {"granted": granted, "skipped": skipped, "emails_sent": emails_sent}
 
 
 def get_active_grant(

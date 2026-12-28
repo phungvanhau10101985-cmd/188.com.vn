@@ -76,9 +76,10 @@ import {
 import {
   calculateWelcomeDiscount,
   WELCOME_PROMO_CODE,
+  FULL_PRICE_ONLY_CODES,
   type AppliedWelcomePromo,
 } from '@/lib/welcome-promo';
-import { applyGrandOrderDiscountCap, lineProgramSavingsFromList, MAX_ORDER_DISCOUNT_PERCENT, resolveCappedPromoPercentDisplay } from '@/lib/order-discount-limits';
+import { lineProgramSavingsFromList, pickSingleOffer, MAX_ORDER_DISCOUNT_PERCENT, resolveCappedPromoPercentDisplay } from '@/lib/order-discount-limits';
 import { BIRTHDAY_PROGRAM_NAME } from '@/lib/birthday-discount';
 import CappedPromoPercentLabel from '@/components/cart/CappedPromoPercentLabel';
 import {
@@ -292,7 +293,7 @@ export default function CartPage() {
   const welcomeApplied = appliedPromo !== null;
   const birthdayActive = cart?.birthday_discount_active === true;
   const birthdayPercent = cart?.birthday_discount_percent ?? 0;
-  const birthdayLineActive = birthdayActive && !welcomeApplied && birthdayPercent > 0;
+  const birthdayLineActive = birthdayActive && !welcomeApplied && birthdayPercent > 0 && birthdayPercent >= loyaltyPercent;
   const siteSaleState = liveCalendarState(cart?.site_sale ?? globalSiteSale ?? null, saleClockMs);
   const siteSaleActive = siteSaleState?.phase === 'active';
   const siteSaleTeaser = siteSaleState?.phase === 'teaser';
@@ -374,15 +375,24 @@ export default function CartPage() {
     [selectedRegularItems, siteSaleState],
   );
 
-  const rawWelcomeDiscount = calculateWelcomeDiscount(regularSubtotal, appliedPromo);
+  /** Tiền các dòng không sale — phần mã nhắc giỏ được giảm. */
+  const regularFullPriceSubtotal = useMemo(
+    () =>
+      selectedRegularItems.reduce((sum, item) => {
+        const line = sumCartLineCheckoutTotals([item], siteSaleState);
+        return line >= sumCartLineListSubtotal([item], siteSaleState) ? sum + line : sum;
+      }, 0),
+    [selectedRegularItems, siteSaleState],
+  );
+  const promoBaseSubtotal = (code?: string) =>
+    code && FULL_PRICE_ONLY_CODES.includes(code) ? regularFullPriceSubtotal : regularSubtotal;
+
+  // Mỗi đơn chỉ một ưu đãi có lợi nhất: mã, sinh nhật hoặc hạng thành viên.
+  const rawWelcomeDiscount = calculateWelcomeDiscount(promoBaseSubtotal(appliedPromo?.code), appliedPromo);
   const rawBirthdayDiscount =
-    !welcomeApplied && birthdayActive && birthdayPercent > 0
-      ? (regularSubtotal * birthdayPercent) / 100
-      : 0;
-  const subtotalAfterPrimary = Math.max(0, regularSubtotal - rawWelcomeDiscount - rawBirthdayDiscount);
-  const rawLoyaltyDiscount =
-    loyaltyPercent > 0 ? (subtotalAfterPrimary * loyaltyPercent) / 100 : 0;
-  const cappedDiscounts = applyGrandOrderDiscountCap(
+    birthdayActive && birthdayPercent > 0 ? (regularSubtotal * birthdayPercent) / 100 : 0;
+  const rawLoyaltyDiscount = loyaltyPercent > 0 ? (regularSubtotal * loyaltyPercent) / 100 : 0;
+  const cappedDiscounts = pickSingleOffer(
     regularListSubtotal,
     regularProgramSavings,
     rawWelcomeDiscount,
@@ -776,12 +786,16 @@ export default function CartPage() {
       setPromoError('Mã khuyến mãi chỉ áp dụng cho hàng thường (không gồm thanh lý kho).');
       return;
     }
+    if (promoBaseSubtotal(voucher.code) <= 0) {
+      setPromoError(`Mã ${voucher.code} chỉ áp dụng cho sản phẩm chưa giảm giá.`);
+      return;
+    }
     setPromoApplying(true);
     setPromoError(null);
     try {
       const res = await apiClient.validatePromoCode({
         code: voucher.code,
-        subtotal: regularSubtotal,
+        subtotal: promoBaseSubtotal(voucher.code),
       });
       setAppliedPromo({
         code: res.code,
@@ -789,8 +803,8 @@ export default function CartPage() {
         maxDiscount: res.max_discount_amount,
       });
       pushToast({
-        title: 'Đã áp dụng mã khuyến mãi',
-        description: `Tiết kiệm ${new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' }).format(res.estimated_discount)}`,
+        title: 'Đã chọn mã khuyến mãi',
+        description: 'Mỗi đơn dùng một ưu đãi. Giỏ hàng tự lấy mức giảm lợi nhất cho bạn.',
         variant: 'success',
         durationMs: 3000,
       });
@@ -1594,13 +1608,15 @@ export default function CartPage() {
               </div>
             ) : null}
 
-            {welcomeApplied && birthdayActive ? (
-              <p className="mb-1.5 text-[11px] text-pink-700">
-                Đang dùng mã — {BIRTHDAY_PROGRAM_NAME} tạm tắt (chọn một trong hai).
+            {welcomeApplied && selectedWelcomeDiscount <= 0 && hasRegularSelection ? (
+              <p className="mb-1.5 text-[11px] text-amber-700">
+                {selectedBirthdayDiscount + selectedLoyaltyDiscount > 0
+                  ? `Mã ${appliedPromo?.code} chưa dùng vì ưu đãi bên dưới giảm nhiều hơn. Mã vẫn còn trong ví của bạn.`
+                  : `Mã ${appliedPromo?.code} không giảm thêm được vì đơn đã đạt mức giảm tối đa ${MAX_ORDER_DISCOUNT_PERCENT}%.`}
               </p>
             ) : null}
 
-            {birthdayActive && !welcomeApplied && selectedBirthdayDiscount > 0 ? (
+            {birthdayActive && selectedBirthdayDiscount > 0 ? (
               <div className="flex items-center justify-between mb-1 text-[11px] md:text-sm">
                 <span className="text-gray-500">
                   {BIRTHDAY_PROGRAM_NAME}{' '}

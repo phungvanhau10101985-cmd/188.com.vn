@@ -844,9 +844,13 @@ export interface DepositedNoEmsReceivable {
   periods?: ReceivablePeriodStat[];
 }
 
+/** exact = khớp đủ | loose = khớp khi bỏ qua dấu | partial = không đơn nào khớp hết, đang hiện đơn gần nhất. */
+export type AdminOrderSearchMode = 'exact' | 'loose' | 'partial';
+
 export interface AdminOrderListResponse {
   items: AdminOrder[];
   pagination: AdminOrderListPagination;
+  search?: { mode: AdminOrderSearchMode; matched_item_ids: number[] } | null;
   receivable?: DepositedNoEmsReceivable | null;
 }
 
@@ -863,6 +867,7 @@ export interface AdminOrderStats {
   orders_including_cancelled?: number;
   pending_orders: number;
   waiting_deposit_orders: number;
+  deposit_overdue_orders?: number;
   deposit_paid_orders: number;
   confirmed_orders: number;
   processing_orders: number;
@@ -3706,11 +3711,14 @@ export const adminOrderAPI = {
     include_external_synced?: boolean;
     /** Mốc ngày lọc theo dữ liệu admin nhập (Quản lý đơn đặt & gửi). Bỏ trống = ngày khách đặt. */
     date_basis?: string;
+    /** ID dòng hàng từ tìm bằng ảnh, giống nhất trước. */
+    match_item_ids?: number[];
     limit?: number;
     skip?: number;
     signal?: AbortSignal;
   }) => {
     const sp = new URLSearchParams();
+    if (params?.match_item_ids?.length) sp.set('match_item_ids', params.match_item_ids.join(','));
     if (params?.tag) sp.set('tag', params.tag);
     if (params?.shop_name_chinese?.trim()) sp.set('shop_name_chinese', params.shop_name_chinese.trim());
     if (params?.status) sp.set('status', params.status);
@@ -3849,6 +3857,27 @@ export const adminOrderAPI = {
     );
   },
 
+  /** Tìm SP trong đơn theo ảnh hoặc theo nghĩa của câu mô tả (vector Gemini). */
+  visualSearchPurchase: async (input: {
+    file?: File;
+    q?: string;
+    signal?: AbortSignal;
+  }): Promise<{ item_ids: number[]; images_ready: number; images_total: number }> => {
+    const form = new FormData();
+    if (input.file) form.append('file', input.file);
+    if (input.q) form.append('q', input.q);
+    const res = await adminRawFetch(`${getApiBaseUrl()}/orders/admin/purchase/visual-search`, {
+      method: 'POST',
+      body: form,
+      signal: input.signal,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(formatFastApiDetail(err?.detail ?? err) || `Tìm sản phẩm lỗi ${res.status}`);
+    }
+    return res.json();
+  },
+
   exportPurchaseExcel: (params?: {
     preset?: 'china_no_deposit' | 'deposited_no_ems' | 'awaiting_ship';
     deposit_preset?: 'today' | 'this_week' | 'last_week' | 'this_month' | 'last_month';
@@ -3861,8 +3890,10 @@ export const adminOrderAPI = {
     shop_name_chinese?: string;
     q?: string;
     date_basis?: string;
+    match_item_ids?: number[];
   }) => {
     const sp = new URLSearchParams();
+    if (params?.match_item_ids?.length) sp.set('match_item_ids', params.match_item_ids.join(','));
     if (params?.preset) sp.set('preset', params.preset);
     if (params?.deposit_preset) sp.set('deposit_preset', params.deposit_preset);
     if (params?.date_from) sp.set('date_from', params.date_from);
@@ -5280,13 +5311,21 @@ export const adminPromotionsAPI = {
       method: 'POST',
       body: JSON.stringify({ segment: 'welcome_backfill' }),
     }),
-  runCartAbandon: (abandon_hours?: number) =>
-    fetchAdmin<{ granted: number; skipped: number; emails_sent?: number }>('/promotions/admin/grant-segment', {
-      method: 'POST',
-      body: JSON.stringify({ segment: 'cart_abandon', abandon_hours: abandon_hours ?? 24 }),
-    }),
+  getReminders: (days = 30) =>
+    fetchAdmin<AdminReminderOverview>(`/promotions/admin/reminders?days=${days}`),
   listUserGrants: (user_id: number) =>
     fetchAdmin<AdminUserGrantRow[]>(`/promotions/admin/grants?user_id=${user_id}`),
+};
+
+export type AdminReminderOverview = {
+  days: number;
+  preview: {
+    enabled: boolean;
+    planned: number;
+    counts: Record<string, number>;
+    sample: { flow: string; step: number; backlog: boolean; email: string }[];
+  };
+  stats: { flow: string; step: number; variant: string; sent: number; converted: number; rate: number }[];
 };
 
 export type AdminNewsletterSubscriber = {

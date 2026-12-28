@@ -180,6 +180,7 @@ function DepositPercentStats({ report }: { report: AdminOrderStats }) {
 function resolveAdminOrderStatusParam(activeTab: string, statusFilter: string): string | undefined {
   const key = statusFilter || activeTab;
   if (!key || key === 'all') return undefined;
+  if (key === 'deposit_overdue') return 'waiting_deposit';
   if (key === 'waiting_ship') return 'deposit_paid,confirmed,processing';
   return key;
 }
@@ -281,7 +282,13 @@ export default function AdminOrdersPage() {
         payment_status: paymentFilter || undefined,
         fulfillment_source: (sourceFilter || undefined) as 'china' | 'vietnam' | undefined,
         preset,
-        deposit_hold_overdue: specialFilter === 'deposit_hold_overdue' ? true : undefined,
+        // Đơn quá 72 giờ chưa cọc nằm ở tab riêng; ô lọc trạng thái và tìm kiếm vẫn thấy đủ.
+        deposit_hold_overdue:
+          specialFilter === 'deposit_hold_overdue' || listKey === 'deposit_overdue'
+            ? true
+            : listKey === 'waiting_deposit' && !statusFilter && !appliedSearch
+              ? false
+              : undefined,
         fulfillment_needs_review: specialFilter === 'source_review' ? true : undefined,
         q: appliedSearch || undefined,
         skip,
@@ -596,6 +603,7 @@ export default function AdminOrdersPage() {
   const tabs = [
     { key: 'all', label: 'Tất cả', countKey: 'total_orders' as const },
     { key: 'waiting_deposit', label: 'Chờ đặt cọc', countKey: 'waiting_deposit_orders' as const },
+    { key: 'deposit_overdue', label: 'Quá hạn cọc', countKey: 'deposit_overdue_orders' as const },
     { key: 'waiting_ship', label: 'Chờ gửi hàng', countKey: 'waiting_ship' as const },
     { key: 'shipping', label: 'Chờ nhận hàng', countKey: 'shipping_orders' as const },
     { key: 'delivered', label: 'Đã nhận hàng', countKey: 'delivered_orders' as const },
@@ -1064,7 +1072,7 @@ export default function AdminOrdersPage() {
             >
               <option value="">Tất cả nghiệp vụ</option>
               <option value="china_no_deposit">TQ không cọc</option>
-              <option value="deposit_hold_overdue">Quá hạn giữ tồn cọc</option>
+              <option value="deposit_hold_overdue">Quá hạn cọc (trên 72 giờ)</option>
               <option value="source_review">Cần rà soát nguồn</option>
             </select>
             <button
@@ -1185,7 +1193,9 @@ export default function AdminOrdersPage() {
                         (order.deposit_hold_overdue ||
                           (order.stock_hold_expires_at &&
                             new Date(order.stock_hold_expires_at).getTime() < Date.now())) ? (
-                          <span className="mt-1 block text-xs font-medium text-red-600">Giữ tồn đã quá hạn</span>
+                          <span className="mt-1 block text-xs font-medium text-red-600">
+                            {order.deposit_hold_overdue ? 'Quá hạn cọc' : 'Giữ tồn đã quá hạn'}
+                          </span>
                         ) : null}
                         {order.fulfillment_needs_review ? (
                           <span className="mt-1 block text-xs font-medium text-amber-700">Cần rà soát nguồn</span>

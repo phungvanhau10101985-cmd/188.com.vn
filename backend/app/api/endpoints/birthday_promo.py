@@ -170,6 +170,7 @@ def update_birthday_promo_test_settings(
                     10,
                     today.isoformat(),
                     settings.FRONTEND_BASE_URL,
+                    immediate=True,
                 )
                 out["test_email_sent"] = True
             except Exception as exc:

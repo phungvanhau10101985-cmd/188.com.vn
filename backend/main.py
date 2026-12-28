@@ -146,8 +146,16 @@ from app.middleware.http_safe import (
     LastResortJsonMiddleware,
 )
 from app.middleware.rate_limit import RateLimitMiddleware
+from app.middleware.request_gate import RequestGateMiddleware
 
 # Thứ tự: thêm sau = chạy trước (ngoài cùng). RateLimit chặn sớm; ClientDisconnectSafe bọc send.
+# Cổng nằm trong RateLimit (đã biết phiên admin) và trong bước đọc body đăng nhập.
+app.add_middleware(
+    RequestGateMiddleware,
+    max_in_flight=_settings.API_MAX_IN_FLIGHT_REQUESTS,
+    max_wait_seconds=_settings.API_QUEUE_WAIT_SECONDS,
+    max_queue=_settings.API_QUEUE_MAX_REQUESTS,
+)
 app.add_middleware(LastResortJsonMiddleware)
 app.add_middleware(AuthLoginBodyMiddleware)
 app.add_middleware(ClientDisconnectSafeMiddleware)
@@ -646,6 +654,14 @@ def _ensure_newsletter_router() -> None:
 def _start_api_singleton_daemons() -> None:
     """Backup, queue resume, email — chỉ 1 uvicorn worker khi --workers > 1."""
     try:
+        from app.services.order_image_search import start_order_image_vector_daemon_if_enabled
+
+        if start_order_image_vector_daemon_if_enabled():
+            print("   🖼️  Vector ảnh sản phẩm trong đơn: tự tạo cho ảnh mới mỗi ~20s.")
+    except Exception as _e_oiv:
+        print(f"   ⚠️  order image vector startup: {_e_oiv}")
+
+    try:
         from app.api.endpoints.import_1688 import start_import_batch_resume_daemon_if_enabled
 
         start_import_batch_resume_daemon_if_enabled()
@@ -770,6 +786,14 @@ def _start_api_singleton_daemons() -> None:
         print(f"   ⚠️  EMS tracking refresh worker startup: {_e_ems_r}")
 
     try:
+        from app.services.email_outbox import start_email_outbox_worker_if_enabled
+
+        if start_email_outbox_worker_if_enabled():
+            print("   ✉️  EMAIL_OUTBOX: mail đơn hàng tự gửi lại, mail nhắc gửi giãn cách.")
+    except Exception as _e_outbox:
+        print(f"   ⚠️  email outbox worker startup: {_e_outbox}")
+
+    try:
         from app.services.review_reminder import start_review_reminder_scheduler_if_enabled
 
         start_review_reminder_scheduler_if_enabled()
@@ -882,6 +906,9 @@ _ensure_newsletter_router()
 
 @app.on_event("startup")
 async def startup_event():
+    from app.middleware.request_gate import raise_threadpool_limit
+
+    raise_threadpool_limit(_settings.API_THREADPOOL_SIZE)
     try:
         from app.services.site_error_log import ensure_site_error_table, install_site_error_logging
 

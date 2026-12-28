@@ -485,7 +485,7 @@ def test_business_hours_excludes_sunday_and_outside_8_to_18():
     assert business_hours_between(start, end) == 4
 
 
-def test_deposit_sla_reminders_and_release_are_idempotent(monkeypatch):
+def test_deposit_sla_release_and_overdue_are_idempotent(monkeypatch):
     order = Order(
         id=1,
         order_code="DH001",
@@ -495,35 +495,31 @@ def test_deposit_sla_reminders_and_release_are_idempotent(monkeypatch):
         customer_address="Ha Noi",
         fulfillment_source="vietnam",
         status=OrderStatus.WAITING_DEPOSIT,
-        created_at=datetime.now(timezone.utc) - timedelta(hours=25),
+        created_at=datetime.now(timezone.utc) - timedelta(hours=80),
         deposit_hold_overdue=False,
     )
     query = MagicMock()
-    query.options.return_value.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [order]
+    query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [(order.id,)]
+    locked = query.options.return_value.filter.return_value.populate_existing.return_value.with_for_update.return_value
+    locked.first.return_value = order
     db = MagicMock()
     db.query.return_value = query
-    sent: list[int] = []
     released: list[int] = []
-    monkeypatch.setattr(deposit_sla, "_send_reminder", lambda row, hours: sent.append(hours) or True)
     monkeypatch.setattr(
         deposit_sla,
         "release_warehouse_stock_for_order",
         lambda _db, row: released.append(row.id),
     )
-    monkeypatch.setattr(deposit_sla.settings, "DEPOSIT_REMIND_HOURS", [2, 20])
     monkeypatch.setattr(deposit_sla.settings, "VN_STOCK_HOLD_HOURS", 24)
     monkeypatch.setattr(deposit_sla.settings, "AUTO_CANCEL_EXPIRED_DEPOSIT", False)
 
     first = deposit_sla.process_deposit_sla(db)
     second = deposit_sla.process_deposit_sla(db)
 
-    assert first["reminded_2h"] == 1
-    assert first["reminded_20h"] == 1
+    assert first["overdue"] == 1
     assert first["stock_released"] == 1
-    assert second["reminded_2h"] == 0
-    assert second["reminded_20h"] == 0
+    assert second["overdue"] == 0
     assert second["stock_released"] == 0
-    assert sent == [2, 20]
     assert released == [1]
     assert order.deposit_hold_overdue is True
 

@@ -59,6 +59,9 @@ interface Order {
   subtotal?: number | string;
   shipping_fee?: number | string;
   discount_amount?: number | string;
+  deposit_offer_amount?: number | string | null;
+  deposit_offer_expires_at?: string | null;
+  deposit_offer_applied_at?: string | null;
   status: string;
   requires_deposit?: boolean;
   deposit_type?: string;
@@ -846,6 +849,27 @@ export default function OrderDepositPage() {
               </div>
             </div>
           </div>
+
+          {Number(order.deposit_offer_amount || 0) > 0 &&
+          !order.deposit_offer_applied_at &&
+          order.deposit_offer_expires_at &&
+          new Date(order.deposit_offer_expires_at).getTime() > Date.now() ? (
+            <div className="mx-3 my-3 rounded-lg border border-orange-200 bg-orange-50 px-4 py-3 text-sm text-orange-950 md:mx-4">
+              <p className="font-semibold">
+                Giảm {formatVnd(Number(order.deposit_offer_amount))} nếu cọc trước{' '}
+                {new Date(order.deposit_offer_expires_at).toLocaleString('vi-VN', {
+                  timeZone: 'Asia/Ho_Chi_Minh',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  day: '2-digit',
+                  month: '2-digit',
+                })}
+              </p>
+              <p className="mt-1">
+                Tiền cọc giữ nguyên, phần giảm trừ vào tiền trả khi nhận hàng. Chỉ áp dụng khi cọc một phần.
+              </p>
+            </div>
+          ) : null}
 
           <DepositReassure mode={depositOption === '100' ? 'full' : 'partial'} />
 

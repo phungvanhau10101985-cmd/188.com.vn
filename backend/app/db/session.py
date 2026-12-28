@@ -3,6 +3,8 @@
 Database session management - PostgreSQL / SQLite
 """
 
+import time
+
 from sqlalchemy import create_engine
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
@@ -144,6 +146,25 @@ def _dispose_session(db) -> None:
             pass
 
 
+# Pool đầy trong chốc lát là bình thường khi khách dồn về; chỉ báo 503 khi đầy suốt khoảng này.
+_POOL_FULL_GRACE_SECONDS = 2.0
+_POOL_FULL_POLL_SECONDS = 0.05
+
+
+def _storefront_pool_has_room() -> bool:
+    from app.db.pool_self_heal import get_pool_usage_snapshot
+
+    deadline = time.monotonic() + _POOL_FULL_GRACE_SECONDS
+    while True:
+        snap = get_pool_usage_snapshot()
+        pool_max = int(snap.get("pool_max") or 0)
+        if pool_max <= 0 or int(snap.get("checked_out") or 0) < pool_max:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_POOL_FULL_POLL_SECONDS)
+
+
 # Dependency for FastAPI
 def get_db():
     """
@@ -156,12 +177,7 @@ def get_db():
     use_admin_pool = is_admin_db_priority_request()
     if not is_sqlite and not use_admin_pool:
         try:
-            from app.db.pool_self_heal import get_pool_usage_snapshot
-
-            snap = get_pool_usage_snapshot()
-            checked_out = int(snap.get("checked_out") or 0)
-            pool_max = int(snap.get("pool_max") or 0)
-            if pool_max > 0 and checked_out >= pool_max:
+            if not _storefront_pool_has_room():
                 from fastapi import HTTPException
 
                 raise HTTPException(

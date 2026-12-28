@@ -1,4 +1,6 @@
 export const WELCOME_PROMO_CODE = 'WELCOME188';
+/** Mã nhắc giỏ: chỉ giảm hàng nguyên giá — khớp FULL_PRICE_ONLY_CODES ở backend. */
+export const FULL_PRICE_ONLY_CODES: readonly string[] = ['CARTSAVE188'];
 export const WELCOME_DISCOUNT_PERCENT = 10;
 export const WELCOME_MAX_DISCOUNT = 200_000;
 

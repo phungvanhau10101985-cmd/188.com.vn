@@ -226,6 +226,8 @@ print("[OK] NewsletterSubscriber model loaded")
 from app.models.marketing_email_suppression import MarketingEmailSuppression
 print("[OK] MarketingEmailSuppression model loaded")
 from app.models.email_send_management import EmailSendManagement
+from app.models.customer_reminder import CustomerReminderLog
+from app.models.email_outbox import EmailOutbox
 print("[OK] EmailSendManagement model loaded")
 from app.models.marketing_banner import MarketingBannerAsset
 print("[OK] MarketingBannerAsset model loaded")

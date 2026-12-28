@@ -18,10 +18,6 @@ def run_daily_voucher_grants(
 ) -> Dict[str, Any]:
     grant_svc.ensure_promotion_templates(db)
     result: Dict[str, Any] = {
-        "cart_abandon": grant_svc.process_cart_abandon_grants_for_all(
-            db,
-            abandon_hours=abandon_hours,
-        ),
         "comeback": grant_svc.process_comeback_grants_for_all(
             db,
             inactive_days=inactive_days,

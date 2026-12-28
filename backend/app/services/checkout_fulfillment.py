@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -209,6 +209,7 @@ def _create_checkout_fulfillment(
     items: list[dict[str, Any]] = []
     regular_subtotal = Decimal("0")
     regular_list_subtotal = Decimal("0")
+    regular_full_price_subtotal = Decimal("0")
     warehouse_subtotal = Decimal("0")
     vietnam_stock_lines: list[tuple[Any, int]] = []
 
@@ -267,6 +268,8 @@ def _create_checkout_fulfillment(
         else:
             regular_subtotal += item_total
             regular_list_subtotal += list_unit * requested.quantity
+            if unit_price >= list_unit:
+                regular_full_price_subtotal += item_total
 
         line_image = ""
         if cart_line:
@@ -331,6 +334,7 @@ def _create_checkout_fulfillment(
                 user=current_user,
                 subtotal=regular_subtotal,
                 list_subtotal=regular_list_subtotal,
+                full_price_subtotal=regular_full_price_subtotal,
                 promo_code=order_data.promo_code,
             )
         except PromoValidationError as exc:
@@ -432,7 +436,7 @@ def _create_checkout_fulfillment(
             checkout_group_id=checkout_group_id,
             split_index=split_index,
             stock_hold_expires_at=(
-                datetime.now() + timedelta(hours=settings.VN_STOCK_HOLD_HOURS)
+                datetime.now(timezone.utc) + timedelta(hours=settings.VN_STOCK_HOLD_HOURS)
                 if source == FULFILLMENT_VIETNAM and requires_deposit
                 else None
             ),
