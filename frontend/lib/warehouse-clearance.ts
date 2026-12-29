@@ -53,6 +53,7 @@ export function warehouseVariantAsProduct(
     ...parent,
     id: variant.id,
     product_id: variant.product_id,
+    is_warehouse_clearance: true,
     price: pricing.displayPrice,
     original_price: pricing.hasDiscount ? pricing.originalPrice : undefined,
     available: variant.available,
@@ -72,8 +73,7 @@ export function isWarehouseClearanceProductId(productId?: string | null): boolea
 }
 
 export function isWarehouseClearanceProduct(product: Product): boolean {
-  if (product.is_warehouse_clearance) return true;
-  return isWarehouseClearanceProductId(product.product_id);
+  return Boolean(product.is_warehouse_clearance);
 }
 
 export function warehouseVariantThumbUrl(variant: WarehouseClearanceVariant): string | null {
@@ -370,9 +370,7 @@ export function isWarehouseCartLine(item: {
   product_data?: Record<string, unknown> | null;
 }): boolean {
   const pd = item.product_data;
-  if (pd && pd.is_warehouse_clearance === true) return true;
-  const code = String(pd?.product_id ?? item.product_code ?? '');
-  return code.includes('/');
+  return Boolean(pd && pd.is_warehouse_clearance === true);
 }
 
 /** Số lượng tối đa trong giỏ cho dòng kho = tồn kho dòng đó. */
@@ -388,8 +386,7 @@ export function cartLineMaxQuantity(item: {
 /** Giá đơn vị dòng giỏ kho thanh lý (sale + gốc gạch). */
 /** Metadata gửi kèm product_data khi thêm dòng kho vào giỏ. */
 export function warehouseCartProductDataExtras(p: Product): Record<string, unknown> {
-  const code = String(p.product_id || '');
-  if (!code.includes('/')) return {};
+  if (!isWarehouseClearanceProduct(p)) return {};
   const parentSlug = productPathSlugFromApi(p.slug, undefined);
   return {
     is_warehouse_clearance: true,

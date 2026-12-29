@@ -2232,10 +2232,7 @@ def _get_product_by_slug_impl(db: Session, s: str) -> Optional[Product]:
         )
 
         def _parent_for_warehouse_row(row: Product) -> Optional[Product]:
-            if not (
-                getattr(row, "is_warehouse_clearance", False)
-                or is_warehouse_clearance_product_id(getattr(row, "product_id", None))
-            ):
+            if not getattr(row, "is_warehouse_clearance", False):
                 return row
             parsed = parse_warehouse_product_id(getattr(row, "product_id", None))
             base = (parsed or {}).get("base_sku") or (getattr(row, "base_sku", None) or row.code or "")

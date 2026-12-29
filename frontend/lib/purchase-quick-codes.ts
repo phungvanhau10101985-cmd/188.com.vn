@@ -66,10 +66,12 @@ export function isChinaSourceUrl(url?: string | null): boolean {
 }
 
 export function orderHasChinaSignals(
-  order: { items?: Pick<AdminOrderItem, 'product_url' | 'shop_name_chinese'>[] },
+  order: { items?: Pick<AdminOrderItem, 'product_url' | 'shop_name_chinese' | 'is_warehouse_item'>[] },
 ): boolean {
   return (order.items || []).some(
-    (it) => isChinaSourceUrl(it.product_url) || Boolean((it.shop_name_chinese || '').trim()),
+    (it) =>
+      !it.is_warehouse_item &&
+      (isChinaSourceUrl(it.product_url) || Boolean((it.shop_name_chinese || '').trim())),
   );
 }
 

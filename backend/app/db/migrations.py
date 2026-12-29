@@ -701,13 +701,16 @@ class MigrationManager:
                         item.source_url = source_url or None
                     if not item.source_platform:
                         item.source_platform = source_platform_from_url(source_url)
+                    is_wh_item = bool(
+                        getattr(item.product, "is_warehouse_clearance", False)
+                    )
+                    if is_wh_item:
+                        source = FULFILLMENT_VIETNAM
                     item.fulfillment_source = source
                     item.product_sku_snapshot = item.product_sku_snapshot or (
                         item.product.code if item.product else None
                     )
-                    item.is_warehouse_item = bool(
-                        getattr(item.product, "is_warehouse_clearance", False)
-                    )
+                    item.is_warehouse_item = is_wh_item
                     sources.add(source)
                 if len(sources) > 1:
                     needs_review = True

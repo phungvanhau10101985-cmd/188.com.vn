@@ -311,18 +311,11 @@ def is_warehouse_cart_product(
     product: Optional[Product],
     product_data: Any = None,
 ) -> bool:
-    """Nhận dòng giỏ kho thanh lý — cờ DB hoặc mã dạng H0723/40/3."""
-    if product is not None and getattr(product, "is_warehouse_clearance", False):
-        return True
-    if product is not None and is_warehouse_clearance_product_id(getattr(product, "product_id", None)):
-        return True
+    """Nhận dòng kho VN dựa strictly trên cờ DB `is_warehouse_clearance` (không đoán theo định dạng mã SP)."""
+    if product is not None:
+        return bool(getattr(product, "is_warehouse_clearance", False))
     pd = product_data if isinstance(product_data, dict) else {}
-    if pd.get("is_warehouse_clearance"):
-        return True
-    code = str(pd.get("product_id") or "").strip()
-    if code and is_warehouse_clearance_product_id(code):
-        return True
-    return False
+    return bool(pd.get("is_warehouse_clearance"))
 
 
 def is_source_product_oos(product: Product) -> bool:

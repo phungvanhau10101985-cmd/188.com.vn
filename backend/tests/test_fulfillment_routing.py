@@ -700,3 +700,79 @@ def test_checkout_rolls_back_both_groups_when_stock_reserve_fails(monkeypatch):
         db.close()
         engine.dispose()
 
+
+def test_warehouse_product_detection_uses_db_flag_not_sku_format():
+    from app.services.fulfillment_routing import resolve_product_fulfillment_source
+    from app.services.warehouse_clearance import is_warehouse_cart_product
+
+    china_with_slash_sku = Product(
+        product_id="B7161/L/4",
+        code="B7161/L/4",
+        name="Normal China Product With Slash SKU",
+        price=300000,
+        available=10,
+        link_default="https://detail.1688.com/offer/844262036493.html",
+        is_warehouse_clearance=False,
+    )
+    assert is_warehouse_cart_product(china_with_slash_sku) is False
+    assert resolve_product_fulfillment_source(china_with_slash_sku) == FULFILLMENT_CHINA
+
+    vn_warehouse_with_1688_link = Product(
+        product_id="PLAIN-WH-SKU",
+        code="PLAIN-WH-SKU",
+        name="VN Warehouse Product With Parent 1688 Link",
+        price=300000,
+        available=1,
+        link_default="https://detail.1688.com/offer/844262036493.html",
+        is_warehouse_clearance=True,
+    )
+    assert is_warehouse_cart_product(vn_warehouse_with_1688_link) is True
+    assert resolve_product_fulfillment_source(vn_warehouse_with_1688_link) == FULFILLMENT_VIETNAM
+
+    # Snapshot-only product_data must also respect DB boolean flag, not '/' in product_id
+    assert is_warehouse_cart_product(None, {"product_id": "B7161/L/4", "is_warehouse_clearance": False}) is False
+    assert is_warehouse_cart_product(None, {"product_id": "PLAIN-SKU", "is_warehouse_clearance": True}) is True
+
+
+def test_checkout_routes_db_warehouse_clearance_with_1688_link_to_vietnam():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    try:
+        wh_prod = Product(
+            product_id="B7161/L/4",
+            code="B7161/L/4",
+            name="Quần kho thanh lý có link 1688 gốc",
+            price=300000,
+            available=1,
+            warehouse_reserved=0,
+            deposit_require=True,
+            link_default="https://detail.1688.com/offer/844262036493.html",
+            is_warehouse_clearance=True,
+        )
+        db.add(wh_prod)
+        db.commit()
+
+        payload = OrderCreate(
+            customer_name="Khach Kho VN",
+            customer_phone="0900000000",
+            customer_email="wh@example.com",
+            customer_address="Ha Noi",
+            payment_method=PaymentMethod.BANK_TRANSFER,
+            items=[OrderItemCreate(product_id=wh_prod.id, quantity=1)],
+        )
+        dummy_request = MagicMock()
+        dummy_request.headers = {}
+        dummy_request.client = None
+        order_endpoints.create_order(payload, BackgroundTasks(), dummy_request, db, None)
+
+        order = db.query(Order).one()
+        item = db.query(OrderItem).one()
+        assert order.fulfillment_source == FULFILLMENT_VIETNAM
+        assert item.fulfillment_source == FULFILLMENT_VIETNAM
+        assert item.is_warehouse_item is True
+    finally:
+        db.close()
+        engine.dispose()
+
+

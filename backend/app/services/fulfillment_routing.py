@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
 from decimal import Decimal
 
@@ -43,6 +43,25 @@ def source_platform_from_url(source_url: Optional[str]) -> Optional[str]:
 
 def fulfillment_source_from_url(source_url: Optional[str]) -> str:
     return FULFILLMENT_CHINA if source_platform_from_url(source_url) else FULFILLMENT_VIETNAM
+
+
+def resolve_product_fulfillment_source(
+    product: Any,
+    source_url: Optional[str] = None,
+    product_data: Any = None,
+) -> str:
+    """Xác định tuyến xử lý từ DB: SP kho VN (`is_warehouse_clearance=True`) luôn đi tuyến Kho VN,
+    kể cả khi `link_default` vẫn lưu link 1688/Taobao/Tmall tham chiếu từ SP gốc."""
+    from app.services.warehouse_clearance import is_warehouse_cart_product
+
+    if is_warehouse_cart_product(product, product_data):
+        return FULFILLMENT_VIETNAM
+    url = (
+        source_url
+        if source_url is not None
+        else (getattr(product, "link_default", None) if product is not None else None)
+    )
+    return fulfillment_source_from_url(url)
 
 
 def classify_legacy_item_source(

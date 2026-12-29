@@ -175,7 +175,8 @@ class CartItemCRUD:
     
     def get_user_cart_items(self, db: Session, user_id: int) -> List[CartItem]:
         from sqlalchemy.orm import joinedload
-        from app.services.fulfillment_routing import fulfillment_source_from_url
+        from app.services.fulfillment_routing import resolve_product_fulfillment_source
+        from app.services.warehouse_clearance import is_warehouse_cart_product
 
         rows = (
             db.query(CartItem)
@@ -191,8 +192,10 @@ class CartItemCRUD:
             if not row.product:
                 continue
             data = dict(row.product_data or {})
+            is_wh = is_warehouse_cart_product(row.product)
+            data["is_warehouse_clearance"] = is_wh
             data["link_default"] = row.product.link_default
-            data["fulfillment_source"] = fulfillment_source_from_url(row.product.link_default)
+            data["fulfillment_source"] = resolve_product_fulfillment_source(row.product)
             row.product_data = data
         return rows
     
@@ -323,10 +326,11 @@ class CartItemCRUD:
             "category_id": product.category_id,
             "deposit_require": product.deposit_require,
         }
-        from app.services.fulfillment_routing import fulfillment_source_from_url
+        from app.services.fulfillment_routing import resolve_product_fulfillment_source
 
         product_data["link_default"] = product.link_default
-        product_data["fulfillment_source"] = fulfillment_source_from_url(product.link_default)
+        product_data["is_warehouse_clearance"] = is_wh
+        product_data["fulfillment_source"] = resolve_product_fulfillment_source(product)
         if is_wh:
             product_data["is_warehouse_clearance"] = True
             product_data["warehouse_clearance_percent"] = wh_pct

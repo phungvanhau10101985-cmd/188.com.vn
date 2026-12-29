@@ -31,6 +31,7 @@ from app.services.fulfillment_routing import (
     FULFILLMENT_VIETNAM,
     allocate_decimal_total,
     fulfillment_source_from_url,
+    resolve_product_fulfillment_source,
     source_platform_from_url,
 )
 from app.services.order_discounts import calculate_order_discounts
@@ -218,8 +219,9 @@ def _create_checkout_fulfillment(
         if not product:
             raise HTTPException(status_code=404, detail=f"Product {requested.product_id} not found")
 
+        is_warehouse = is_warehouse_cart_product(product)
         source_url = (product.link_default or "").strip() or None
-        fulfillment_source = fulfillment_source_from_url(source_url)
+        fulfillment_source = resolve_product_fulfillment_source(product, source_url=source_url)
         if fulfillment_source == FULFILLMENT_VIETNAM:
             vietnam_stock_lines.append((product, int(requested.quantity or 0)))
 
@@ -262,7 +264,6 @@ def _create_checkout_fulfillment(
         unit_price = Decimal(str(unit_f))
         list_unit = Decimal(str(list_f))
         item_total = unit_price * requested.quantity
-        is_warehouse = is_warehouse_cart_product(product)
         if is_warehouse:
             warehouse_subtotal += item_total
         else:
