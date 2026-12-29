@@ -1391,21 +1391,21 @@ export default function PurchaseSheetTable({
         }
       }}
     >
-      <table className="w-full min-w-[84rem] table-fixed border-collapse text-xs">
-        {/* Cột có độ rộng cố định = vừa khít dữ liệu; «Sản phẩm» và «Ghi chú» không đặt độ rộng để nhận hết phần thừa. */}
+      <table className="w-full min-w-[93rem] table-fixed border-collapse text-xs">
+        {/* «Mã đơn TQ» và «Mã VC TQ» không đặt độ rộng để nhận hết phần thừa; các cột khác (kể cả «Sản phẩm», «Ghi chú») cố định cho gọn. */}
         <colgroup>
           <col className="w-7" />{/* chọn / số thứ tự */}
           <col className="w-[6.2rem]" />{/* Mã đơn */}
-          <col />{/* Sản phẩm */}
-          <col />{/* Ghi chú */}
+          <col className="w-[9rem]" />{/* Sản phẩm */}
+          <col className="w-[9rem]" />{/* Ghi chú */}
           <col className="w-[5.2rem]" />{/* Màu */}
           <col className="w-[2.8rem]" />{/* Size */}
           <col className="w-[1.8rem]" />{/* SL */}
           <col className="w-[5.6rem]" />{/* Mã SP */}
           <col className="w-[2.8rem]" />{/* Link */}
           <col className="w-[6.2rem]" />{/* Shop TQ */}
-          <col className="w-[10.7rem]" />{/* Mã đơn TQ — đủ 19 số + kính lúp */}
-          <col className="w-[9rem]" />{/* Mã VC TQ — đủ 15 ký tự + kính lúp */}
+          <col />{/* Mã đơn TQ — tối thiểu ~11.8rem, đủ 19 số + kính lúp */}
+          <col />{/* Mã VC TQ */}
           <col className="w-[8.4rem]" />{/* Trạng thái */}
           <col className="w-[3.6rem]" />{/* KL (g) */}
           <col className="w-[7rem]" />{/* Số tiền */}
