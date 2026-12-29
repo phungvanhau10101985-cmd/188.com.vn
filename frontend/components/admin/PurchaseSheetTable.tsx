@@ -1391,27 +1391,28 @@ export default function PurchaseSheetTable({
         }
       }}
     >
-      <table className="w-full min-w-[78rem] table-fixed border-collapse text-xs">
+      <table className="w-full min-w-[84rem] table-fixed border-collapse text-xs">
+        {/* Cột có độ rộng cố định = vừa khít dữ liệu; «Sản phẩm» và «Ghi chú» không đặt độ rộng để nhận hết phần thừa. */}
         <colgroup>
-          <col className="w-7" />
-          <col className="w-[5.6rem]" />
-          <col className="w-[6.75rem]" />
-          <col className="w-[6.75rem]" />
-          <col className="w-[6.2rem]" />
-          <col className="w-[2.8rem]" />
-          <col className="w-[2.2rem]" />
-          <col className="w-[6.2rem]" />
-          <col className="w-[3.2rem]" />
-          <col className="w-[6.2rem]" />
-          <col className="w-[7.2rem]" />
-          <col className="w-[7rem]" />
-          <col className="w-[8.2rem]" />
-          <col className="w-[3.8rem]" />
-          <col className="w-[7.4rem]" />
+          <col className="w-7" />{/* chọn / số thứ tự */}
+          <col className="w-[6.2rem]" />{/* Mã đơn */}
+          <col />{/* Sản phẩm */}
+          <col />{/* Ghi chú */}
+          <col className="w-[5.2rem]" />{/* Màu */}
+          <col className="w-[2.8rem]" />{/* Size */}
+          <col className="w-[1.8rem]" />{/* SL */}
+          <col className="w-[5.6rem]" />{/* Mã SP */}
+          <col className="w-[2.8rem]" />{/* Link */}
+          <col className="w-[6.2rem]" />{/* Shop TQ */}
+          <col className="w-[10.7rem]" />{/* Mã đơn TQ — đủ 19 số + kính lúp */}
+          <col className="w-[9rem]" />{/* Mã VC TQ — đủ 15 ký tự + kính lúp */}
+          <col className="w-[8.4rem]" />{/* Trạng thái */}
+          <col className="w-[3.6rem]" />{/* KL (g) */}
+          <col className="w-[7rem]" />{/* Số tiền */}
         </colgroup>
         <thead>
           <tr>
-            <th className={`${th} w-7 px-1 text-center`}>
+            <th className={`${th} px-1 text-center`}>
               {onToggleSelectAll ? (
                 <input
                   type="checkbox"
@@ -1425,28 +1426,28 @@ export default function PurchaseSheetTable({
                 '#'
               )}
             </th>
-            <th className={`${th} w-[5.6rem] whitespace-nowrap`}>Mã đơn</th>
-            <th className={`${th} w-[6.75rem]`}>Sản phẩm</th>
+            <th className={`${th} whitespace-nowrap`}>Mã đơn</th>
+            <th className={th}>Sản phẩm</th>
             <th
-              className={`${th} w-[6.75rem]`}
+              className={th}
               title="Ghi chú / chú ý nội bộ của admin cho đơn này (bấm vào ô để nhập hoặc sửa)"
             >
               Ghi chú
             </th>
-            <th className={`${th} w-[6.2rem]`}>Màu</th>
-            <th className={`${th} w-[2.8rem] px-1 text-center`}>Size</th>
-            <th className={`${th} w-[2.2rem] px-1 text-center`}>SL</th>
-            <th className={`${th} w-[6.2rem] whitespace-nowrap`}>Mã SP</th>
-            <th className={`${th} w-[3.2rem] whitespace-nowrap`}>Link</th>
-            <th className={`${th} w-[6.2rem] whitespace-nowrap`}>Shop TQ</th>
-            <th className={`${th} w-[8.2rem] whitespace-nowrap`}>Mã đơn TQ</th>
-            <th className={`${th} w-[8rem] whitespace-nowrap`}>Mã VC TQ</th>
-            <th className={`${th} w-[8.2rem] whitespace-nowrap`}>Trạng thái</th>
-            <th className={`${th} w-[3.8rem] whitespace-nowrap text-center`} title="Trọng lượng đóng gói (gram) — ưu tiên số nhập tay, để trống tự lấy theo DB sản phẩm">
+            <th className={th}>Màu</th>
+            <th className={`${th} px-1 text-center`}>Size</th>
+            <th className={`${th} px-1 text-center`}>SL</th>
+            <th className={`${th} whitespace-nowrap`}>Mã SP</th>
+            <th className={`${th} whitespace-nowrap`}>Link</th>
+            <th className={`${th} whitespace-nowrap`}>Shop TQ</th>
+            <th className={`${th} whitespace-nowrap`}>Mã đơn TQ</th>
+            <th className={`${th} whitespace-nowrap`}>Mã VC TQ</th>
+            <th className={`${th} whitespace-nowrap`}>Trạng thái</th>
+            <th className={`${th} whitespace-nowrap text-center`} title="Trọng lượng đóng gói (gram) — ưu tiên số nhập tay, để trống tự lấy theo DB sản phẩm">
               KL (g)
             </th>
             <th
-              className={`${th} w-[7.4rem] whitespace-nowrap text-right`}
+              className={`${th} whitespace-nowrap text-right`}
               title="Từ trên xuống: Tổng tiền · Đã cọc · Cần thu COD (bấm vào số Cần thu để sửa)"
             >
               Số tiền
@@ -1639,7 +1640,7 @@ export default function PurchaseSheetTable({
               </td>
             );
             const weightCell = (
-              <td className={`${td} w-[3.8rem] p-0.5 text-center`} rowSpan={span}>
+              <td className={`${td} p-0.5 text-center`} rowSpan={span}>
                 <input
                   type="text"
                   inputMode="numeric"
@@ -1659,12 +1660,12 @@ export default function PurchaseSheetTable({
                         : 'Nhập trọng lượng gói (gram) — mặc định 500g/SP'
                   }
                   aria-label={`Trọng lượng (gram) — ${order.order_code}`}
-                  className="w-12 rounded border border-transparent bg-transparent px-1 py-0.5 text-center font-mono text-[11px] text-gray-800 hover:border-gray-300 focus:border-[#ea580c] focus:bg-white focus:outline-none disabled:opacity-50"
+                  className="w-full rounded border border-transparent bg-transparent px-1 py-0.5 text-center font-mono text-[11px] text-gray-800 hover:border-gray-300 focus:border-[#ea580c] focus:bg-white focus:outline-none disabled:opacity-50"
                 />
               </td>
             );
             const dueCell = (
-              <td className={`${td} w-[7.4rem] whitespace-nowrap p-0.5 text-right`} rowSpan={span}>
+              <td className={`${td} whitespace-nowrap p-0.5 text-right`} rowSpan={span}>
                 <div
                   className="flex items-center justify-between gap-1 px-1 text-[10px] leading-tight text-gray-500"
                   title="Tổng tiền đơn hàng"
@@ -1680,7 +1681,7 @@ export default function PurchaseSheetTable({
                   <span className="font-medium tabular-nums">{formatVnd(order.deposit_paid || 0)}</span>
                 </div>
                 <div
-                  className="mt-0.5 flex items-center justify-between gap-1 border-t border-gray-100 pt-0.5"
+                  className="mt-0.5 flex items-center justify-between border-t border-gray-100 pt-0.5"
                   title="Cần thu COD (bấm vào số để sửa)"
                 >
                   <span className="pl-1 text-[10px] font-semibold text-[#ea580c]">Thu</span>
@@ -1700,7 +1701,7 @@ export default function PurchaseSheetTable({
                     disabled={orderBusy}
                     title="Bấm để sửa số tiền COD thu khi giao (VD: 450k hoặc 450000)"
                     aria-label={`Số tiền COD cần thu — ${order.order_code}`}
-                    className="w-[4.8rem] rounded border border-transparent bg-transparent px-1 py-0 text-right text-[11px] font-bold tabular-nums text-gray-900 hover:border-gray-300 focus:border-[#ea580c] focus:bg-white focus:outline-none disabled:opacity-50"
+                    className="w-full min-w-0 flex-1 rounded border border-transparent bg-transparent px-0.5 py-0 text-right text-[11px] font-bold tabular-nums text-gray-900 hover:border-gray-300 focus:border-[#ea580c] focus:bg-white focus:outline-none disabled:opacity-50"
                   />
                 </div>
               </td>
@@ -1950,7 +1951,7 @@ export default function PurchaseSheetTable({
                         </div>
                       </td>
                       {ii === 0 ? noteCell : null}
-                      <td className={`${td} w-[5.5rem] max-w-[6.5rem] text-[11px] ${inactiveCls}`}>{color || '—'}</td>
+                      <td className={`${td} break-words text-[11px] ${inactiveCls}`}>{color || '—'}</td>
                       <td
                         className={`${td} w-[2.7rem] min-w-[2.7rem] max-w-[2.7rem] px-1 text-center text-[11px] ${inactiveCls}`}
                         onMouseEnter={sizeText ? (e) => showSizeTooltip(sizeText, e.currentTarget) : undefined}
@@ -1975,9 +1976,9 @@ export default function PurchaseSheetTable({
                         )}
                       </td>
                       <td className={`${td} px-1 text-center tabular-nums ${inactiveCls}`}>{it.quantity}</td>
-                      <td className={`${td} w-[5.8rem] max-w-[6.5rem] p-0`}>
+                      <td className={`${td} p-0`}>
                         <input
-                          className={`w-full min-w-[5rem] border-0 bg-transparent px-1 py-1 font-mono text-[11px] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#ea580c] disabled:opacity-60 ${inactiveCls}${
+                          className={`w-full min-w-0 border-0 bg-transparent px-1 py-1 font-mono text-[11px] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#ea580c] disabled:opacity-60 ${inactiveCls}${
                             itemMatchesSearchHighlight(it, draft[it.id]?.product_sku, searchQuery)
                               ? ' bg-amber-50 font-semibold text-amber-950 ring-1 ring-inset ring-amber-400'
                               : ''
@@ -2041,7 +2042,7 @@ export default function PurchaseSheetTable({
                           <span className="text-gray-400">—</span>
                         )}
                       </td>
-                      <td className={`${td} w-[7.8rem] p-0`}>
+                      <td className={`${td} p-0`}>
                         <div className="flex items-center pr-0.5">
                         <input
                           className={`${cellInput}${
@@ -2102,7 +2103,7 @@ export default function PurchaseSheetTable({
                           </p>
                         ) : null}
                       </td>
-                      <td className={`${td} w-[7.6rem] p-0`}>
+                      <td className={`${td} p-0`}>
                         <div className="flex items-center pr-0.5">
                         <input
                           className={`${cellInput}${
