@@ -1,0 +1,1439 @@
+{
+ "_note": "Dùng chung cho 188-com-vn, vp8.vn và nanoai.vn. products: nhãn thật từ API Vipomall kèm nhãn gốc. groups: không có nhãn gốc.",
+ "products": [
+  {
+   "offer": "810507973447",
+   "items": [
+    {
+     "label": "170/ M ( 50-60kg )",
+     "original": "170/M（100-120斤）"
+    },
+    {
+     "label": "175/L ( 60-70kg )",
+     "original": "175/L（120-140斤）"
+    },
+    {
+     "label": "180/XL ( 70-77.5kg )",
+     "original": "180/XL（140-155斤）"
+    },
+    {
+     "label": "185/XXL (77.5-85kg )",
+     "original": "185/XXL（155-170斤）"
+    },
+    {
+     "label": "190/XXXL (85-95kg )",
+     "original": "190/XXXL（170-190斤）"
+    },
+    {
+     "label": "195/XXXXL ( 95-102.5kg )",
+     "original": "195/XXXXL（190-205斤）"
+    }
+   ],
+   "kg": [
+    "170/ M ( 50-60 kg )",
+    "175/L ( 60-70 kg )",
+    "180/XL ( 70-77.5 kg )",
+    "185/XXL (77.5-85 kg )",
+    "190/XXXL (85-95 kg )",
+    "195/XXXXL ( 95-102.5 kg )"
+   ]
+  },
+  {
+   "offer": "1038855171697",
+   "items": [
+    {
+     "label": "170/M( 50-60kg )",
+     "original": "170/M(100-120斤）"
+    },
+    {
+     "label": "175/L( 60-70kg )",
+     "original": "175/L(120-140斤）"
+    },
+    {
+     "label": "180/XL( 70-77.5kg )",
+     "original": "180/XL(140-155斤）"
+    },
+    {
+     "label": "185/2XL( <ne2> )",
+     "original": "185/2XL(155-170斤）"
+    },
+    {
+     "label": "190/3XL( 85-95kg )",
+     "original": "190/3XL(170-190斤）"
+    }
+   ],
+   "kg": [
+    "170/M( 50-60 kg )",
+    "175/L( 60-70 kg )",
+    "180/XL( 70-77.5 kg )",
+    "185/2XL(77.5-85 kg）",
+    "190/3XL( 85-95 kg )"
+   ]
+  },
+  {
+   "offer": "1088577872484",
+   "items": [
+    {
+     "label": "170/M (giới thiệu 100 - 120 cân)",
+     "original": "170/M【推荐100-120斤】"
+    },
+    {
+     "label": "175/L (đề nghị 120 - 140 cân)",
+     "original": "175/L【推荐120-140斤】"
+    },
+    {
+     "label": "180/XL (đề cử 140 - 155 cân)",
+     "original": "180/XL【推荐140-155斤】"
+    },
+    {
+     "label": "B5-05=giá trị thông số Kd, (cài 2)",
+     "original": "185/2XL【推荐155-170斤】"
+    },
+    {
+     "label": "B5-03=giá trị thông số Ki, (cài 3)",
+     "original": "190/3XL【推荐170-185斤】"
+    },
+    {
+     "label": "B5-05=giá trị thông số Kd, (cài 2)",
+     "original": "195/4XL【推荐185-200斤】"
+    }
+   ],
+   "kg": [
+    "170/M (giới thiệu 50-60 kg)",
+    "175/L (đề nghị 60-70 kg)",
+    "180/XL (đề cử 70-77.5 kg)",
+    "185/2XL【khuyến nghị 77.5-85 kg】",
+    "190/3XL【khuyến nghị 85-92.5 kg】",
+    "195/4XL【khuyến nghị 92.5-100 kg】"
+   ]
+  },
+  {
+   "offer": "848717999187",
+   "items": [
+    {
+     "label": "M (thích hợp cho 100 ~ Khoảng 120 kg)",
+     "original": "M (适合100~120斤左右)"
+    },
+    {
+     "label": "L (thích hợp cho 120 ~ (Khoảng 135 kg)",
+     "original": "L (适合120~135斤左右)"
+    },
+    {
+     "label": "XL (thích hợp cho 135 ~ Khoảng 150 kg)",
+     "original": "XL (适合135~150斤左右)"
+    }
+   ],
+   "kg": [
+    "M (phù hợp 50-60 kg)",
+    "L (phù hợp 60-67.5 kg)",
+    "XL (phù hợp 67.5-75 kg)"
+   ]
+  },
+  {
+   "offer": "1077137058496",
+   "items": [
+    {
+     "label": "XS( 45-47.5kg )",
+     "original": "XS(90-95斤)"
+    },
+    {
+     "label": "S( 47.5-52.5kg )",
+     "original": "S(95-105斤)"
+    },
+    {
+     "label": "M( 52.5-60kg )",
+     "original": "M(105-120斤)"
+    },
+    {
+     "label": "L( 60-67.5kg )",
+     "original": "L(120-135斤)"
+    },
+    {
+     "label": "XL( 67.5-75kg )",
+     "original": "XL(135-150斤)"
+    },
+    {
+     "label": "2XL( 75-82.5kg )",
+     "original": "2XL(150-165斤)"
+    },
+    {
+     "label": "3XL( <ne2> )",
+     "original": "3XL(165-180斤)"
+    },
+    {
+     "label": "4XL( 90-97.5kg ) (4XL( 90-97.5kg ) )",
+     "original": "4XL(180-195斤)"
+    },
+    {
+     "label": "5XL( 95-105kg )",
+     "original": "5XL(190-210斤)"
+    }
+   ],
+   "kg": [
+    "XS( 45-47.5 kg )",
+    "S( 47.5-52.5 kg )",
+    "M( 52.5-60 kg )",
+    "L( 60-67.5 kg )",
+    "XL( 67.5-75 kg )",
+    "2XL( 75-82.5 kg )",
+    "3XL(82.5-90 kg)",
+    "4XL( 90-97.5 kg ) (4XL( 90-97.5kg ) )",
+    "5XL( 95-105 kg )"
+   ]
+  },
+  {
+   "offer": "975755666823",
+   "items": [
+    {
+     "label": "L【 50kg-57.5kg 】",
+     "original": "L【100斤-115斤】"
+    },
+    {
+     "label": "XL【 57.5kg-65kg 】",
+     "original": "XL【115斤-130斤】"
+    },
+    {
+     "label": "2XL【65kg -150 catties】",
+     "original": "2XL【130斤-150斤斤】"
+    },
+    {
+     "label": "3XL【 75kg-80kg 】",
+     "original": "3XL【150斤-160斤】"
+    },
+    {
+     "label": "4XL【 80kg-87.5kg 】",
+     "original": "4XL【160斤-175斤】"
+    },
+    {
+     "label": "5XL【 87.5kg-95kg 】",
+     "original": "5XL【175斤-190斤】"
+    }
+   ],
+   "kg": [
+    "L【 50-57.5 kg 】",
+    "XL【 57.5-65 kg 】",
+    "2XL【65-75 kg】",
+    "3XL【 75-80 kg 】",
+    "4XL【 80-87.5 kg 】",
+    "5XL【 87.5-95 kg 】"
+   ]
+  },
+  {
+   "offer": "1026854887069",
+   "items": [
+    {
+     "label": "M- 45-60kg",
+     "original": "M-90-120斤"
+    },
+    {
+     "label": "L- 60-70kg",
+     "original": "L-120-140斤"
+    },
+    {
+     "label": "XL- 70-80kg",
+     "original": "XL-140-160斤"
+    },
+    {
+     "label": "2XL- 80-90kg (2XL- 80-90kg )",
+     "original": "2XL-160-180斤"
+    },
+    {
+     "label": "3XL- 90-100kg (3XL- 90-100kg)",
+     "original": "3XL-180-200斤"
+    },
+    {
+     "label": "4XL- 100-115kg",
+     "original": "4XL-200-230斤"
+    },
+    {
+     "label": "5XL- 115-125kg (5XL- 115-125kg )",
+     "original": "5XL-230-250斤"
+    }
+   ],
+   "kg": [
+    "M- 45-60 kg",
+    "L- 60-70 kg",
+    "XL- 70-80 kg",
+    "2XL- 80-90 kg (2XL- 80-90kg )",
+    "3XL- 90-100 kg (3XL- 90-100kg)",
+    "4XL- 100-115 kg",
+    "5XL- 115-125 kg (5XL- 115-125kg )"
+   ]
+  },
+  {
+   "offer": "736528408011",
+   "items": [
+    {
+     "label": "M-[Khuyến nghị dưới 120 kg]",
+     "original": "M-[推荐120斤以下]"
+    },
+    {
+     "label": "L-[120-135 kg được đề xuất]",
+     "original": "L-[推荐120-135斤]"
+    },
+    {
+     "label": "XL-[135 được đề xuất-150 kg]",
+     "original": "XL-[推荐135-150斤]"
+    },
+    {
+     "label": "2XL-[Đề xuất 150-165 kg]",
+     "original": "2XL-[推荐150-165斤]"
+    },
+    {
+     "label": "3XL-[Đề xuất 165-180 kg]",
+     "original": "3XL-[推荐165-180斤]"
+    },
+    {
+     "label": "4XL-[Đề xuất 180-195 kg]",
+     "original": "4XL-[推荐180-195斤]"
+    }
+   ],
+   "kg": [
+    "M-[Khuyến nghị dưới 60 kg]",
+    "L-[60-67.5 kg được đề xuất]",
+    "XL-[khuyến nghị 67.5-75 kg]",
+    "2XL-[Đề xuất 75-82.5 kg]",
+    "3XL-[Đề xuất 82.5-90 kg]",
+    "4XL-[Đề xuất 90-97.5 kg]"
+   ]
+  },
+  {
+   "offer": "939275672013",
+   "items": [
+    {
+     "label": "28 phù hợp cho 45-50kg",
+     "original": "28 适合90-100斤穿"
+    },
+    {
+     "label": "29 phù hợp cho 50-60kg",
+     "original": "29 适合100-120斤穿"
+    },
+    {
+     "label": "30 phù hợp cho 60-65kg",
+     "original": "30 适合120-130斤穿"
+    },
+    {
+     "label": "31 phù hợp cho 65-70kg",
+     "original": "31 适合130-140斤穿"
+    },
+    {
+     "label": "32 phù hợp cho 70-75kg",
+     "original": "32 适合140-150斤穿"
+    },
+    {
+     "label": "33 phù hợp cho 75-82.5kg",
+     "original": "33 适合150-165斤穿"
+    },
+    {
+     "label": "34 phù hợp cho 82.5-90kg",
+     "original": "34 适合165-180斤穿"
+    },
+    {
+     "label": "36 phù hợp cho 90-97.5kg",
+     "original": "36 适合180-195斤穿"
+    },
+    {
+     "label": "38 phù hợp cho 97.5-105kg",
+     "original": "38 适合195-210斤穿"
+    },
+    {
+     "label": "40 phù hợp cho 105-112.5kg",
+     "original": "40 适合210-225斤穿"
+    }
+   ],
+   "kg": [
+    "28 phù hợp cho 45-50 kg",
+    "29 phù hợp cho 50-60 kg",
+    "30 phù hợp cho 60-65 kg",
+    "31 phù hợp cho 65-70 kg",
+    "32 phù hợp cho 70-75 kg",
+    "33 phù hợp cho 75-82.5 kg",
+    "34 phù hợp cho 82.5-90 kg",
+    "36 phù hợp cho 90-97.5 kg",
+    "38 phù hợp cho 97.5-105 kg",
+    "40 phù hợp cho 105-112.5 kg"
+   ]
+  },
+  {
+   "offer": "1038210772477",
+   "items": [
+    {
+     "label": "S【Gợi ý 47.5-52.5kg 】",
+     "original": "S【建议95-105斤】"
+    },
+    {
+     "label": "M【Gợi ý 52.5-57.5kg 】",
+     "original": "M【建议105-115斤】"
+    },
+    {
+     "label": "L【Gợi ý 57.5-62.5kg 】",
+     "original": "L【建议115-125斤】"
+    },
+    {
+     "label": "XL【Gợi ý 62.5-67.5kg 】",
+     "original": "XL【建议125-135斤】"
+    }
+   ],
+   "kg": [
+    "S【Gợi ý 47.5-52.5 kg 】",
+    "M【Gợi ý 52.5-57.5 kg 】",
+    "L【Gợi ý 57.5-62.5 kg 】",
+    "XL【Gợi ý 62.5-67.5 kg 】"
+   ]
+  },
+  {
+   "offer": "1076985473780",
+   "items": [
+    {
+     "label": "M（ 50-60kg ）",
+     "original": "M（100-120斤）"
+    },
+    {
+     "label": "L（ 60-70kg ）",
+     "original": "L（120-140斤）"
+    },
+    {
+     "label": "XL（ 70-80kg ）",
+     "original": "XL（140-160斤）"
+    },
+    {
+     "label": "2XL（ 80-90kg ）",
+     "original": "2XL（160-180斤）"
+    },
+    {
+     "label": "3XL ( 90-100kg )",
+     "original": "3XL（180-200斤）"
+    },
+    {
+     "label": "4XL（ 100-110kg ）",
+     "original": "4XL（200-220斤）"
+    }
+   ],
+   "kg": [
+    "M（ 50-60 kg ）",
+    "L（ 60-70 kg ）",
+    "XL（ 70-80 kg ）",
+    "2XL（ 80-90 kg ）",
+    "3XL ( 90-100 kg )",
+    "4XL（ 100-110 kg ）"
+   ]
+  },
+  {
+   "offer": "1068915638598",
+   "items": [
+    {
+     "label": "42.5kg-50kg (S)",
+     "original": "85斤-100斤(S)"
+    },
+    {
+     "label": "50kg-57.5kg (Đàn ông)",
+     "original": "100斤-115斤(M)"
+    }
+   ],
+   "kg": [
+    "42.5-50 kg (S)",
+    "50-57.5 kg (Đàn ông)"
+   ]
+  },
+  {
+   "offer": "960719451970",
+   "items": [
+    {
+     "label": "M (nữ khuyên dùng 45-52.5kg)",
+     "original": "M（女 建议90-105斤）"
+    },
+    {
+     "label": "L (nữ khuyên dùng 52.5-60kg)",
+     "original": "L（女 建议105-120斤）"
+    },
+    {
+     "label": "XL (Khuyến nghị cho nữ 60-70kg)",
+     "original": "XL（女 建议120-140斤）"
+    },
+    {
+     "label": "2XL (Nữ khuyên dùng 70-80kg )",
+     "original": "2XL（女 建议140-160斤）"
+    },
+    {
+     "label": "L (Nam khuyến nghị 50-65kg )",
+     "original": "L（男 建议100-130斤）"
+    },
+    {
+     "label": "XL (nam giới khuyên dùng 65-75kg)",
+     "original": "XL（男 建议130-150斤）"
+    },
+    {
+     "label": "2XL (nam giới khuyên dùng 75-85kg)",
+     "original": "2XL（男 建议150-170斤）"
+    },
+    {
+     "label": "3XL (nam giới khuyên dùng 85-95kg)",
+     "original": "3XL（男 建议170-190斤）"
+    }
+   ],
+   "kg": [
+    "M (nữ khuyên dùng 45-52.5 kg)",
+    "L (nữ khuyên dùng 52.5-60 kg)",
+    "XL (Khuyến nghị cho nữ 60-70 kg)",
+    "2XL (Nữ khuyên dùng 70-80 kg )",
+    "L (Nam khuyến nghị 50-65 kg )",
+    "XL (nam giới khuyên dùng 65-75 kg)",
+    "2XL (nam giới khuyên dùng 75-85 kg)",
+    "3XL (nam giới khuyên dùng 85-95 kg)"
+   ]
+  },
+  {
+   "offer": "979392987318",
+   "items": [
+    {
+     "label": "M Phù hợp với 50-60kg",
+     "original": "M 适合100-120斤"
+    },
+    {
+     "label": "L Phù hợp với 60-70kg",
+     "original": "L 适合120-140斤"
+    },
+    {
+     "label": "XL Phù hợp với 70-80kg",
+     "original": "XL 适合140-160斤"
+    },
+    {
+     "label": "2XL vừa với 80-90kg",
+     "original": "2XL 适合160-180斤"
+    },
+    {
+     "label": "3XL vừa với 90-100kg",
+     "original": "3XL 适合180-200斤"
+    },
+    {
+     "label": "4XL Phù hợp với 100-110kg",
+     "original": "4XL 适合200-220斤"
+    }
+   ],
+   "kg": [
+    "M Phù hợp với 50-60 kg",
+    "L Phù hợp với 60-70 kg",
+    "XL Phù hợp với 70-80 kg",
+    "2XL vừa với 80-90 kg",
+    "3XL vừa với 90-100 kg",
+    "4XL Phù hợp với 100-110 kg"
+   ]
+  },
+  {
+   "offer": "1066303018423",
+   "items": [
+    {
+     "label": "28 ( 47.5-55kg )",
+     "original": "28（95-110斤）"
+    },
+    {
+     "label": "29（ 55-60kg ）",
+     "original": "29（110-120斤）"
+    },
+    {
+     "label": "30 ( 60-65kg )",
+     "original": "30（120-130斤）"
+    },
+    {
+     "label": "31 ( 65-70kg )",
+     "original": "31（130-140斤）"
+    },
+    {
+     "label": "32 ( 70-75kg )",
+     "original": "32（140-150斤）"
+    },
+    {
+     "label": "33（ 75-80kg ）",
+     "original": "33（150-160斤）"
+    },
+    {
+     "label": "34（ 80-85kg ）",
+     "original": "34（160-170斤）"
+    },
+    {
+     "label": "36 ( 85-92.5kg )",
+     "original": "36（170-185斤）"
+    },
+    {
+     "label": "38（ 92.5-100kg ）",
+     "original": "38（185-200斤）"
+    },
+    {
+     "label": "40 ( 100-110kg )",
+     "original": "40（200-220斤）"
+    }
+   ],
+   "kg": [
+    "28 ( 47.5-55 kg )",
+    "29（ 55-60 kg ）",
+    "30 ( 60-65 kg )",
+    "31 ( 65-70 kg )",
+    "32 ( 70-75 kg )",
+    "33（ 75-80 kg ）",
+    "34（ 80-85 kg ）",
+    "36 ( 85-92.5 kg )",
+    "38（ 92.5-100 kg ）",
+    "40 ( 100-110 kg )"
+   ]
+  },
+  {
+   "offer": "957074746977",
+   "items": [
+    {
+     "label": "M（Nữ giới nên chọn 45-55kg ）",
+     "original": "M（女建议  90-110斤）"
+    },
+    {
+     "label": "L (nữ, gợi ý 55-60kg )",
+     "original": "L（女 建议 110-120斤）"
+    },
+    {
+     "label": "XL (nữ, gợi ý 60-70kg )",
+     "original": "XL（女 建议 120-140斤）"
+    },
+    {
+     "label": "2XL (Khuyến nghị cho phụ nữ 70-80kg )",
+     "original": "2XL（女建议  140-160斤）"
+    }
+   ],
+   "kg": [
+    "M（Nữ giới nên chọn 45-55 kg ）",
+    "L (nữ, gợi ý 55-60 kg )",
+    "XL (nữ, gợi ý 60-70 kg )",
+    "2XL (Khuyến nghị cho phụ nữ 70-80 kg )"
+   ]
+  },
+  {
+   "offer": "704855016431",
+   "items": [
+    {
+     "label": "M-90-120 kg",
+     "original": "M-90-120斤"
+    },
+    {
+     "label": "L-120-140 kg",
+     "original": "L-120-140斤"
+    },
+    {
+     "label": "XL-140-160 kg",
+     "original": "XL-140-160斤"
+    },
+    {
+     "label": "2XL-160-180 kg",
+     "original": "2XL-160-180斤"
+    },
+    {
+     "label": "3XL-180-200 kg",
+     "original": "3XL-180-200斤"
+    },
+    {
+     "label": "4xl-200-230 kg",
+     "original": "4XL-200-230斤"
+    },
+    {
+     "label": "5XL-230-250 kg",
+     "original": "5XL-230-250斤"
+    }
+   ],
+   "kg": [
+    "M-45-60 kg",
+    "L-60-70 kg",
+    "XL-70-80 kg",
+    "2XL-80-90 kg",
+    "3XL-90-100 kg",
+    "4xl-100-115 kg",
+    "5XL-115-125 kg"
+   ]
+  },
+  {
+   "offer": "842354008195",
+   "items": [
+    {
+     "label": "S (đề nghị 85-95 kg)",
+     "original": "S(建议85-95斤）"
+    },
+    {
+     "label": "M (đề nghị 95-105 kg)",
+     "original": "M(建议95-105斤)"
+    },
+    {
+     "label": "L (đề nghị 105-115 kg)",
+     "original": "L(建议105-115斤)"
+    },
+    {
+     "label": "XL (đề nghị 115-125 kg)",
+     "original": "XL(建议115-125斤)"
+    }
+   ],
+   "kg": [
+    "S (đề nghị 42.5-47.5 kg)",
+    "M (đề nghị 47.5-52.5 kg)",
+    "L (đề nghị 52.5-57.5 kg)",
+    "XL (đề nghị 57.5-62.5 kg)"
+   ]
+  },
+  {
+   "offer": "945665422859",
+   "items": [
+    {
+     "label": "S cân nặng phù hợp 45-55kg",
+     "original": "S 合适体重90-110斤"
+    },
+    {
+     "label": "M cân nặng phù hợp 55-65kg",
+     "original": "M 合适体重110-130斤"
+    },
+    {
+     "label": "L cân nặng phù hợp 65-72.5kg",
+     "original": "L 合适体重130-145斤"
+    },
+    {
+     "label": "XL cân nặng phù hợp 72.5-80kg",
+     "original": "XL 合适体重145-160斤"
+    },
+    {
+     "label": "2XL cân nặng phù hợp 80-90kg",
+     "original": "2XL 合适体重160-180斤"
+    },
+    {
+     "label": "3XL cân nặng phù hợp 90-100kg",
+     "original": "3XL 合适体重180-200斤"
+    }
+   ],
+   "kg": [
+    "S cân nặng phù hợp 45-55 kg",
+    "M cân nặng phù hợp 55-65 kg",
+    "L cân nặng phù hợp 65-72.5 kg",
+    "XL cân nặng phù hợp 72.5-80 kg",
+    "2XL cân nặng phù hợp 80-90 kg",
+    "3XL cân nặng phù hợp 90-100 kg"
+   ]
+  },
+  {
+   "offer": "1075430398580",
+   "items": [
+    {
+     "label": "M phù hợp với 50-60kg",
+     "original": "M 适合100-120斤"
+    },
+    {
+     "label": "L phù hợp với 60-70kg",
+     "original": "L 适合120-140斤"
+    },
+    {
+     "label": "XL phù hợp 70-80kg",
+     "original": "XL 适合140-160斤"
+    },
+    {
+     "label": "2XL phù hợp với 80-90kg",
+     "original": "2XL 适合160-180斤"
+    },
+    {
+     "label": "3XL phù hợp với 90-100kg",
+     "original": "3XL 适合180-200斤"
+    },
+    {
+     "label": "4XL phù hợp 100-110kg",
+     "original": "4XL 适合200-220斤"
+    }
+   ],
+   "kg": [
+    "M phù hợp với 50-60 kg",
+    "L phù hợp với 60-70 kg",
+    "XL phù hợp 70-80 kg",
+    "2XL phù hợp với 80-90 kg",
+    "3XL phù hợp với 90-100 kg",
+    "4XL phù hợp 100-110 kg"
+   ]
+  },
+  {
+   "offer": "984931786389",
+   "items": [
+    {
+     "label": "S(57.5-65kg )",
+     "original": "S(115-130斤)"
+    }
+   ],
+   "kg": [
+    "S(57.5-65 kg )"
+   ]
+  },
+  {
+   "offer": "770240510783",
+   "items": [
+    {
+     "label": "M– 45-60kg",
+     "original": "M-90-120斤"
+    },
+    {
+     "label": "L– 60-70kg",
+     "original": "L-120-140斤"
+    },
+    {
+     "label": "XL– 70-80kg",
+     "original": "XL-140-160斤"
+    },
+    {
+     "label": "2XL– 80-90kg",
+     "original": "2XL-160-180斤"
+    },
+    {
+     "label": "3XL– 90-100kg",
+     "original": "3XL-180-200斤"
+    },
+    {
+     "label": "4XL– 100-115kg",
+     "original": "4XL-200-230斤"
+    },
+    {
+     "label": "5XL– 115-125kg",
+     "original": "5XL-230-250斤"
+    }
+   ],
+   "kg": [
+    "M– 45-60 kg",
+    "L– 60-70 kg",
+    "XL– 70-80 kg",
+    "2XL– 80-90 kg",
+    "3XL– 90-100 kg",
+    "4XL– 100-115 kg",
+    "5XL– 115-125 kg"
+   ]
+  },
+  {
+   "offer": "772489709479",
+   "items": [
+    {
+     "label": "M(90 kg-105 kg)",
+     "original": "M（90斤-105斤）"
+    },
+    {
+     "label": "L(106 kg-115 kg)",
+     "original": "L（106斤-115斤）"
+    },
+    {
+     "label": "XL(116 kg-125 kg)",
+     "original": "XL（116斤-125斤）"
+    },
+    {
+     "label": "XXL(126 kg-135 kg)",
+     "original": "XXL（126斤-135斤）"
+    }
+   ],
+   "kg": [
+    "M(45-52.5 kg)",
+    "L(53-57.5 kg)",
+    "XL(58-62.5 kg)",
+    "XXL(63-67.5 kg)"
+   ]
+  },
+  {
+   "offer": "922728388297",
+   "items": [
+    {
+     "label": "M (nữ đề nghị 90-110 kg)",
+     "original": "M（女建议  90-110斤）"
+    },
+    {
+     "label": "L (nữ đề nghị 110-120 kg)",
+     "original": "L（女 建议 110-120斤）"
+    },
+    {
+     "label": "XL (đề nghị nữ 120-140 kg)",
+     "original": "XL（女 建议 120-140斤）"
+    },
+    {
+     "label": "2XL (nữ khuyến nghị 140-160 kg)",
+     "original": "2XL（女建议  140-160斤）"
+    }
+   ],
+   "kg": [
+    "M (nữ đề nghị 45-55 kg)",
+    "L (nữ đề nghị 55-60 kg)",
+    "XL (đề nghị nữ 60-70 kg)",
+    "2XL (nữ khuyến nghị 70-80 kg)"
+   ]
+  },
+  {
+   "offer": "764930664158",
+   "items": [
+    {
+     "label": "M(90 kg-110 kg)",
+     "original": "M（90斤-110斤）"
+    },
+    {
+     "label": "L(111 kg-120 kg)",
+     "original": "L（111斤-120斤）"
+    },
+    {
+     "label": "XL(121 kg-130 kg)",
+     "original": "XL（121斤-130斤）"
+    },
+    {
+     "label": "XXL(131 kg-140 kg)",
+     "original": "XXL（131斤-140斤）"
+    }
+   ],
+   "kg": [
+    "M(45-55 kg)",
+    "L(55.5-60 kg)",
+    "XL(60.5-65 kg)",
+    "XXL(65.5-70 kg)"
+   ]
+  },
+  {
+   "offer": "961752308849",
+   "items": [
+    {
+     "label": "M [tham chiếu trọng lượng 40-50kg]",
+     "original": "M【体重参考80-100斤】"
+    },
+    {
+     "label": "L [Tham khảo trọng lượng 50-57.5kg]",
+     "original": "L【体重参考100-115斤】"
+    },
+    {
+     "label": "XL [tham chiếu trọng lượng 57.5-65kg]",
+     "original": "XL【体重参考115-130斤】"
+    },
+    {
+     "label": "2XL [tham khảo trọng lượng 65-72.5kg ]",
+     "original": "2XL【体重参考130-145斤】"
+    }
+   ],
+   "kg": [
+    "M [tham chiếu trọng lượng 40-50 kg]",
+    "L [Tham khảo trọng lượng 50-57.5 kg]",
+    "XL [tham chiếu trọng lượng 57.5-65 kg]",
+    "2XL [tham khảo trọng lượng 65-72.5 kg ]"
+   ]
+  },
+  {
+   "offer": "1020134809806",
+   "items": [
+    {
+     "label": "L (nên chọn cho nam 50-67.5kg )",
+     "original": "L（男建议 100-135斤）"
+    },
+    {
+     "label": "XL (nên chọn cho nam 67.5-80kg )",
+     "original": "XL（男建议 135-160斤）"
+    },
+    {
+     "label": "3XL (khuyên dùng cho nam giới 90-100kg )",
+     "original": "3XL（男建议 180-200斤）"
+    },
+    {
+     "label": "M（Nữ giới nên chọn 45-55kg ）",
+     "original": "M（女建议  90-110斤）"
+    },
+    {
+     "label": "L (nữ, gợi ý 55-60kg )",
+     "original": "L（女 建议 110-120斤）"
+    },
+    {
+     "label": "XL (nữ, gợi ý 60-70kg )",
+     "original": "XL（女 建议 120-140斤）"
+    },
+    {
+     "label": "2XL (Khuyến nghị cho phụ nữ 70-80kg )",
+     "original": "2XL（女建议  140-160斤）"
+    }
+   ],
+   "kg": [
+    "L (nên chọn cho nam 50-67.5 kg )",
+    "XL (nên chọn cho nam 67.5-80 kg )",
+    "3XL (khuyên dùng cho nam giới 90-100 kg )",
+    "M（Nữ giới nên chọn 45-55 kg ）",
+    "L (nữ, gợi ý 55-60 kg )",
+    "XL (nữ, gợi ý 60-70 kg )",
+    "2XL (Khuyến nghị cho phụ nữ 70-80 kg )"
+   ]
+  },
+  {
+   "offer": "828998912647",
+   "items": [
+    {
+     "label": "S phù hợp với 90-115 kg",
+     "original": "S 适合90-115斤"
+    },
+    {
+     "label": "M phù hợp với 115-130 kg",
+     "original": "M 适合115-130斤"
+    },
+    {
+     "label": "L thích hợp cho 130-145 kg",
+     "original": "L 适合130-145斤"
+    },
+    {
+     "label": "XL phù hợp với 145-160 kg",
+     "original": "XL 适合145-160斤"
+    },
+    {
+     "label": "2XL phù hợp với 160-180 kg",
+     "original": "2XL 适合160-180斤"
+    },
+    {
+     "label": "3XL phù hợp với 180-200 kg",
+     "original": "3XL 适合180-200斤"
+    },
+    {
+     "label": "4XL phù hợp với 200-220 kg",
+     "original": "4XL 适合200-220斤"
+    }
+   ],
+   "kg": [
+    "S phù hợp với 45-57.5 kg",
+    "M phù hợp với 57.5-65 kg",
+    "L thích hợp cho 65-72.5 kg",
+    "XL phù hợp với 72.5-80 kg",
+    "2XL phù hợp với 80-90 kg",
+    "3XL phù hợp với 90-100 kg",
+    "4XL phù hợp với 100-110 kg"
+   ]
+  },
+  {
+   "offer": "774210521687",
+   "items": [
+    {
+     "label": "M phù hợp với 100-120 kg",
+     "original": "M 适合100—120斤"
+    },
+    {
+     "label": "L phù hợp với 120-140 kg",
+     "original": "L 适合120—140斤"
+    },
+    {
+     "label": "XL phù hợp với 140-160 kg",
+     "original": "XL 适合140—160斤"
+    },
+    {
+     "label": "2XL phù hợp với 160-180 kg",
+     "original": "2XL 适合160—180斤"
+    },
+    {
+     "label": "3XL phù hợp với 180-200 kg",
+     "original": "3XL 适合180—200斤"
+    },
+    {
+     "label": "4x L phù hợp với 200-220 kg",
+     "original": "4XL 适合200—220斤"
+    }
+   ],
+   "kg": [
+    "M phù hợp với 50-60 kg",
+    "L phù hợp với 60-70 kg",
+    "XL phù hợp với 70-80 kg",
+    "2XL phù hợp với 80-90 kg",
+    "3XL phù hợp với 90-100 kg",
+    "4x L phù hợp với 100-110 kg"
+   ]
+  },
+  {
+   "offer": "1079283445915",
+   "items": [
+    {
+     "label": "M phù hợp với 50-60kg",
+     "original": "M 适合100-120斤"
+    },
+    {
+     "label": "L phù hợp với 60-70kg",
+     "original": "L 适合120-140斤"
+    },
+    {
+     "label": "XL phù hợp 70-80kg",
+     "original": "XL 适合140-160斤"
+    },
+    {
+     "label": "2XL phù hợp với 80-90kg",
+     "original": "2XL 适合160-180斤"
+    },
+    {
+     "label": "3XL phù hợp với 90-100kg",
+     "original": "3XL 适合180-200斤"
+    },
+    {
+     "label": "4XL phù hợp 100-110kg",
+     "original": "4XL 适合200-220斤"
+    }
+   ],
+   "kg": [
+    "M phù hợp với 50-60 kg",
+    "L phù hợp với 60-70 kg",
+    "XL phù hợp 70-80 kg",
+    "2XL phù hợp với 80-90 kg",
+    "3XL phù hợp với 90-100 kg",
+    "4XL phù hợp 100-110 kg"
+   ]
+  },
+  {
+   "offer": "1032142823579",
+   "items": [
+    {
+     "label": "M【Phù hợp 50-60kg 】",
+     "original": "M【适合100-120斤】"
+    },
+    {
+     "label": "L【Phù hợp 60-70kg 】",
+     "original": "L【适合120-140斤】"
+    },
+    {
+     "label": "XL【Phù hợp 70-80kg 】",
+     "original": "XL【适合140-160斤】"
+    },
+    {
+     "label": "2XL【Phù hợp với 80-90kg 】",
+     "original": "2XL【适合160-180斤】"
+    },
+    {
+     "label": "3XL【Phù hợp với 90-100kg 】",
+     "original": "3XL【适合180-200斤】"
+    },
+    {
+     "label": "4XL【Phù hợp 100-110kg】",
+     "original": "4XL【适合200-220斤】"
+    }
+   ],
+   "kg": [
+    "M【Phù hợp 50-60 kg 】",
+    "L【Phù hợp 60-70 kg 】",
+    "XL【Phù hợp 70-80 kg 】",
+    "2XL【Phù hợp với 80-90 kg 】",
+    "3XL【Phù hợp với 90-100 kg 】",
+    "4XL【Phù hợp 100-110 kg】"
+   ]
+  },
+  {
+   "offer": "899991633522",
+   "items": [
+    {
+     "label": "S(80-100 kg)",
+     "original": "S（80-100斤）"
+    },
+    {
+     "label": "M(100-125 kg)",
+     "original": "M（100-125斤）"
+    },
+    {
+     "label": "L(125-145 kg)",
+     "original": "L（125-145斤）"
+    },
+    {
+     "label": "XL(145-160 kg)",
+     "original": "XL（145-160斤）"
+    },
+    {
+     "label": "2XL(160-175 kg)",
+     "original": "2XL（160-175斤）"
+    },
+    {
+     "label": "3XL(175-190 kg)",
+     "original": "3XL（175-190斤）"
+    },
+    {
+     "label": "4XL(190-210 kg)",
+     "original": "4XL（190-210斤）"
+    }
+   ],
+   "kg": [
+    "S(40-50 kg)",
+    "M(50-62.5 kg)",
+    "L(62.5-72.5 kg)",
+    "XL(72.5-80 kg)",
+    "2XL(80-87.5 kg)",
+    "3XL(87.5-95 kg)",
+    "4XL(95-105 kg)"
+   ]
+  },
+  {
+   "offer": "993549038807",
+   "items": [
+    {
+     "label": "M vừa với 50-60kg",
+     "original": "M 适合100-120斤"
+    },
+    {
+     "label": "L vừa với 60-70kg",
+     "original": "L 适合120-140斤"
+    },
+    {
+     "label": "XL Phù hợp với 70-80kg",
+     "original": "XL 适合140-160斤"
+    },
+    {
+     "label": "2XL vừa với 80-90kg",
+     "original": "2XL 适合160-180斤"
+    },
+    {
+     "label": "3XL vừa với 90-100kg",
+     "original": "3XL 适合180-200斤"
+    },
+    {
+     "label": "4XL Phù hợp với 100-110kg",
+     "original": "4XL 适合200-220斤"
+    },
+    {
+     "label": "5XL vừa với 110-122.5kg",
+     "original": "5XL 适合220-245斤"
+    }
+   ],
+   "kg": [
+    "M vừa với 50-60 kg",
+    "L vừa với 60-70 kg",
+    "XL Phù hợp với 70-80 kg",
+    "2XL vừa với 80-90 kg",
+    "3XL vừa với 90-100 kg",
+    "4XL Phù hợp với 100-110 kg",
+    "5XL vừa với 110-122.5 kg"
+   ]
+  },
+  {
+   "offer": "669663783158",
+   "items": [
+    {
+     "label": "M-90-120 kg",
+     "original": "M-90-120斤"
+    },
+    {
+     "label": "L-120-140 kg",
+     "original": "L-120-140斤"
+    },
+    {
+     "label": "XL-140-160 kg",
+     "original": "XL-140-160斤"
+    },
+    {
+     "label": "2XL-160-180 kg",
+     "original": "2XL-160-180斤"
+    },
+    {
+     "label": "3XL-180-200 kg",
+     "original": "3XL-180-200斤"
+    },
+    {
+     "label": "4xl-200-230 kg",
+     "original": "4XL-200-230斤"
+    },
+    {
+     "label": "5XL-230-250 kg",
+     "original": "5XL-230-250斤"
+    }
+   ],
+   "kg": [
+    "M-45-60 kg",
+    "L-60-70 kg",
+    "XL-70-80 kg",
+    "2XL-80-90 kg",
+    "3XL-90-100 kg",
+    "4xl-100-115 kg",
+    "5XL-115-125 kg"
+   ]
+  }
+ ],
+ "groups": [
+  {
+   "labels": [
+    "M 90-110 kg",
+    "L 110 - 130 cân",
+    "XL 130-150 kg"
+   ],
+   "kg": [
+    "M 45-55 kg",
+    "L 55-65 kg",
+    "XL 65-75 kg"
+   ]
+  },
+  {
+   "labels": [
+    "M 42.5-55kg",
+    "L 55-65kg",
+    "XL 65-72.5kg"
+   ],
+   "kg": [
+    "M 42.5-55 kg",
+    "L 55-65 kg",
+    "XL 65-72.5 kg"
+   ]
+  },
+  {
+   "labels": [
+    "2XL- 80-90kg (2XL- 80-90kg )",
+    "3XL- 90-100kg",
+    "4XL- 100-115kg",
+    "5XL- 115-125kg"
+   ],
+   "kg": [
+    "2XL- 80-90 kg (2XL- 80-90 kg )",
+    "3XL- 90-100 kg",
+    "4XL- 100-115 kg",
+    "5XL- 115-125 kg"
+   ]
+  },
+  {
+   "labels": [
+    "105【Đề xuất 45-60 kg 】",
+    "110【Đề xuất 60-70 kg 】",
+    "115【Đề xuất 70-80 kg 】",
+    "120【Đề xuất 80-90 kg 】"
+   ],
+   "kg": [
+    "105【Đề xuất 45-60 kg 】",
+    "110【Đề xuất 60-70 kg 】",
+    "115【Đề xuất 70-80 kg 】",
+    "120【Đề xuất 80-90 kg 】"
+   ]
+  },
+  {
+   "labels": [
+    "100 (đề nghị 28-34 kg)",
+    "110 (đề nghị 34-40 kg)",
+    "120 (đề nghị 40-48 kg)"
+   ],
+   "kg": [
+    "100 (đề nghị 14-17 kg)",
+    "110 (đề nghị 17-20 kg)",
+    "120 (đề nghị 20-24 kg)"
+   ]
+  },
+  {
+   "labels": [
+    "100 (đề nghị 14-17 kg)",
+    "110 (đề nghị 17-20 kg)",
+    "120 (đề nghị 20-24 kg)"
+   ],
+   "kg": [
+    "100 (đề nghị 14-17 kg)",
+    "110 (đề nghị 17-20 kg)",
+    "120 (đề nghị 20-24 kg)"
+   ]
+  },
+  {
+   "labels": [
+    "Một cỡ (khuyến nghị trong vòng 160 kg)"
+   ],
+   "kg": [
+    "Một cỡ (khuyến nghị trong vòng 80 kg)"
+   ]
+  },
+  {
+   "labels": [
+    "Một cỡ (khuyến nghị trong vòng 80 kg)"
+   ],
+   "kg": [
+    "Một cỡ (khuyến nghị trong vòng 80 kg)"
+   ]
+  },
+  {
+   "labels": [
+    "M90-110jin, 2jin=1kg)",
+    "L110-120jin, 2jin=1kg)"
+   ],
+   "kg": [
+    "M45-55 kg",
+    "L55-60 kg"
+   ]
+  },
+  {
+   "labels": [
+    "M 建议80-105斤",
+    "L 建议50-60公斤"
+   ],
+   "kg": [
+    "M đề nghị 40-52.5 kg",
+    "L đề nghị 50-60 kg"
+   ]
+  },
+  {
+   "labels": [
+    "L (140-155) pound",
+    "M (120-140) pound"
+   ],
+   "kg": [
+    "L (70-77.5) kg",
+    "M (60-70) kg"
+   ]
+  },
+  {
+   "labels": [
+    "28 95-110 kg",
+    "29 110-120 kg",
+    "30 120-130 kg"
+   ],
+   "kg": [
+    "28 47.5-55 kg",
+    "29 55-60 kg",
+    "30 60-65 kg"
+   ]
+  },
+  {
+   "labels": [
+    "28 47.5-55 kg",
+    "29 55-60 kg",
+    "30 60-65 kg"
+   ],
+   "kg": [
+    "28 47.5-55 kg",
+    "29 55-60 kg",
+    "30 60-65 kg"
+   ]
+  },
+  {
+   "labels": [
+    "M",
+    "L",
+    "XL",
+    "38",
+    "dài 80-90 cm"
+   ],
+   "kg": [
+    "M",
+    "L",
+    "XL",
+    "38",
+    "dài 80-90 cm"
+   ]
+  },
+  {
+   "labels": [
+    "Tải trọng 100-200 kg",
+    "Tải trọng 300-500 kg"
+   ],
+   "kg": [
+    "Tải trọng 100-200 kg",
+    "Tải trọng 300-500 kg"
+   ]
+  },
+  {
+   "labels": [
+    "L đề nghị 110 - 120 cân",
+    "M đề nghị 95 - 110 cân",
+    "S đề nghị 80 - 95 cân",
+    "2XL đề nghị 65-70 kg"
+   ],
+   "kg": [
+    "L đề nghị 55-60 kg",
+    "M đề nghị 47.5-55 kg",
+    "S đề nghị 40-47.5 kg",
+    "2XL đề nghị 65-70 kg"
+   ]
+  },
+  {
+   "labels": [
+    "Thân túi: 22,5 * 7,5 * 21,5 Trọng lượng tịnh 0.48 kg"
+   ],
+   "kg": [
+    "Thân túi: 22,5 * 7,5 * 21,5 Trọng lượng tịnh 0.48 kg"
+   ]
+  },
+  {
+   "labels": [
+    "3XL(170-180 cao, 80-90 kg )",
+    "XL(165-170 cao, 65-72 kg )"
+   ],
+   "kg": [
+    "3XL(170-180 cao, 80-90 kg )",
+    "XL(165-170 cao, 65-72 kg )"
+   ]
+  }
+ ]
+}

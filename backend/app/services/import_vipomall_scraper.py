@@ -28,6 +28,11 @@ from app.services.import_source_ids import (
     parse_t_prefixed_item_id,
     supply_product_link_default_for_item_slug,
 )
+from app.services.size_weight_vn import (
+    SIZE_WEIGHT_VN_KG_FLAG,
+    size_label_has_weight,
+    size_labels_to_vn_kg,
+)
 from app.services.vipomall_source_stock import (
     VIPOMALL_PLATFORM_1688,
     VIPOMALL_PLATFORM_TAOBAO,
@@ -658,8 +663,22 @@ def _sku_prop_values(sku: Dict[str, Any]) -> List[Dict[str, str]]:
         if not value:
             continue
         prop_name = _clean_text(prop.get("prop_name") or prop.get("original_prop_name"), limit=80)
-        out.append({"kind": _prop_kind(prop_name), "value": value, "prop_name": prop_name})
+        original = _clean_text(prop.get("original_value_name"), limit=160)
+        out.append({"kind": _prop_kind(prop_name), "value": value, "prop_name": prop_name, "original": original})
     return out
+
+
+def _weight_labels_by_original(skus: List[Dict[str, Any]]) -> Dict[Tuple[str, str], str]:
+    """(nhãn đã dịch, nhãn gốc 斤 mà API trả kèm) → nhãn ghi kg."""
+    pairs = list(
+        dict.fromkeys(
+            (prop["value"], prop["original"])
+            for sku in skus
+            for prop in _sku_prop_values(sku)
+            if prop["kind"] == "size" or size_label_has_weight(prop["original"])
+        )
+    )
+    return dict(zip(pairs, size_labels_to_vn_kg(pairs)))
 
 
 def _html_to_text(raw_html: str) -> str:
@@ -763,12 +782,15 @@ def vipomall_api_detail_to_product_data(
 ) -> Dict[str, Any]:
     """Map JSON product/detail → product_data. Mã model giữ nguyên; tên màu tiếng Trung được dịch."""
     skus = [s for s in (detail.get("product_sku_info_list") or []) if isinstance(s, dict) and _sku_in_stock(s)]
+    weight_labels = _weight_labels_by_original(skus)
     parsed: List[Dict[str, Any]] = []
     for sku in skus:
         cny = _sku_cny(sku)
         if cny <= 0:
             continue
-        props = _sku_prop_values(sku)
+        props = [
+            {**p, "value": weight_labels.get((p["value"], p["original"]), p["value"])} for p in _sku_prop_values(sku)
+        ]
         color = ""
         size = ""
         extras: List[str] = []
@@ -942,6 +964,8 @@ def vipomall_api_detail_to_product_data(
         variants["variant_only"] = True
     if sizes:
         variants["sizes"] = sizes
+        # Đã đối chiếu nhãn gốc — bước lưu DB không suy đoán lại.
+        variants[SIZE_WEIGHT_VN_KG_FLAG] = True
     if pairs:
         variants["price_pairs"] = [
             {

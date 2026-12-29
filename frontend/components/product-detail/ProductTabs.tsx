@@ -95,7 +95,7 @@ const FIELD_LABELS: Record<string, string> = {
 };
 
 /** Không hiển thị trong tab (giữ trong JSON cho scraper/admin). */
-const VARIANT_TECH_KEYS = new Set(['color_swatches', 'pairs', 'source', 'slug']);
+const VARIANT_TECH_KEYS = new Set(['color_swatches', 'pairs', 'source', 'slug', 'size_weight_vn_kg']);
 
 /** Ưu tiên chất liệu & kích thước/form trong «Thông số kỹ thuật». */
 const SPEC_WEB_PRIORITY_KEYS = [

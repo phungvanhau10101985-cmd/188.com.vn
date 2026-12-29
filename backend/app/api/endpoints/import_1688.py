@@ -701,7 +701,10 @@ def _publish_payload(product_data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _finalize_product_data_for_db(product_data: Dict[str, Any]) -> None:
-    """Chuẩn hoá URL ảnh ngay trước khi ghi DB / draft."""
+    """Chuẩn hoá URL ảnh và cân nặng size (luôn về kg, xem size_weight_vn) ngay trước khi ghi DB / draft."""
+    from app.services.size_weight_vn import apply_vn_kg_to_scraped_sizes
+
+    apply_vn_kg_to_scraped_sizes(product_data)
     normalize_product_data_image_urls_for_db(product_data)
 
 
