@@ -748,7 +748,13 @@ def run_customer_reminders(
             db.query(func.count(Log.id)).filter(Log.is_backlog == 1, Log.created_at >= day_start).scalar() or 0
         )
         started = time.monotonic()
-        contacted: set[str] = set()
+        # Khách vừa nhận mail nhắc cọc sắp hết sale thì lượt này không nhắc thêm.
+        contacted: set[str] = {
+            (r[0] or "").lower()
+            for r in db.query(Log.email)
+            .filter(Log.flow == "sale_end", Log.status == "sent", Log.sent_at >= now - timedelta(minutes=40))
+            .all()
+        }
         from app.services.email_outbox import bulk_on_hold
 
         for plan in plans:

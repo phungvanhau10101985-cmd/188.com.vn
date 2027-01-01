@@ -431,7 +431,7 @@ export default function ProductTabs({ product, layout = 'mobile' }: ProductTabsP
                 ) : (
                   <div
                     data-188-pdp-detail-images
-                    className="-mx-8 flex w-[calc(100%+4rem)] max-w-none flex-col gap-0 leading-none"
+                    className="-mx-4 flex w-[calc(100%+2rem)] max-w-none flex-col gap-0 leading-none"
                   >
                     {visibleDetailImages.map((image, index) => (
                       <HideOnImageError

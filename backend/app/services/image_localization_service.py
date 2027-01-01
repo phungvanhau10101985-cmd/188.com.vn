@@ -42,6 +42,10 @@ from app.services.image_localization_tool.nano_rules import (
     resolve_stored_image_loc_sheet,
     select_localization_engine,
 )
+from app.services.image_localization_tool.sheet_template_renderer import (
+    template_sheet_renderer_enabled,
+    try_render_sheet_template,
+)
 from app.services.shop_size_laundry_poster import (
     APPAREL_SHEET_RENDER_VERSION,
     collapse_repeated_poster_urls,
@@ -146,7 +150,7 @@ def _get_brand_logo_bgra_template() -> Optional[Any]:
 
 
 def _top_right_corner_has_artwork(roi: Any) -> bool:
-    """Góc đã có icon/chữ thì không dán logo đè lên điểm bán hàng."""
+    """Góc đã có icon/chữ (kể cả tiêu đề nét mảnh) thì không dán logo đè lên."""
     import cv2
     import numpy as np
 
@@ -154,9 +158,14 @@ def _top_right_corner_has_artwork(roi: Any) -> bool:
         return False
     gray = cv2.cvtColor(roi[:, :, :3], cv2.COLOR_BGR2GRAY)
     std = float(np.std(gray))
-    edges = cv2.Canny(gray, 80, 160)
+    edges = cv2.Canny(gray, 70, 150)
     edge_ratio = float(np.count_nonzero(edges)) / float(max(1, edges.size))
-    return std >= 14 and edge_ratio >= 0.012
+    if std >= 10 and edge_ratio >= 0.005:
+        return True
+    # Phát hiện nét chữ mảnh tương phản rõ trên nền trơn (VD: tiêu đề trên cùng góc phải)
+    med = float(np.median(gray))
+    outlier_ratio = float(np.mean(np.abs(gray.astype(np.float32) - med) >= 42.0))
+    return outlier_ratio >= 0.012 and edge_ratio >= 0.003
 
 
 def apply_brand_logo_top_right_bgr(image_bgr: Any) -> Any:
@@ -1577,7 +1586,7 @@ class LegacyImageLocalizationPipeline:
                 continue
             ocr = self._ocr_blocks_on_full_image(parts)
             flags = translator.size_laundry_flags(ocr)
-            if not flags.is_size_or_laundry:
+            if not flags.is_size_or_laundry and not apparel_sheet_kinds(ocr):
                 continue
             candidates.append((0 if flags.comprehensive else 1, orig, parts, ocr, flags))
         candidates.sort(key=lambda item: (item[0], item[1]))
@@ -1673,13 +1682,27 @@ class LegacyImageLocalizationPipeline:
                 f"Xóa theo classifier: {cls.get('details', {}).get('detected_keyword') or 'keyword'}",
             )
         kinds = image_loc_sheet_kinds(norm_ocr)
-        apparel_kinds = apparel_sheet_kinds(norm_ocr) if self.apparel_sheets else []
+        strict_sheet_kinds = apparel_sheet_kinds(norm_ocr)
+        apparel_kinds = strict_sheet_kinds if self.apparel_sheets else []
         if apparel_kinds and cls.get("type") != "keep":
-            # Radio local: lấy kho nếu đã có, chưa có thì GPT rồi lưu. Radio AI xử lý ảnh này như mọi ảnh khác.
+            # Radio local: lấy kho nếu đã có; chưa có thì ưu tiên Template Vector (0đ AI ảnh), fallback GPT nếu không đạt kiểm định.
             if not self.allows_ai_image_models:
                 library = self._library_poster_outcome(apparel_kinds, apparel=True)
                 if library is not None:
                     return library
+                if template_sheet_renderer_enabled():
+                    rendered, tmpl_msg = try_render_sheet_template(image, norm_ocr, self.language)
+                    if rendered is not None:
+                        return PartProcessOutcome(
+                            "processed",
+                            rendered,
+                            tmpl_msg,
+                            detail={
+                                "sheet_kinds": apparel_kinds,
+                                "apparel_sheet": True,
+                                "template_vector": True,
+                            },
+                        )
             force_gpt = not self.allows_ai_image_models
             detail = {"sheet_kinds": apparel_kinds, "apparel_sheet": True}
             logger.info(
@@ -1713,6 +1736,15 @@ class LegacyImageLocalizationPipeline:
             library = self._library_poster_outcome(kinds)
             if library is not None:
                 return library
+            if strict_sheet_kinds and template_sheet_renderer_enabled():
+                rendered, tmpl_msg = try_render_sheet_template(image, norm_ocr, self.language)
+                if rendered is not None:
+                    return PartProcessOutcome(
+                        "processed",
+                        rendered,
+                        tmpl_msg,
+                        detail={"sheet_kinds": strict_sheet_kinds, "template_vector": True},
+                    )
         route = select_localization_engine(
             classification=str(cls.get("type") or ""),
             allows_ai=self.allows_ai_image_models,
@@ -1972,7 +2004,13 @@ class LegacyImageLocalizationPipeline:
                 )
         except Exception:
             pass
-        final = img_proc.process_image_with_text(data["image_data"], processed_blocks, ignore_blocks)
+        # Không dán watermark vào từng mảnh cắt; apply_brand_logo_top_right_bgr sẽ dán ĐÚNG 1 LẦN lên ảnh ghép hoàn chỉnh.
+        final = img_proc.process_image_with_text(
+            data["image_data"],
+            processed_blocks,
+            ignore_blocks,
+            apply_watermark=False,
+        )
         if final is not None:
             msg = "Đã xử lý local OCR + DeepSeek + vẽ lại chữ"
             if max_ratio > 0.01:

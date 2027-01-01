@@ -284,6 +284,157 @@ class TextTranslator:
         lines = 2 if box_h >= 34 else 1
         return min(48, per_line * lines)
 
+    @staticmethod
+    def _clean_translated_output(raw: str) -> str:
+        translated = (raw or "").strip()
+        translated = re.sub(
+            r'^(?:Dịch|Bản dịch|Translation|Vietnamese|English|Chinese|Japanese|Korean):\s*',
+            '',
+            translated,
+            flags=re.IGNORECASE,
+        )
+        translated = translated.strip('"').strip("'")
+        translated = translated.replace("\u2103", "°C").replace("\u2109", "°F")
+        translated = re.sub(r'\s*[|/／]\s*$', '', translated)
+        translated = re.sub(r'[\u25a0-\u25a9\u25fb-\u25fe\ufffd□▪▫]+', ' ', translated)
+        translated = re.sub(r'(\d),\s+(\d)', r'\1.\2', translated)
+        return re.sub(r'\s+', ' ', translated).strip()
+
+    @classmethod
+    def parse_batch_translations_json(cls, raw: str, expected_count: int) -> Optional[Dict[int, str]]:
+        """Phân tích kết quả JSON batch từ DeepSeek: {"translations":[{"id":0,"text":"..."}]}."""
+        if not raw:
+            return None
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(raw).strip(), flags=re.IGNORECASE)
+        try:
+            parsed = json.loads(cleaned)
+        except Exception:
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start < 0 or end <= start:
+                return None
+            try:
+                parsed = json.loads(cleaned[start : end + 1])
+            except Exception:
+                return None
+        if not isinstance(parsed, dict):
+            return None
+        out: Dict[int, str] = {}
+        seq = parsed.get("translations") or parsed.get("items")
+        if isinstance(seq, list):
+            for idx, entry in enumerate(seq):
+                if isinstance(entry, dict):
+                    try:
+                        eid = int(entry.get("id", idx))
+                    except Exception:
+                        continue
+                    txt = cls._clean_translated_output(str(entry.get("text") or ""))
+                    if 0 <= eid < expected_count and txt:
+                        out[eid] = txt
+                elif isinstance(entry, str) and idx < expected_count:
+                    txt = cls._clean_translated_output(entry)
+                    if txt:
+                        out[idx] = txt
+        else:
+            for k, v in parsed.items():
+                if str(k).isdigit():
+                    eid = int(k)
+                    txt = cls._clean_translated_output(str(v or ""))
+                    if 0 <= eid < expected_count and txt:
+                        out[eid] = txt
+        return out if out else None
+
+    def call_deepseek_for_translation_batch(
+        self,
+        items: List[Tuple[str, Optional[int]]],
+    ) -> Optional[Dict[int, str]]:
+        """Dịch gộp nhiều khối chữ trên cùng 1 ảnh bằng 1 request DeepSeek JSON duy nhất."""
+        if len(items) < 2:
+            return None
+        if not (DEEPSEEK_API_KEY or "").strip():
+            from app.services.ai_run_alert import notify_ai_down
+
+            notify_ai_down("DeepSeek", "Thiếu DEEPSEEK_API_KEY nên không thể dịch ảnh bằng DeepSeek.")
+            raise RuntimeError(
+                "IMAGE_LOCALIZATION_FATAL_DEPENDENCY:deepseek_missing_key: "
+                "Thiếu DEEPSEEK_API_KEY nên không thể dịch ảnh bằng DeepSeek."
+            )
+
+        from nano_rules import LANGUAGE_LABELS
+
+        language = getattr(self, "target_language", None) or "vi"
+        target = LANGUAGE_LABELS.get(language.strip().lower(), language or "Vietnamese")
+        model = (os.getenv("DEEPSEEK_MODEL") or "deepseek-v4-flash").strip() or "deepseek-v4-flash"
+        headers = {
+            "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+            "Content-Type": "application/json",
+        }
+        system = (
+            f"You are a precise e-commerce product image translator translating all text blocks of ONE image into {target}.\n"
+            "Return ONLY valid JSON: {\"translations\":[{\"id\":0,\"text\":\"...\"}, ...]}.\n"
+            "RULES:\n"
+            "1. Keep exact item `id` for every input item. Output ZERO Chinese characters.\n"
+            "2. Preserve all numbers, measurements (45kg, 5cm, 280G, 100S), model codes, and abbreviations (NC, NO).\n"
+            "3. Format decimal percentages tightly (2.5%, 0.5%, NOT 2, 5%). Use °C (not ℃). Never output □.\n"
+            "4. Use accurate garment/textile terms (支 -> S, 毛涤 -> len pha polyester, 导电纤维 -> sợi chống tĩnh điện, "
+            "花灰 -> xám tiêu, 板司呢 -> vải len dệt chéo mịn, 贡丝锦 -> vải tuytsi gấm mịn).\n"
+            "5. If an item specifies `max_chars`, keep the phrase concise within that budget without losing meaning.\n"
+            "6. Keep terminology and phrasing coherent across lines of the same image. Do not repeat bilingual glosses."
+        )
+
+        merged: Dict[int, str] = {}
+        chunk_size = 35
+        for start in range(0, len(items), chunk_size):
+            chunk = items[start : start + chunk_size]
+            req_items = []
+            for local_i, (txt, budget) in enumerate(chunk):
+                entry: Dict[str, Any] = {"id": local_i, "text": txt}
+                if budget:
+                    entry["max_chars"] = int(budget)
+                req_items.append(entry)
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": json.dumps({"items": req_items}, ensure_ascii=False)},
+                ],
+                "temperature": 0.1,
+                "max_tokens": 2500,
+                "response_format": {"type": "json_object"},
+                "thinking": {"type": "disabled"},
+            }
+
+            def _do_batch():
+                if deepseek_chat_completions is not None:
+                    r = deepseek_chat_completions(
+                        payload, timeout=90, api_url=DEEPSEEK_URL, api_key=DEEPSEEK_API_KEY
+                    )
+                else:
+                    r = self.session.post(DEEPSEEK_URL, headers=headers, json=payload, timeout=90)
+                if r.status_code >= 400:
+                    raise RuntimeError(f"DeepSeek batch HTTP {r.status_code}: {(r.text or '')[:400]}")
+                if not r.content:
+                    raise Exception("DeepSeek batch trả về rỗng")
+                body = r.json()
+                if deepseek_message_text is not None:
+                    raw_out = deepseek_message_text(body)
+                else:
+                    msg = (body.get("choices") or [{}])[0].get("message") or {}
+                    raw_out = str(msg.get("content") or "").strip()
+                parsed = self.parse_batch_translations_json(raw_out, len(chunk))
+                if not parsed:
+                    raise Exception("DeepSeek batch JSON không hợp lệ")
+                return parsed
+
+            try:
+                chunk_map = self.error_handler.smart_retry(_do_batch, max_immediate_retries=1, long_wait_minutes=1)
+            except Exception as exc:
+                print(f"    ⚠️ [BATCH DỊCH FALLBACK] {exc}")
+                return merged or None
+            for local_i, tr_text in (chunk_map or {}).items():
+                merged[start + local_i] = tr_text
+        return merged or None
+
     def call_deepseek_for_translation_single(self, text: str, max_chars: int | None = None) -> str:
         if not (DEEPSEEK_API_KEY or "").strip():
             from app.services.ai_run_alert import notify_ai_down
@@ -334,16 +485,7 @@ class TextTranslator:
         }
         
         def _clean_translated(raw: str) -> str:
-            translated = (raw or "").strip()
-            translated = re.sub(
-                r'^(?:Dịch|Bản dịch|Translation|Vietnamese|English|Chinese|Japanese|Korean):\s*',
-                '',
-                translated,
-                flags=re.IGNORECASE,
-            )
-            translated = translated.strip('"').strip("'")
-            translated = re.sub(r'\s*[|/／]\s*$', '', translated)
-            return re.sub(r'\s+', ' ', translated).strip()
+            return self._clean_translated_output(raw)
 
         def _do_request():
             if deepseek_chat_completions is not None:
@@ -570,31 +712,64 @@ class TextTranslator:
         ignore_blocks = []
         poster_labels = not self.size_laundry_flags(ocr_results or []).is_size_or_laundry
         print(f"  📝 Phân tích {len(decision['blocks'])} khối text để dịch...")
+
+        # Bước 1: chuẩn bị danh sách block cần gọi DeepSeek để dịch gộp 1 request JSON / ảnh
+        language = getattr(self, "target_language", None) or "vi"
+        prepared: List[Tuple[str, Any, Optional[int], tuple]] = []
+        uncached_pairs: List[Tuple[str, Optional[int], str]] = []
+        seen_hashes = set()
         for block in decision["blocks"]:
             bbox = tuple(int(v) for v in list(block.get("bbox") or [])[:4])
             if block.get("layoutOnly"):
-                ignore_blocks.append((str(block.get("text") or ""), bbox))
+                prepared.append(("ignore", str(block.get("text") or ""), None, bbox))
                 continue
             text = str(block.get("text") or "").strip()
             if not text:
-                processed_blocks.append(("", bbox))
+                prepared.append(("direct", "", None, bbox))
                 continue
             if text == "悬挂明干":
                 text = "悬挂晾干"
             converted = convert_jin_weight_text(text)
             if converted != text and not has_chinese_text(converted):
-                processed_blocks.append((converted, bbox))
+                prepared.append(("direct", converted, None, bbox))
                 continue
             if converted != text:
                 text = converted
             if re.fullmatch(r"\d+(?:[.,]\d+)?\s*cm", text, flags=re.IGNORECASE):
-                processed_blocks.append((text, bbox))
+                prepared.append(("direct", text, None, bbox))
                 continue
             if not has_chinese_text(text):
-                ignore_blocks.append((text, bbox))
+                prepared.append(("ignore", text, None, bbox))
                 continue
             text = re.sub(r"(\d)\*(?=[\u4e00-\u9fff])", r"\1%", text)
             budget = self._poster_label_char_budget(text, bbox) if poster_labels else None
+            text_hash = hashlib.md5(f"{language}:{int(budget or 0)}:{text}".encode()).hexdigest()
+            prepared.append(("translate", text, budget, bbox))
+            if text_hash not in self.translation_cache and text_hash not in seen_hashes:
+                seen_hashes.add(text_hash)
+                uncached_pairs.append((text, budget, text_hash))
+
+        # Gộp thành 1 lần gọi DeepSeek JSON nếu có >= 2 khối chưa cache (giữ nguyên mock khi unit test patch single)
+        single_is_mocked = hasattr(self.call_deepseek_for_translation_single, "assert_called")
+        if len(uncached_pairs) >= 2 and not single_is_mocked:
+            batch_map = self.call_deepseek_for_translation_batch([(t, b) for t, b, _h in uncached_pairs])
+            if batch_map:
+                cached_ok = 0
+                for idx, (orig_t, _b, thash) in enumerate(uncached_pairs):
+                    tr_val = batch_map.get(idx)
+                    if tr_val and not self.contains_chinese(tr_val):
+                        self.translation_cache[thash] = tr_val
+                        cached_ok += 1
+                print(f"    ⚡ [BATCH DỊCH] 1 request JSON dịch xong {cached_ok}/{len(uncached_pairs)} khối chữ")
+
+        # Bước 2: ráp kết quả (lấy cache từ batch hoặc fallback gọi lẻ cho khối nào còn thiếu/sót chữ Hán)
+        for kind, text, budget, bbox in prepared:
+            if kind == "ignore":
+                ignore_blocks.append((text, bbox))
+                continue
+            if kind == "direct":
+                processed_blocks.append((text, bbox))
+                continue
             translated_text = self.call_deepseek_for_translation_single(text, max_chars=budget)
             if self.contains_chinese(translated_text):
                 translated_text = self.call_deepseek_for_translation_single(

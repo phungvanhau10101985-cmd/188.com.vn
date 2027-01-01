@@ -397,3 +397,56 @@ def test_banner_text_is_covered_with_the_banner_color():
     delta = np.abs(out[165:215, 20:380].astype(np.int16) - photo.astype(np.int16)).mean()
     assert delta < 8
     assert int(out[46:76, 36:110].min()) < 80
+
+
+def test_contrast_guard_forces_light_ink_on_dark_navy_and_dark_ink_on_white():
+    proc = _processor()
+    ink_dark_bg = proc._ensure_readable_ink((75, 82, 95), (28, 38, 62))
+    assert proc._luminance(ink_dark_bg) >= 240
+    ink_light_bg = proc._ensure_readable_ink((235, 235, 230), (252, 252, 252))
+    assert proc._luminance(ink_light_bg) <= 30
+
+
+def test_brand_logo_skips_corner_with_thin_headline_text(monkeypatch):
+    import cv2
+    from app.services import image_localization_service as svc
+
+    logo = np.zeros((36, 72, 4), np.uint8)
+    logo[:, :, 2] = 255
+    logo[:, :, 3] = 255
+    monkeypatch.setattr(svc, "_get_brand_logo_bgra_template", lambda: logo)
+
+    banner = np.full((220, 480, 3), 255, np.uint8)
+    cv2.putText(banner, "Tam diem", (360, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (35, 35, 35), 2, cv2.LINE_AA)
+    before = banner.copy()
+    out = svc.apply_brand_logo_top_right_bgr(banner)
+    assert np.array_equal(out, before), "logo khong duoc de len tieu de goc phai"
+
+
+def test_nano_rules_keeps_digit_hanzi_unit_and_deletes_1688_buyer_notice():
+    from nano_rules import local_blocks_need_draw
+
+    res = local_blocks_need_draw([{"text": "100支", "bbox": [10, 10, 100, 45]}])
+    assert res["action"] == "draw"
+    assert any("100支" in b["text"] for b in res["blocks"])
+
+    res_del = local_blocks_need_draw([{"text": "购买须知 平台补贴 买家承担运费", "bbox": [10, 10, 300, 60]}])
+    assert res_del["action"] == "deleted"
+
+
+def test_sanitize_render_text_removes_missing_glyph_box_and_fixes_decimals():
+    proc = _processor()
+    cleaned = proc._sanitize_render_text("Sợi mảnh dài □ 2, 5% Lycra 0, 5% sợi")
+    assert "□" not in cleaned
+    assert "2.5%" in cleaned
+    assert "0.5%" in cleaned
+
+
+def test_inpaint_large_white_text_on_dark_background_does_not_create_white_puddle():
+    import cv2
+
+    img = np.full((220, 420, 3), (75, 82, 92), np.uint8)
+    cv2.putText(img, "50% LEN", (60, 140), cv2.FONT_HERSHEY_SIMPLEX, 2.2, (250, 250, 250), 10, cv2.LINE_AA)
+    out = _processor()._inpaint_text_strokes(img, (55, 78, 365, 150))
+    erased = out[78:150, 55:365]
+    assert float(erased.mean()) < 115, f"bi loang trang sau khi xoa chu trang tren nen toi: mean={erased.mean():.1f}"

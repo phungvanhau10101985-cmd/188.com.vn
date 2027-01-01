@@ -237,8 +237,77 @@ def test_classifier_keeps_size_chart_when_numbers_contain_a_year_span():
         {"text": "尺码对照表", "bbox": [10, 360, 80, 390]},
     ]
     result = clf.classify_image(ocr, [], "https://example.com/shoe.png")
-    assert result.get("type") == "delete"
-    assert result.get("details", {}).get("detected_keyword") == "2022"
+    assert result.get("type") != "delete"
+
+
+def test_classifier_avoids_false_deletes_on_skus_and_benign_product_phrases():
+    from image_classifier import ImageClassifier
+
+    clf = ImageClassifier()
+    for benign in (
+        [{"text": "货号 K2026-1 羊毛面料", "bbox": [0, 0, 160, 30]}],
+        [{"text": "高性价比羊毛西服", "bbox": [0, 0, 160, 30]}],
+        [{"text": "秋冬换季必备外套", "bbox": [0, 0, 160, 30]}],
+        [{"text": "内衬方便换洗", "bbox": [0, 0, 160, 30]}],
+        [{"text": "推荐体重 50-60kg 尺码推荐", "bbox": [0, 0, 200, 30]}],
+        [{"text": "slick 顺滑面料", "bbox": [0, 0, 160, 30]}],
+    ):
+        res = clf.classify_image(benign, [], "https://example.com/good.jpg")
+        assert res.get("type") != "delete", f"Xóa oan: {benign} -> {res}"
+
+    for forbidden in (
+        [{"text": "2022年新款上市", "bbox": [0, 0, 160, 30]}],
+        [{"text": "热荐爆款", "bbox": [0, 0, 100, 30]}],
+        [{"text": "批发价 99", "bbox": [0, 0, 100, 30]}],
+        [{"text": "Click here 抢购", "bbox": [0, 0, 120, 30]}],
+        [{"text": "购买须知 买家承担运费", "bbox": [0, 0, 180, 30]}],
+    ):
+        res = clf.classify_image(forbidden, [], "https://example.com/bad.jpg")
+        assert res.get("type") == "delete", f"Không xóa: {forbidden} -> {res}"
+
+
+def test_batch_deepseek_translates_multi_block_image_in_one_call():
+    tr = _translator()
+    ocr = [
+        {"text": "枪驳领设计", "bbox": [10, 10, 150, 40]},
+        {"text": "自然外翻挺括有型", "bbox": [10, 50, 220, 80]},
+        {"text": "修身版型", "bbox": [10, 90, 140, 120]},
+    ]
+    batch_calls = []
+
+    class _Resp:
+        status_code = 200
+        content = b"ok"
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"translations":[{"id":0,"text":"Thiết kế ve nhọn"},{"id":1,"text":"Ve lật tự nhiên đứng phom"},{"id":2,"text":"Phom ôm gọn"}]}'
+                        }
+                    }
+                ]
+            }
+
+    def _fake_completions(payload, **kwargs):
+        batch_calls.append(payload)
+        return _Resp()
+
+    with patch("text_translator.DEEPSEEK_API_KEY", "test-key"), patch(
+        "text_translator.deepseek_chat_completions", _fake_completions
+    ), patch("text_translator.deepseek_message_text", lambda b: b["choices"][0]["message"]["content"]):
+        result = tr.classify_and_process_blocks(ocr, delete_size_and_laundry=True)
+    assert result is not None
+    processed, _ignore = result
+    assert [t for t, _ in processed] == [
+        "Thiết kế ve nhọn",
+        "Ve lật tự nhiên đứng phom",
+        "Phom ôm gọn",
+    ]
+    assert len(batch_calls) == 1
+    assert batch_calls[0].get("response_format") == {"type": "json_object"}
+    assert batch_calls[0].get("thinking") == {"type": "disabled"}
 
 
 def test_manufacturer_line_is_cleared_and_image_is_kept():

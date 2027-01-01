@@ -46,6 +46,8 @@ IMAGE_LOC_URGENT_DELETE_KEYWORDS = [
     "我公司", "本公司", "公司投诉", "本店所有", "本店货源", "本店产品",
     "价格优惠", "量大从优", "量大价优", "价格表", "báo giá", "报价单", "价目表",
     "批发价格", "优惠价格", "关于退换", "拒收货物", "签收须知", "概不负责",
+    "购买须知", "购物须知", "买家须知", "下单须知", "拍下默认", "拍下即默认",
+    "运费自理", "承担运费", "平台补贴", "不接受拒收", "买家承担", "卖家不承担",
     "特此声明", "郑重声明", "七天退换", "7天退换", "品质保证",
     "当天发货", "当天发出", "微信联系", "QQ联系", "电话联系", "手机号码", "热线电话",
     "免费送货", "miễn phí", "free ship", "更优惠", "立减", "满减", "折扣", "促销",
@@ -367,14 +369,53 @@ def _block_has_return_cluster(text: str) -> bool:
     return "退" in (text or "")
 
 
+_YEAR_KEYWORD_RE = re.compile(r"^\d{4}$")
+_OLD_YEAR_BOUNDARY_RE = re.compile(r"(?<![A-Za-z0-9])(?:2019|2020|2021|2022|2023|2024)(?![A-Za-z0-9])")
+_BENIGN_SINGLE_CHAR_COMPOUNDS = (
+    # Cụm mô tả sản phẩm / bảng size lành tính chứa 价 / 换 / 推 / 荐 — không xóa oan ảnh đẹp
+    "性价比",
+    "换季",
+    "可更换",
+    "更换内胆",
+    "更换鞋垫",
+    "可替换",
+    "替换装",
+    "换洗",
+    "推荐尺码",
+    "尺码推荐",
+    "推荐体重",
+    "体重推荐",
+    "推荐身高",
+    "身高推荐",
+    "推荐码数",
+    "码数推荐",
+    "穿着推荐",
+    "搭配推荐",
+)
+
+
 def _urgent_delete_hit(text: str) -> Optional[str]:
     raw = text or ""
     lowered = raw.lower()
+    # Chuỗi đã loại bỏ các cụm lành tính (chỉ dùng riêng cho từ khóa 1 chữ để tránh xóa oan bảng size/mô tả vải)
+    single_check = raw
+    for benign in _BENIGN_SINGLE_CHAR_COMPOUNDS:
+        if benign in single_check:
+            single_check = single_check.replace(benign, " ")
     for keyword in IMAGE_LOC_URGENT_DELETE_KEYWORDS:
         if not keyword:
             continue
         if len(keyword) == 1:
-            if keyword in raw:
+            if keyword in single_check:
+                return keyword
+            continue
+        if _YEAR_KEYWORD_RE.fullmatch(keyword):
+            # Năm 2019-2030 phải đứng tách biệt, không khớp nhầm dãy cỡ chân 220225230 hay mã SKU K2026
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(keyword)}(?![A-Za-z0-9])", raw):
+                return keyword
+            continue
+        if keyword.lower() == "click":
+            if re.search(r"(?<![A-Za-z])click(?![A-Za-z])", lowered):
                 return keyword
             continue
         if keyword in raw or keyword.lower() in lowered:
@@ -580,13 +621,17 @@ def local_blocks_need_draw(blocks: Sequence[Any]) -> Dict[str, Any]:
         if factory["matched"]:
             text = factory["text"]
         is_domain = bool(IMAGE_LOC_DOMAIN_REGEX.search(text) or re.search(r"www\.|\.com|\.cn|\.net|\.org|\.vn", text, re.I))
-        is_old_year = bool(re.search(r"2019|2020|2021|2022|2023|2024", text))
+        is_old_year = bool(_OLD_YEAR_BOUNDARY_RE.search(text))
         has_jin = "斤" in text
         if is_domain or is_old_year:
             draw.append({"text": "", "bbox": block["bbox"]})
             continue
         if not has_jin and count_hanzi(text) == 1:
-            continue
+            compact_single = re.sub(r"\s+", "", text)
+            meaningful_single = set("支克色码层件套男女黑白灰蓝红绿黄粉紫棕棉麻绒毛薄厚软硬弹松紧大小长短宽窄高低中")
+            # Chỉ bỏ 1 chữ Hán đứng trơ trọi (rác OCR); giữ nguyên nếu đi kèm số/chữ (VD: 100支, 280克, 3色) hoặc từ có nghĩa.
+            if len(compact_single) == 1 and compact_single not in meaningful_single:
+                continue
         if has_jin or has_chinese_text(text) or re.fullmatch(r"\d+(?:[.,]\d+)?\s*cm", text, re.I):
             copied = dict(block)
             copied["text"] = text
@@ -671,5 +716,9 @@ def deepseek_image_prompt(text: str, language: str = "vi") -> str:
         "Do not turn it into a sentence.\n"
         "9. A note or a full sentence must read as natural prose. "
         "Do not capitalize a word in the middle of the sentence.\n"
-        "10. A poster slogan must stay one short line. Do not add adjectives that are not in the source."
+        "10. A poster slogan must stay one short line. Do not add adjectives that are not in the source.\n"
+        "11. Format decimal percentages tightly without spaces (e.g., 2.5%, 0.5%, NOT 2, 5%). "
+        "Use °C (not ℃). Use accurate garment/textile terms (e.g., 支 -> S or chi số sợi, 毛涤 -> len pha polyester, "
+        "导电纤维 -> sợi chống tĩnh điện, 花灰 -> xám tiêu, 板司呢 -> vải len dệt chéo mịn, 贡丝锦 -> vải tuytsi gấm mịn). "
+        "Never output placeholder boxes like □."
     )

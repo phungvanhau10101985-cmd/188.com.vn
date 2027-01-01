@@ -1025,6 +1025,11 @@ class Settings:
         self.CUSTOMER_REMINDER_MAX_PER_RUN: int = max(
             1, int(os.getenv("CUSTOMER_REMINDER_MAX_PER_RUN", "5") or 5)
         )
+        # Nhắc cọc khách đặt trong đợt sale khi còn 3 tiếng / 1 tiếng là hết sale — mặc định BẬT.
+        self.SALE_END_REMINDERS_ENABLED: bool = (
+            os.getenv("SALE_END_REMINDERS_ENABLED", "true").strip().lower()
+            in ("1", "true", "yes", "on")
+        )
         # Hàng đợi email: mail đơn hàng gửi lại khi lỗi tạm thời, mail nhắc / khuyến mãi gửi giãn cách.
         self.EMAIL_OUTBOX_ENABLED: bool = (
             os.getenv("EMAIL_OUTBOX_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")

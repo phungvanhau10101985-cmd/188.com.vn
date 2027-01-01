@@ -31,6 +31,7 @@ from app.schemas.promotion import (
     WelcomeEligibilityResponse,
 )
 from app.services import customer_reminders as reminder_svc
+from app.services import sale_end_reminder as sale_end_svc
 from app.services import promotion_grants as grant_svc
 from app.services.promotion_cron import run_daily_promotion_cron, run_daily_voucher_grants
 
@@ -324,9 +325,28 @@ def cron_customer_reminders(
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ):
-    """Cron mỗi 15 phút: nhắc giỏ chưa đặt + đơn chưa cọc. Authorization: Bearer CRON_SECRET."""
+    """Cron mỗi 15 phút: nhắc cọc khi sắp hết sale + nhắc giỏ chưa đặt + đơn chưa cọc.
+    Authorization: Bearer CRON_SECRET."""
     _require_cron_secret(authorization)
-    return reminder_svc.run_customer_reminders(db, dry_run=dry_run)
+    # Chạy trước và không phụ thuộc giờ nghỉ 21h: sale thường hết lúc 23:59.
+    try:
+        sale_end = sale_end_svc.run_sale_end_reminders(db, dry_run=dry_run)
+    except Exception as exc:  # không để lỗi luồng này chặn nhắc giỏ / nhắc cọc
+        db.rollback()
+        sale_end = {"error": str(exc)[:200]}
+    result = reminder_svc.run_customer_reminders(db, dry_run=dry_run)
+    return {**result, "sale_end": sale_end}
+
+
+@router.get("/cron/sale-end-reminders")
+def cron_sale_end_reminders(
+    dry_run: bool = Query(False, description="Chỉ đếm khách sẽ được nhắc, không gửi"),
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """Chạy riêng luồng nhắc cọc khi còn 3 tiếng / 1 tiếng là hết sale. Authorization: Bearer CRON_SECRET."""
+    _require_cron_secret(authorization)
+    return sale_end_svc.run_sale_end_reminders(db, dry_run=dry_run)
 
 
 @router.get("/admin/reminders")
@@ -338,6 +358,7 @@ def admin_reminder_overview(
     """Xem trước danh sách sắp nhắc (không gửi) và hiệu quả các lần đã gửi."""
     return {
         "preview": reminder_svc.run_customer_reminders(db, dry_run=True),
+        "sale_end_preview": sale_end_svc.run_sale_end_reminders(db, dry_run=True),
         "stats": reminder_svc.reminder_stats(db, days=days),
         "days": days,
     }

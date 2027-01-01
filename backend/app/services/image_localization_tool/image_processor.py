@@ -12,7 +12,8 @@ import random
 class ImageProcessor:
     def __init__(self):
         self.font_path = self._find_best_font(FONT_PATH)
-        print(f"  🔤 ImageProcessor sử dụng font: {self.font_path}")
+        self.bold_font_path = self._find_bold_font(self.font_path)
+        print(f"  🔤 ImageProcessor sử dụng font: {self.font_path} (bold={self.bold_font_path})")
         
         # Cỡ tối thiểu khi vẽ chữ bản địa hóa (binary search trong [_calc_box / _binary_search_font]).
         self.MIN_FONT_SIZE = 14
@@ -32,32 +33,89 @@ class ImageProcessor:
         if config_font_path and os.path.exists(config_font_path):
             return config_font_path
         system = platform.system()
-        search_paths = []
-        font_names = ["arial.ttf", "tahoma.ttf", "times.ttf", "seguiemj.ttf", "calibri.ttf"]
         if system == "Windows":
-            search_paths = ["C:/Windows/Fonts"]
+            candidates = [
+                "C:/Windows/Fonts/arial.ttf",
+                "C:/Windows/Fonts/segoeui.ttf",
+                "C:/Windows/Fonts/tahoma.ttf",
+                "C:/Windows/Fonts/calibri.ttf",
+            ]
         elif system == "Linux":
-            search_paths = ["/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/truetype/noto"]
-            font_names = ["DejaVuSans.ttf", "NotoSans-Regular.ttf"] + font_names
+            # Ưu tiên NotoSans / LiberationSans (tỷ lệ giống Arial, gọn chữ tiếng Việt hơn DejaVuSans)
+            candidates = [
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ]
         elif system == "Darwin":
-            search_paths = ["/System/Library/Fonts", "/Library/Fonts"]
-            font_names = ["Helvetica.ttc", "Arial.ttf"] + font_names
+            candidates = [
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+                "/Library/Fonts/Arial.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+            ]
+        else:
+            candidates = []
 
-        for path in search_paths:
-            if not os.path.exists(path): continue
-            for font in font_names:
-                full_path = os.path.join(path, font)
-                if os.path.exists(full_path): return full_path
+        for full_path in candidates:
+            if os.path.exists(full_path):
+                return full_path
         return config_font_path or "arial.ttf"
 
-    def _get_font(self, size: int):
-        if size in self.font_cache: return self.font_cache[size]
+    def _find_bold_font(self, regular_font_path: str) -> str:
+        """Tìm font Bold đồng bộ với font Regular để làm nổi tiêu đề lớn."""
+        system = platform.system()
+        if system == "Windows":
+            candidates = [
+                "C:/Windows/Fonts/arialbd.ttf",
+                "C:/Windows/Fonts/segoeuib.ttf",
+                "C:/Windows/Fonts/tahomabd.ttf",
+            ]
+        elif system == "Linux":
+            candidates = [
+                "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+                "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            ]
+        elif system == "Darwin":
+            candidates = [
+                "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                "/Library/Fonts/Arial Bold.ttf",
+            ]
+        else:
+            candidates = []
+        for full_path in candidates:
+            if os.path.exists(full_path):
+                return full_path
+        return regular_font_path
+
+    def _get_font(self, size: int, bold: bool = False):
+        key = (int(size), bool(bold))
+        if key in self.font_cache:
+            return self.font_cache[key]
+        path = self.bold_font_path if bold else self.font_path
         try:
-            font = ImageFont.truetype(self.font_path, size)
-            self.font_cache[size] = font
+            font = ImageFont.truetype(path, int(size))
+            self.font_cache[key] = font
             return font
-        except:
-            return ImageFont.load_default()
+        except Exception:
+            try:
+                font = ImageFont.truetype(self.font_path, int(size))
+                self.font_cache[key] = font
+                return font
+            except Exception:
+                return ImageFont.load_default()
+
+    @staticmethod
+    def _sanitize_render_text(text: str) -> str:
+        """Loại bỏ ký tự ô vuông thiếu glyph (□, ) và sửa khoảng trắng thừa quanh số thập phân."""
+        s = str(text or "")
+        s = re.sub(r"[\u25a0-\u25a9\u25fb-\u25fe\ufffd□▪▫]+", " ", s)
+        s = re.sub(r"(\d),\s+(\d)", r"\1.\2", s)
+        return re.sub(r"\s+", " ", s).strip()
 
     def _get_avg_color(self, img_roi: np.ndarray) -> Tuple[int, int, int]:
         """Lấy màu trung bình của vùng ảnh (tốt hơn median cho gradient)"""
@@ -95,7 +153,8 @@ class ImageProcessor:
             return np.zeros((h, w), dtype=np.uint8)
 
         gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        blur_k = max(5, min(31, (min(h, w) // 2) * 2 + 1))
+        # Dùng blur_k đủ lớn để nét chữ Hán lớn/dày (VD: 50%羊毛, 100支) không bị coi nhầm là nền
+        blur_k = max(5, min(91, (min(h, w) // 2) * 2 + 1))
         bg_gray = cv2.medianBlur(gray, blur_k)
         bg_color = cv2.medianBlur(roi, blur_k)
 
@@ -104,11 +163,13 @@ class ImageProcessor:
             np.abs(roi.astype(np.int16) - bg_color.astype(np.int16)), axis=2
         ).astype(np.uint8)
 
-        th_gray = max(10, int(np.percentile(diff_gray, 82)))
-        th_color = max(14, int(np.percentile(diff_color, 82)))
+        otsu_gray, _ = cv2.threshold(diff_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        otsu_color, _ = cv2.threshold(diff_color, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        th_gray = max(12, min(int(np.percentile(diff_gray, 72)), max(14, int(otsu_gray))))
+        th_color = max(16, min(int(np.percentile(diff_color, 72)), max(18, int(otsu_color))))
         mask = ((diff_gray >= th_gray) | (diff_color >= th_color)).astype(np.uint8) * 255
 
-        edges = cv2.Canny(gray, 40, 130)
+        edges = cv2.Canny(gray, 35, 120)
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         mask = cv2.bitwise_or(mask, cv2.bitwise_and(cv2.dilate(edges, kernel, iterations=1), cv2.dilate(mask, kernel, iterations=1)))
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
@@ -122,9 +183,9 @@ class ImageProcessor:
             bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
             if area < 3:
                 continue
-            if area > roi_area * 0.42:
+            if area > roi_area * 0.78:
                 continue
-            if bw > w * 0.96 and bh > h * 0.55:
+            if bw > w * 0.98 and bh > h * 0.85:
                 continue
             clean[labels == idx] = 255
 
@@ -157,27 +218,54 @@ class ImageProcessor:
         return out
 
     def _inpaint_text_strokes(self, img: np.ndarray, bbox: Tuple[int, int, int, int]) -> np.ndarray:
-        """Xóa nét chữ trên ảnh sản phẩm, giữ nguyên da/kim loại bên trong bbox OCR."""
+        """Xóa nét chữ trên ảnh sản phẩm/gradient, giữ nguyên nền và không để bóng mờ chữ Hán."""
         h_img, w_img = img.shape[:2]
-        x1, y1, x2, y2 = self._clip_bbox(bbox, h_img, w_img)
-        if x2 <= x1 or y2 <= y1:
+        bx1, by1, bx2, by2 = self._clip_bbox(bbox, h_img, w_img)
+        if bx2 <= bx1 or by2 <= by1:
             return img
+        bw, bh = bx2 - bx1, by2 - by1
+        pad = max(3, min(8, int(0.08 * min(bw, bh))))
+        x1, y1, x2, y2 = self._clip_bbox((bx1 - pad, by1 - pad, bx2 + pad, by2 + pad), h_img, w_img)
         roi = img[y1:y2, x1:x2]
         gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.size else None
-        radius = 3
+        radius = max(4, min(8, int(min(bw, bh) * 0.14)))
         if gray is not None and gray.size:
+            ring_mask = np.ones(roi.shape[:2], dtype=bool)
+            iy1, iy2 = max(0, by1 - y1), min(roi.shape[0], by2 - y1)
+            ix1, ix2 = max(0, bx1 - x1), min(roi.shape[1], bx2 - x1)
+            if iy2 > iy1 and ix2 > ix1:
+                ring_mask[iy1:iy2, ix1:ix2] = False
+            ring_px = roi[ring_mask]
+            ring_gray = gray[ring_mask] if ring_px.shape[0] >= 12 else gray.ravel()
+            ring_lum = float(np.median(ring_gray)) if ring_gray.size else 128.0
             light = float(np.mean(gray >= 150))
             dark = float(np.mean(gray <= 80))
-            if light >= 0.35 and 0.04 <= dark <= 0.45:
-                x1, y1 = max(0, x1 - 3), max(0, y1 - 3)
-                x2, y2 = min(w_img, x2 + 3), min(h_img, y2 + 3)
-                roi = img[y1:y2, x1:x2]
-                gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-                mask = (gray <= 140).astype(np.uint8) * 255
-                mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1)
-                radius = 6
+            if ring_lum >= 150.0 and light >= 0.35 and 0.04 <= dark <= 0.45:
+                mask = (gray <= 145).astype(np.uint8) * 255
+                mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=2)
+                radius = max(6, radius)
+            elif ring_lum <= 135.0 and float(np.mean(gray[iy1:iy2, ix1:ix2] >= ring_lum + 32.0)) >= 0.03:
+                mask = np.zeros(roi.shape[:2], dtype=np.uint8)
+                inner_g = gray[iy1:iy2, ix1:ix2]
+                mask[iy1:iy2, ix1:ix2] = (inner_g >= min(215.0, ring_lum + 32.0)).astype(np.uint8) * 255
+                mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=2)
+                radius = max(radius, min(10, max(5, int(min(bw, bh) * 0.16))))
             else:
                 mask = self._build_text_mask(roi)
+                if ring_px.shape[0] >= 12:
+                    ring_med = np.median(ring_px, axis=0).astype(np.int16)
+                    ring_std = float(np.std(ring_px.astype(np.float32), axis=0).mean())
+                    if ring_std <= 34.0:
+                        color_dist = np.max(np.abs(roi.astype(np.int16) - ring_med), axis=2)
+                        thr = max(22, int(ring_std * 2.2))
+                        ring_diff_mask = np.zeros(roi.shape[:2], dtype=np.uint8)
+                        ring_diff_mask[iy1:iy2, ix1:ix2] = (color_dist[iy1:iy2, ix1:ix2] >= thr).astype(np.uint8) * 255
+                        ring_diff_mask = cv2.dilate(
+                            ring_diff_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=2
+                        )
+                        if float(np.mean(ring_diff_mask > 0)) <= 0.88:
+                            mask = cv2.bitwise_or(mask, ring_diff_mask)
+                            radius = max(radius, min(10, max(5, int(min(bw, bh) * 0.16))))
         else:
             mask = self._build_text_mask(roi)
         if mask.size == 0 or int(np.count_nonzero(mask)) < 8:
@@ -260,6 +348,20 @@ class ImageProcessor:
         med = np.median(roi.reshape(-1, roi.shape[-1]), axis=0)
         return (int(med[0]), int(med[1]), int(med[2]))
 
+    def _ensure_readable_ink(
+        self,
+        ink_rgb: Tuple[int, int, int],
+        bg_rgb: Tuple[int, int, int],
+    ) -> Tuple[int, int, int]:
+        """Đảm bảo độ tương phản chữ/nền đủ rõ trên điện thoại, đồng thời tôn trọng chữ trắng trên banner xám-xanh trung tính."""
+        ink_lum = self._luminance(ink_rgb)
+        bg_lum = self._luminance(bg_rgb)
+        if ink_lum >= 220 and bg_lum <= 178:
+            return (255, 255, 255)
+        if abs(ink_lum - bg_lum) >= 105:
+            return ink_rgb
+        return (252, 252, 252) if bg_lum < 140 else (20, 20, 20)
+
     def _resolve_ink_rgb(self, img_bgr: np.ndarray, bbox: Tuple[int, int, int, int]) -> Tuple[int, int, int]:
         sampled = self._estimate_text_color(img_bgr, bbox)
         bg_bgr = self._background_bgr(img_bgr, bbox)
@@ -271,11 +373,11 @@ class ImageProcessor:
             gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
             if self._is_text_on_flat_paper(gray):
                 if sampled is not None and (max(sampled) - min(sampled)) >= 45:
-                    return self._snap_ink_rgb(sampled, bg_rgb)
-                return (0, 0, 0)
+                    return self._ensure_readable_ink(self._snap_ink_rgb(sampled, bg_rgb), bg_rgb)
+                return (18, 18, 18)
         if sampled is not None:
             snapped = self._snap_ink_rgb(sampled, bg_rgb)
-            if abs(self._luminance(snapped) - self._luminance(bg_rgb)) >= 50:
+            if abs(self._luminance(snapped) - self._luminance(bg_rgb)) >= 95:
                 return snapped
         return self._get_text_style(bg_rgb)["text_color"]
 
@@ -570,7 +672,7 @@ class ImageProcessor:
             return {'text_color': (255, 255, 255), 'stroke_color': (0, 0, 0), 'use_shadow': True}
 
     def _line_gap(self, font_size: int) -> int:
-        return max(1, int(font_size * 0.08))
+        return max(2, int(round(font_size * 0.16)))
 
     def _stroke_width_for_size(self, font_size: int) -> int:
         if font_size < 24:
@@ -1550,20 +1652,22 @@ class ImageProcessor:
         return out
 
     def _fill_known_plate(self, img: np.ndarray, bbox) -> np.ndarray:
-        """Tô kín hộp bằng màu nền khi vùng không phải ảnh sản phẩm."""
+        """Tô kín hộp bằng màu nền khi vùng đồng màu; nền gradient dùng inpaint mượt."""
         h_img, w_img = img.shape[:2]
         x1, y1, x2, y2 = self._clip_bbox(tuple(map(int, bbox)), h_img, w_img)
         if x2 - x1 < 2 or y2 - y1 < 2:
             return img
-        px1, py1, px2, py2 = self._expand_light_ink(img, x1, y1, x2, y2)
+        px1, py1, px2, py2 = self._expand_light_ink(img, x1, y1, x2, y2, margin=2)
         if self._region_is_color_photo(img, (px1, py1, px2, py2)):
             px1, py1, px2, py2 = x1, y1, x2, y2
-        color = np.array(self._plate_bgr(img, (px1, py1, px2, py2)), dtype=np.uint8)
+        uniform = self._uniform_surround_bgr(img, (px1, py1, px2, py2), pad=5)
+        if uniform is None:
+            return self._inpaint_text_strokes(img, (px1, py1, px2, py2))
         out = img.copy()
-        out[py1:py2, px1:px2] = color
+        out[py1:py2, px1:px2] = np.array(uniform, dtype=np.uint8)
         return out
 
-    def _expand_light_ink(self, img: np.ndarray, x1: int, y1: int, x2: int, y2: int, margin: int = 6):
+    def _expand_light_ink(self, img: np.ndarray, x1: int, y1: int, x2: int, y2: int, margin: int = 2):
         """Nới hộp tới nét chữ sát bên trên nền sáng, không nuốt cả ảnh tối."""
         h_img, w_img = img.shape[:2]
         xa, ya = max(0, x1 - margin), max(0, y1 - margin)
@@ -2327,6 +2431,7 @@ class ImageProcessor:
                 item["_draw"] = (font, lines, pad, (x1, y1, x2, y2))
                 item["_align"] = "top"
             self._apply_inset_caption_cards(img, blocks, phone_min)
+            self._resolve_draw_overlaps(blocks, w_img, h_img)
             for item in blocks:
                 if item.get("_locked") or not item.get("_flat") or not item.get("_draw"):
                     continue
@@ -2341,7 +2446,7 @@ class ImageProcessor:
                 self._paint_panel_keep_art(img, image_data, (px1, py1, px2, py2), color)
         pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
         for item in blocks:
-            text = str(item.get("text") or "").strip()
+            text = self._sanitize_render_text(item.get("text") or "")
             if not text or item.get("erase_only"):
                 continue
             saved = safe_boxes.get(id(item))
@@ -2353,6 +2458,16 @@ class ImageProcessor:
             anchor = None
             if prepared:
                 font, lines, pad, (x1, y1, x2, y2) = prepared
+                lines = [self._sanitize_render_text(ln) for ln in lines if self._sanitize_render_text(ln)]
+                if not lines:
+                    continue
+                fs_prep = getattr(font, "size", 0) or 0
+                if fs_prep >= 34 and len(lines) <= 2 and self.bold_font_path != self.font_path:
+                    bold_cand = self._get_font(fs_prep, bold=True)
+                    probe_b = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+                    bw_max = max((probe_b.textbbox((0, 0), ln, font=bold_cand)[2] for ln in lines), default=0)
+                    if bw_max <= max(1, (x2 - x1) - pad * 2) + 2:
+                        font = bold_cand
                 anchor = (0, 0, max(1, x2 - x1), max(1, y2 - y1))
             else:
                 w, h = x2 - x1, y2 - y1
@@ -2367,22 +2482,39 @@ class ImageProcessor:
                 continue
             fill = item.get("ink_rgb") or (0, 0, 0)
             plate = None
+            on_photo = False
             solid = item.get("_solid_bgr")
             if solid is not None and not item.get("_sky") and self._interior_matches_plate(image_data, (x1, y1, x2, y2), solid):
                 plate = solid
             if plate is None and prepared and not item.get("_sky"):
                 on_photo = self._region_is_color_photo(image_data, (x1, y1, x2, y2)) and not self._is_light_chart_surface(image_data, (x1, y1, x2, y2))
                 if not on_photo and (item.get("_paper") or item.get("_paper_text") or item.get("_flat") or self._is_light_chart_surface(image_data, (x1, y1, x2, y2))):
-                    plate = item.get("_paper_bgr") or item.get("_panel_bgr") or self._plate_bgr(img, (x1, y1, x2, y2))
+                    uniform_draw = self._uniform_surround_bgr(img, (x1, y1, x2, y2), pad=4)
+                    if uniform_draw is not None:
+                        plate = uniform_draw
+                    elif item.get("_paper_bgr") is not None or item.get("_panel_bgr") is not None:
+                        cand_plate = item.get("_paper_bgr") or item.get("_panel_bgr")
+                        roi_now = img[y1:y2, x1:x2]
+                        if roi_now.size and float(np.std(roi_now.astype(np.float32), axis=(0, 1)).mean()) <= 16.0:
+                            plate = cand_plate
             if plate is not None:
                 cell = Image.new("RGB", (w, h), (int(plate[2]), int(plate[1]), int(plate[0])))
+                actual_bg_rgb = (int(plate[2]), int(plate[1]), int(plate[0]))
             elif keep_bg or prepared:
                 cell = pil.crop((x1, y1, x2, y2))
+                arr_bg = np.asarray(cell, dtype=np.uint8)
+                med_bg = np.median(arr_bg.reshape(-1, 3), axis=0) if arr_bg.size else np.array([255, 255, 255])
+                actual_bg_rgb = (int(med_bg[0]), int(med_bg[1]), int(med_bg[2]))
             else:
                 local = self._uniform_surround_bgr(img, (x1, y1, x2, y2))
                 if local is None:
                     local = self._background_bgr(img, (x1, y1, x2, y2))
                 cell = Image.new("RGB", (w, h), (int(local[2]), int(local[1]), int(local[0])))
+                actual_bg_rgb = (int(local[2]), int(local[1]), int(local[0]))
+            fill = self._ensure_readable_ink(tuple(int(v) for v in fill), actual_bg_rgb)
+            halo = item.get("_halo")
+            if halo is None and (on_photo or (plate is None and not item.get("_paper") and not item.get("_flat"))):
+                halo = (18, 18, 18) if self._luminance(fill) >= 160 else (246, 246, 246)
             self._draw_lines_in_cell(
                 cell,
                 lines,
@@ -2391,10 +2523,45 @@ class ImageProcessor:
                 pad,
                 align=item.get("_align") or ("center" if protect_color_only else "top"),
                 anchor=anchor,
-                halo=item.get("_halo"),
+                halo=halo,
             )
             pil.paste(cell, (x1, y1))
         return cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
+
+    def _resolve_draw_overlaps(self, blocks: List[Dict], img_w: int, img_h: int) -> None:
+        """Tách các khối _draw bị chồng dọc lên nhau (thường do tiếng Việt dài hơn tiếng Trung và xuống dòng)."""
+        drawn = [it for it in blocks if it.get("_draw") and not it.get("_locked")]
+        if len(drawn) < 2:
+            return
+        drawn.sort(key=lambda it: (it["_draw"][3][1], it["_draw"][3][0]))
+        for i in range(len(drawn)):
+            a = drawn[i]
+            fa, la, pa, (ax1, ay1, ax2, ay2) = a["_draw"]
+            for j in range(i + 1, len(drawn)):
+                b = drawn[j]
+                fb, lb, pb, (bx1, by1, bx2, by2) = b["_draw"]
+                x_ov = min(ax2, bx2) - max(ax1, bx1)
+                if x_ov <= 4:
+                    continue
+                gap = max(2, int(round((getattr(fa, "size", 14) or 14) * 0.12)))
+                if by1 >= ay2 + gap:
+                    continue
+                avail_a_h = max(10, by1 - gap - ay1)
+                if avail_a_h < (ay2 - ay1) and avail_a_h >= 12:
+                    text_a = str(a.get("text") or "").strip()
+                    slot_w = max(24, ax2 - ax1)
+                    max_fs = max(10, (getattr(fa, "size", 14) or 14) - 1)
+                    nf, nl, npad = self._fit_cell_lines(text_a, slot_w, avail_a_h, min_size=10, max_size=max_fs)
+                    if nf:
+                        nf, nl, npad = self._contain_lines(text_a, slot_w, avail_a_h, nf, nl, npad, max_fs)
+                        nw, nh = self._line_block_size(nf, nl, npad)
+                        a["_draw"] = (nf, nl, npad, (ax1, ay1, min(img_w, ax1 + min(nw, slot_w)), min(img_h, ay1 + min(nh, avail_a_h))))
+                        fa, la, pa, (ax1, ay1, ax2, ay2) = a["_draw"]
+                if by1 < ay2 + gap:
+                    shift = (ay2 + gap) - by1
+                    bh = by2 - by1
+                    if by2 + shift <= img_h - 2:
+                        b["_draw"] = (fb, lb, pb, (bx1, by1 + shift, bx2, by1 + shift + bh))
 
     def check_processed_overlap(self, processed_blocks: List, img_w: int, img_h: int, threshold: float = 0.01) -> Tuple[bool, float]:
         """
@@ -2462,22 +2629,47 @@ class ImageProcessor:
             img = self._erase_strokes_with_local_color(img, tuple(int(v) for v in bbox[:4]))
         return img, kept
 
-    def process_image_with_text(self, image_data: np.ndarray, processed_blocks: List, ignore_blocks: List) -> np.ndarray:
+    def process_image_with_text(
+        self,
+        image_data: np.ndarray,
+        processed_blocks: List,
+        ignore_blocks: List,
+        *,
+        apply_watermark: bool = False,
+    ) -> np.ndarray:
         image_data, processed_blocks = self._erase_cleared_text_blocks(image_data, processed_blocks)
         img_h, img_w = image_data.shape[:2]
+
+        def _maybe_wm(out_img: np.ndarray, wm_blocks: List[Dict]) -> np.ndarray:
+            if not apply_watermark:
+                return out_img
+            return self.add_smart_watermark(out_img, wm_blocks)
+
+        def _to_wm_blocks(raw_items: List[Dict]) -> List[Dict]:
+            out = []
+            for it in raw_items or []:
+                if it.get("_draw"):
+                    out.append({"bbox": it["_draw"][3]})
+                elif all(k in it for k in ("x1", "y1", "x2", "y2")):
+                    out.append({"bbox": (it["x1"], it["y1"], it["x2"], it["y2"])})
+            for _t, b in ignore_blocks or []:
+                if b and len(b) >= 4:
+                    out.append({"bbox": tuple(int(v) for v in b[:4])})
+            return out
+
         table_blocks = self._layout_table_blocks(processed_blocks, ignore_blocks, img_w, img_h)
         if table_blocks is not None and self._table_expansion_covers_photo(image_data, table_blocks):
             print("  [TABLE] bỏ — ô chữ đè lên ảnh sản phẩm")
             table_blocks = None
         if table_blocks is not None:
             print(f"  [TABLE] vẽ {len(table_blocks)} ô trong khung, không gộp đè")
-            return self.add_smart_watermark(self._draw_table_blocks(image_data, table_blocks), [])
+            return _maybe_wm(self._draw_table_blocks(image_data, table_blocks), _to_wm_blocks(table_blocks))
         spec_blocks = self._layout_spec_column(processed_blocks, ignore_blocks, img_w, img_h, image_data)
         if spec_blocks:
             print(f"  [SPEC] vẽ {len(spec_blocks)} dòng thông số, giữ ảnh sản phẩm")
-            return self.add_smart_watermark(
+            return _maybe_wm(
                 self._draw_table_blocks(image_data, spec_blocks, protect_color_only=True),
-                [],
+                _to_wm_blocks(spec_blocks),
             )
         in_situ = self._layout_in_situ_blocks(processed_blocks, ignore_blocks, img_w, img_h)
         if in_situ:
@@ -2488,9 +2680,9 @@ class ImageProcessor:
                     item["x1"], item["y1"], item["x2"], item["y2"] = src
                     item.pop("erase", None)
             print(f"  [IN SITU] vẽ {len(in_situ)} khối đúng hộp OCR")
-            return self.add_smart_watermark(
+            return _maybe_wm(
                 self._draw_table_blocks(image_data, in_situ, protect_color_only=True),
-                [],
+                _to_wm_blocks(in_situ),
             )
         processed_blocks = self._merge_dense_processed_blocks(processed_blocks, img_w, img_h)
 
@@ -2501,7 +2693,7 @@ class ImageProcessor:
             all_blocks.append({'text': t, 'bbox': b, 'area': (b[2]-b[0])*(b[3]-b[1]), 'is_ignore': True})
 
         if not processed_blocks:
-            return self.add_smart_watermark(image_data, all_blocks)
+            return _maybe_wm(image_data, all_blocks)
 
         # Clean img dùng để xóa nền
         clean_img = image_data.copy()
@@ -2561,7 +2753,7 @@ class ImageProcessor:
 
         # Chuyển lại OpenCV
         final_img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
-        return self.add_smart_watermark(final_img, all_blocks)
+        return _maybe_wm(final_img, all_blocks)
 
     def add_smart_watermark(self, img_cv, text_blocks):
         """Thêm watermark logo thông minh vào ảnh với xử lý lỗi type safe"""

@@ -986,9 +986,8 @@ def _read_products_incremental_sync(
     """
     Wire contract NanoAI: trả các thay đổi kể từ mốc UTC, gồm tombstone hard-delete.
 
-    Chỉ sản phẩm đã kiểm hàng giả sạch và đã bản địa hóa được upsert.
-    Sản phẩm chưa xong hai bước đó trả ``is_deleted=true`` để nền tảng kia gỡ bản đã kéo.
-    SP đang ``processing`` không có trong trang cho đến khi job chốt.
+    Trả ngay toàn bộ sản phẩm mới/cập nhật của 188.com.vn mà không chờ bản địa hóa ảnh
+    hay đánh giá hàng giả.
 
     Endpoint này cố ý không dùng listing cache/enrich sale để response ổn định, nhẹ hơn và
     không lọc mất `is_active=false` hoặc `is_deleted=true`.
@@ -1107,8 +1106,7 @@ def read_products(
         description=(
             "Bật chế độ đồng bộ gia tăng NanoAI. ISO-8601 UTC, ví dụ "
             "2026-08-04T10:00:00Z. Khi có tham số này response dùng {success,pagination,data}. "
-            "Chỉ sản phẩm image_localization_status=localized được upsert; "
-            "sản phẩm chưa bản địa hóa trả is_deleted=true."
+            "Đồng bộ ngay sản phẩm mới/cập nhật không chờ bản địa hóa hay đánh giá hàng giả."
         ),
     ),
     page: int = Query(1, ge=1, description="Trang 1-based của chế độ updated_since"),
@@ -1337,7 +1335,7 @@ def read_products_full_list(
             search_refresh=search_refresh,
             user=current_user,
             full_schema=True,
-            distribution_ready_only=True,
+            distribution_ready_only=False,
         )
     except Exception as e:
         return {"error": str(e), "status": "serialization_error"}

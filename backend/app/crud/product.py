@@ -5774,6 +5774,12 @@ def create_product(db: Session, product: ProductCreate):
             redis_cache.invalidate_pdp_cache(db_product.slug)
         except Exception:
             pass
+        try:
+            from app.services.nanoai_catalog_notify import schedule_nanoai_catalog_sync_notify
+
+            schedule_nanoai_catalog_sync_notify("product_created")
+        except Exception:
+            pass
     except Exception:
         logger.warning("Post-create product hooks failed (product đã lưu)", exc_info=True)
     finally:
@@ -5869,6 +5875,12 @@ def update_product(db: Session, product_id: int, product_update: ProductUpdate):
             redis_cache.invalidate_pdp_cache(old_slug, db_product.slug)
         except Exception:
             pass
+        try:
+            from app.services.nanoai_catalog_notify import schedule_nanoai_catalog_sync_notify
+
+            schedule_nanoai_catalog_sync_notify("product_updated")
+        except Exception:
+            pass
     return db_product
 
 def _record_product_deletion_tombstone(db: Session, db_product: Product) -> None:
@@ -5920,41 +5932,35 @@ def get_products_for_incremental_sync(
     limit: int,
 ) -> Tuple[int, List[Tuple[str, Any]]]:
     """
-    Trả thay đổi catalog cho cổng NanoAI.
+    Trả thay đổi catalog cho cổng NanoAI ngay khi kho có sản phẩm (không chờ bản địa hóa ảnh
+    hay batch đánh giá hàng giả).
 
-    Chỉ sản phẩm đã kiểm hàng giả sạch và đã bản địa hóa được upsert.
-    Sản phẩm đổi trong cửa sổ nhưng chưa xong hai bước đó trả ``excluded``
-    để đối tác xóa bản đã kéo. ``processing`` bị bỏ qua đến khi job chốt.
     Tombstone hard-delete vẫn gửi đủ.
     `updated_since` được so sánh inclusive để client dùng mốc lần chạy thành công
     mà không làm mất thay đổi có cùng timestamp (client cần upsert idempotent).
     """
-    from app.services.consult_image_text import distribution_ready_clause
-
     changed_at = sql_func.coalesce(Product.updated_at, Product.created_at)
-    sync_kind = case(
-        (distribution_ready_clause(), literal("product")),
-        else_=literal("excluded"),
+    live_product_exists = (
+        select(literal(1))
+        .where(Product.product_id == ProductDeletion.product_id)
+        .exists()
     )
     events = union_all(
         select(
-            sync_kind.label("event_type"),
+            literal("product").label("event_type"),
             Product.id.label("row_id"),
             Product.product_id.label("product_id"),
             changed_at.label("changed_at"),
-        ).where(
-            changed_at >= updated_since,
-            or_(
-                Product.image_localization_status.is_(None),
-                Product.image_localization_status != "processing",
-            ),
-        ),
+        ).where(changed_at >= updated_since),
         select(
             literal("deleted").label("event_type"),
             ProductDeletion.id.label("row_id"),
             ProductDeletion.product_id.label("product_id"),
             ProductDeletion.deleted_at.label("changed_at"),
-        ).where(ProductDeletion.deleted_at >= updated_since),
+        ).where(
+            ProductDeletion.deleted_at >= updated_since,
+            not_(live_product_exists),
+        ),
     ).subquery()
 
     total = int(db.execute(select(sql_func.count()).select_from(events)).scalar() or 0)
@@ -6142,6 +6148,12 @@ def delete_product(db: Session, product_id: int, *, admin_force: bool = False):
             pass
         try:
             refresh_caches_after_product_change(db, snapshot)
+        except Exception:
+            pass
+        try:
+            from app.services.nanoai_catalog_notify import schedule_nanoai_catalog_sync_notify
+
+            schedule_nanoai_catalog_sync_notify("product_deleted")
         except Exception:
             pass
     return db_product
@@ -6375,6 +6387,12 @@ def bulk_delete_products_by_db_ids(
         db.commit()
         _schedule_bunny_cleanup_for_urls(pending_bunny_urls)
         _schedule_facet_cache_refresh_after_bulk_delete(deleted_snapshots)
+        try:
+            from app.services.nanoai_catalog_notify import schedule_nanoai_catalog_sync_notify
+
+            schedule_nanoai_catalog_sync_notify("bulk_delete_db_ids")
+        except Exception:
+            pass
 
     not_found = [pk for pk in ordered_unique if pk not in by_id]
     return deleted, not_found, blocked
@@ -6434,6 +6452,12 @@ def bulk_delete_products_by_excel_product_ids(
         db.commit()
         _schedule_bunny_cleanup_for_urls(pending_bunny_urls)
         _schedule_facet_cache_refresh_after_bulk_delete(snapshots)
+        try:
+            from app.services.nanoai_catalog_notify import schedule_nanoai_catalog_sync_notify
+
+            schedule_nanoai_catalog_sync_notify("bulk_delete_product_ids")
+        except Exception:
+            pass
 
     return deleted_pids, errors
 
@@ -7415,6 +7439,12 @@ def bulk_import_products(
     logger.info(f"   📈 Success rate: {success_rate}")
 
     if created or updated or deleted:
+        try:
+            from app.services.nanoai_catalog_notify import schedule_nanoai_catalog_sync_notify
+
+            schedule_nanoai_catalog_sync_notify("bulk_import")
+        except Exception:
+            pass
         if only_warehouse_import:
             warnings.append(
                 "Import kho thanh lý: không sinh SEO danh mục / không làm mới cache facet toàn catalog "
