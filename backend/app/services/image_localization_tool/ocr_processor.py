@@ -66,6 +66,38 @@ class OCRProcessor:
             self._vision_client = client
         return client
 
+    # Chữ của lần đọc gần nhất, mỗi dòng một ô. Chỉ để lưu thông tin tư vấn; bước dịch ảnh vẫn dùng ô theo đoạn.
+    last_source_lines: Optional[List[Tuple[str, tuple]]] = None
+
+    def _source_lines(self, words: List) -> List[Tuple[str, tuple]]:
+        """Tách một đoạn thành từng dòng. Trong bảng size, đoạn gom cả cột thì «29 30 31» dính thành «293031»."""
+        items = []
+        for w in words:
+            text = "".join(s.text for s in w.symbols).strip()
+            if text:
+                items.append((text, self._word_bbox(w)))
+        lines: List[List[Tuple[str, tuple]]] = []
+        for text, box in sorted(items, key=lambda it: (it[1][1], it[1][0])):
+            for line in lines:
+                top, bottom = min(b[1] for _, b in line), max(b[3] for _, b in line)
+                height = max(1, bottom - top, box[3] - box[1])
+                if abs((box[1] + box[3]) / 2 - (top + bottom) / 2) < height * 0.55:
+                    line.append((text, box))
+                    break
+            else:
+                lines.append([(text, box)])
+        out = []
+        for line in lines:
+            line.sort(key=lambda it: it[1][0])
+            joined = ""
+            for text, _ in line:
+                before, after = joined[-1:], text[:1]
+                latin = [bool(re.match(r"[A-Za-z0-9]", c)) for c in (before, after)]
+                cjk = [self.contains_chinese(c) for c in (before, after)]
+                joined += (" " if (latin[0] and (latin[1] or cjk[1])) or (cjk[0] and latin[1]) else "") + text
+            out.append((joined, self._union_bbox_xyxy([b for _, b in line])))
+        return out
+
     _CM_DIMENSION_COMPACT = re.compile(
         r"^\s*\d+(?:[\.,]\d+)?[cC][mM]\s*$"
     )
@@ -323,6 +355,7 @@ class OCRProcessor:
                 
             document = response.full_text_annotation
             results: List[Tuple[str, tuple]] = []
+            source_lines: List[Tuple[str, tuple]] = []
             full_doc = ""
             if document:
                 full_doc = (document.text or "").strip()
@@ -354,6 +387,7 @@ class OCRProcessor:
                             xs = [v.x for v in words_vertices]
                             ys = [v.y for v in words_vertices]
                             union_bbox = (min(xs), min(ys), max(xs), max(ys))
+                            source_lines.extend(self._source_lines(list(paragraph.words)))
                             split_items = self._split_paragraph_cm_cjk(
                                 paragraph_text, list(paragraph.words), union_bbox
                             )
@@ -372,6 +406,7 @@ class OCRProcessor:
                 ):
                     results = self._append_cjk_from_word_detection(results, image_bytes)
 
+            self.last_source_lines = source_lines
             # Nếu enhanced không ra kết quả nhưng không lỗi -> Fallback về thường
             if not results:
                 return self.extract_text_google_vision(image_bytes)

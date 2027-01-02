@@ -36,6 +36,9 @@ print("[OK] InternalSkuExport model loaded")
 from app.models.product_import_draft import ProductImportDraft
 print("[OK] ProductImportDraft model loaded")
 
+from app.models.product_source_info import ProductSourceInfo
+print("[OK] ProductSourceInfo model loaded")
+
 from app.models.image_localization_job import ImageLocalizationJob
 print("[OK] ImageLocalizationJob model loaded")
 from app.models.shop_size_laundry_poster import ShopCat2SizeLaundryPoster

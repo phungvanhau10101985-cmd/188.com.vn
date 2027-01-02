@@ -1289,6 +1289,7 @@ class LegacyImageLocalizationPipeline:
                 raise ImageLocalizationError("Job đã bị hủy")
 
             all_ocr: Dict[int, List[Any]] = {}
+            source_ocr: Dict[int, List[Any]] = {}
             batch_list = list(batches.get("batches") or [])
             for bi, batch in enumerate(batch_list):
                 if should_cancel and should_cancel():
@@ -1296,8 +1297,15 @@ class LegacyImageLocalizationPipeline:
                 _note(f"OCR lô {bi + 1}/{len(batch_list)}")
                 with open(batch["merged_path"], "rb") as f:
                     all_ocr[batch["batch_index"]] = self._normalize_ocr(ocr.process_image(f.read()))
+                source_ocr[batch["batch_index"]] = (
+                    self._normalize_ocr(getattr(ocr, "last_source_lines", None) or []) or all_ocr[batch["batch_index"]]
+                )
 
             split_results = splitter.process_all_batches(batches, all_ocr)
+            if not self.dry_run:
+                from app.services.product_source_info import save_batch_ocr_source_text
+
+                save_batch_ocr_source_text(product, urls, batches, source_ocr, splitter, is_188_cdn_url)
             handled_size_laundry = self._localize_size_laundry_originals(
                 product,
                 translator,
@@ -1460,6 +1468,15 @@ class LegacyImageLocalizationPipeline:
         try:
             norm_ocr = self._normalize_ocr(ocr.process_image(image_bytes))
             consult_lines = ocr_items_to_lines(norm_ocr)
+            if not self.dry_run and not is_188_cdn_url(normalized):
+                from app.services.product_source_info import save_ocr_source_text
+
+                save_ocr_source_text(
+                    product_id=getattr(product, "product_id", None),
+                    link_default=getattr(product, "link_default", None),
+                    images={normalized: self._normalize_ocr(getattr(ocr, "last_source_lines", None) or []) or norm_ocr},
+                    complete=False,
+                )
         except Exception as exc:
             if is_vision_service_pause(exc):
                 raise

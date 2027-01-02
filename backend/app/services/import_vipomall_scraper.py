@@ -1102,6 +1102,8 @@ def _scrape_vipomall_via_api(source_url: str) -> Tuple[Dict[str, Any], Dict[str,
         "platform_type": platform_type,
         "sku_count": len(product_data.get("colors") or []),
         "title": product_data.get("name") or "",
+        # Chỉ đi qua bước lưu thông tin nguồn, không vào nháp.
+        "source_detail": detail,
     }
     return raw, product_data, warnings
 

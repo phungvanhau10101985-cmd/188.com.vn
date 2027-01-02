@@ -891,7 +891,9 @@ def _finish_import_job_after_scrape(
 ) -> None:
     """Ghi nháp sau scrape; retry 1 lần nếu session/connection DB hỏng."""
     from app.db.retry import is_transient_db_error, safe_rollback
+    from app.services.product_source_info import save_scraped_source_info
 
+    save_scraped_source_info(raw_payload, product_data)
     last_exc: Optional[BaseException] = None
     for attempt in range(2):
         db = SessionLocal()

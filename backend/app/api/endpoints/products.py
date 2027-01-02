@@ -1010,6 +1010,9 @@ def _read_products_incremental_sync(
         page=page,
         limit=limit,
     )
+    from app.services.product_source_info import SOURCE_INFO_FIELD, source_info_by_product_id
+
+    source_infos = source_info_by_product_id(db, [item for kind, item in events if kind not in ("deleted", "excluded")])
     data: List[dict] = []
     for event_type, item in events:
         if event_type in ("deleted", "excluded"):
@@ -1036,6 +1039,9 @@ def _read_products_incremental_sync(
         consult = build_image_consult_context(getattr(item, "consult_image_text", None))
         if consult:
             payload["image_consult_context"] = consult
+        source_info = source_infos.get(item.product_id)
+        if source_info:
+            payload[SOURCE_INFO_FIELD] = source_info
         data.append(payload)
 
     total_pages = (total_records + limit - 1) // limit if total_records else 0

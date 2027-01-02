@@ -47,6 +47,7 @@ class ImageMerger:
         self.batch_size = max(1, int(BATCH_SIZE or 10))
         self.merge_max_pixels = max(1, int(MERGE_MAX_PIXELS or 70_000_000))
         self.small_images_found = set()
+        self.gone_urls = set()
         
         os.makedirs(self.temp_dir, exist_ok=True)
         logger.info(f"📁 ImageMerger initialized | Temp: {self.temp_dir}")
@@ -167,6 +168,7 @@ class ImageMerger:
                     resp = self.session.get(fixed_url, headers=headers, timeout=20)
                     if resp.status_code == 404: 
                         logger.warning(f"      ❌ Ảnh 404: {fixed_url}")
+                        self.gone_urls.add(url)
                         return None
                     resp.raise_for_status()
                     
@@ -452,6 +454,7 @@ class ImageMerger:
     
     def merge_all_images_in_batches(self, col_b_data, col_c_data, col_d_data, row_index, sheets_handler) -> Dict:
         self.small_images_found = set()
+        self.gone_urls = set()
         
         raw_urls = []
         raw_urls.extend(sheets_handler.extract_urls_from_data(col_b_data))
@@ -652,7 +655,7 @@ class ImageMerger:
         
         for url in failed_urls:
             if url in url_to_columns:
-                batches_result['column_mapping'][url] = {'source_columns': url_to_columns[url], 'status': 'DOWNLOAD_FAILED'}
+                batches_result['column_mapping'][url] = {'source_columns': url_to_columns[url], 'status': 'DOWNLOAD_FAILED', 'gone': url in self.gone_urls}
         
         logger.info(f"✅ Hoàn thành merge với {len(batches_result.get('batches', []))} batch")
         return batches_result
