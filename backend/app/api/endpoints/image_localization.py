@@ -265,7 +265,7 @@ class StartImageLocalizationPayload(BaseModel):
         None,
         description=(
             "false hoặc null = mọi ảnh OCR + DeepSeek + vẽ local. "
-            "Quần áo vẫn gửi bảng size, hướng dẫn giặt và bảng thông số qua GPT rồi lưu kho theo shop Trung Quốc và danh mục cấp 2. "
+            "Quần áo: mỗi sản phẩm tự xử lý bảng size, hướng dẫn giặt và bảng thông số của riêng mình (ưu tiên Template Vector, không dùng chung kho giữa các sản phẩm). "
             "true = mọi ảnh gọi model ảnh. gemini_mode=api dùng Gemini; gemini_mode=openai dùng GPT Image."
         ),
     )

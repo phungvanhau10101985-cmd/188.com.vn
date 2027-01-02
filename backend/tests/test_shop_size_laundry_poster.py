@@ -500,21 +500,29 @@ def test_apparel_look_photo_stays_local_when_job_is_local():
     assert out.message == "local"
 
 
-def test_apparel_reuses_versioned_library_when_job_is_local(monkeypatch):
+def test_apparel_never_reuses_or_saves_shared_library_across_products(monkeypatch):
     pipe = _apparel_pipe()
     pipe.dry_run = False
-
-    def lookup(_shop, _slug, render_version=None):
-        if render_version != "table-only-1":
-            return {}
-        return {"size": "https://cdn.example/sheet.jpg"}
-
-    monkeypatch.setattr("app.services.image_localization_service.lookup_stored_sheets", lookup)
+    pipe.gemini_mode = "api"
+    monkeypatch.setattr(
+        "app.services.image_localization_service.lookup_stored_sheets",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("không được đọc kho bảng size/giặt dùng chung")),
+    )
+    monkeypatch.setattr(
+        "app.services.image_localization_service.save_sheet_kinds",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("không được lưu kho bảng size/giặt dùng chung")),
+    )
     pipe._library_poster_outcome = LegacyImageLocalizationPipeline._library_poster_outcome.__get__(pipe)
+    pipe._save_sheet_if_needed = LegacyImageLocalizationPipeline._save_sheet_if_needed.__get__(pipe)
+    pipe._run_gpt_image = lambda *_a, **_k: PartProcessOutcome("processed", "own-sheet", "ok", detail={"gpt_image": True})
+
     out = pipe._process_image_part(
         {"image_data": "orig", "ocr_results": _SIZE_BLOCKS, "original_url": "u", "filename": "a.jpg"},
         None,
         None,
     )
-    assert out.final_url == "https://cdn.example/sheet.jpg"
-    assert out.detail["library_hit"] is True
+    assert out.final_url is None
+    assert out.image == "own-sheet"
+    assert not (out.detail or {}).get("library_hit")
+    assert pipe._library_poster_outcome(["size"], apparel=True) is None
+    pipe._save_sheet_if_needed(SimpleNamespace(product_id="P1"), {"sheet_kinds": ["size"], "apparel_sheet": True}, "https://cdn.example/own.jpg")

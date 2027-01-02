@@ -74,7 +74,7 @@ def resolve_allows_ai_image_models(
     Cho phép gọi Gemini/GPT Image trong job hiện tại.
 
     - job_override=False: ảnh thường chỉ OCR + DeepSeek + vẽ local.
-      Quần áo vẫn gửi bảng size, hướng dẫn giặt và bảng thông số dáng/mềm/dày/co giãn qua GPT, rồi lưu kho theo shop Trung Quốc và danh mục cấp 2.
+      Quần áo: mỗi sản phẩm tự xử lý bảng size, hướng dẫn giặt và bảng thông số dáng/mềm/dày/co giãn của riêng sản phẩm đó (ưu tiên Template Vector, không dùng chung kho theo shop/danh mục).
     - job_override=True: bật AI ảnh cho batch (vẫn cần key/cookie tùy chế độ).
     - job_override=None: mặc định tắt. Chỉ bật khi SP có product_info.image_localization.allow_ai_models.
       Ảnh thường vẫn vẽ local. Model ảnh chỉ nhận bảng kích thước, hướng dẫn giặt tẩy và bảng thông số.
@@ -1513,53 +1513,15 @@ class LegacyImageLocalizationPipeline:
         return PartProcessOutcome(local_res[0], local_res[1], local_res[2] or "")
 
     def _library_poster_outcome(self, kinds: List[str], *, apparel: bool = False) -> Optional[PartProcessOutcome]:
-        if self.dry_run:
-            return None
-        if not apparel and not self.allows_ai_image_models:
-            return None
-        if not kinds or not self.poster_shop_norm or not self.poster_cat2_slug:
-            return None
-        stored = lookup_stored_sheets(
-            self.poster_shop_norm,
-            self.poster_cat2_slug,
-            render_version=APPAREL_SHEET_RENDER_VERSION if apparel else None,
-        )
-        hit = resolve_stored_image_loc_sheet(kinds, stored)
-        if not hit:
-            return None
-        return PartProcessOutcome(
-            "processed",
-            None,
-            "Dùng ảnh size/giặt/thông số đã lưu cho cùng shop Trung Quốc và danh mục cấp 2",
-            final_url=hit,
-            detail={
-                "library_poster": True,
-                "library_hit": True,
-                "sheet_kinds": list(kinds),
-                "apparel_sheet": apparel,
-            },
-        )
+        # Không dùng chung ảnh bảng size / giặt tẩy / thông số giữa các sản phẩm cùng shop hoặc cùng danh mục.
+        # Mỗi sản phẩm bắt buộc bản địa hóa đúng ảnh gốc của riêng sản phẩm đó.
+        del kinds, apparel
+        return None
 
     def _save_sheet_if_needed(self, product: Product, detail: Optional[Dict[str, Any]], final_url: str) -> None:
-        info = detail or {}
-        apparel = bool(info.get("apparel_sheet"))
-        if self.dry_run or not final_url:
-            return
-        if self.apparel_sheets and not apparel:
-            return
-        if not self.allows_ai_image_models and not apparel:
-            return
-        kinds = list(info.get("sheet_kinds") or [])
-        if not kinds or not self.poster_shop_norm or not self.poster_cat2_slug:
-            return
-        save_sheet_kinds(
-            self.poster_shop_norm,
-            self.poster_cat2_slug,
-            kinds,
-            final_url,
-            getattr(product, "product_id", None),
-            render_version=APPAREL_SHEET_RENDER_VERSION if apparel else None,
-        )
+        # Không lưu ảnh bảng size / giặt tẩy / thông số vào kho dùng chung giữa các sản phẩm.
+        del product, detail, final_url
+        return None
 
     def _localize_size_laundry_originals(
         self,
@@ -1570,7 +1532,7 @@ class LegacyImageLocalizationPipeline:
         results: Dict[str, ImageProcessResult],
         note_consult,
     ) -> set:
-        """Ảnh size/giặt xử lý cả khung (trước khi vẽ từng mảnh split). Poster đủ điều kiện được dịch trước để các ảnh cùng SP dùng kho."""
+        """Ảnh size/giặt xử lý cả khung (trước khi vẽ từng mảnh split). Mỗi sản phẩm tự xử lý ảnh của riêng mình."""
         grouped: Dict[str, List[Dict[str, Any]]] = {}
         for data in split_results.values():
             if not isinstance(data, dict):
@@ -1685,11 +1647,8 @@ class LegacyImageLocalizationPipeline:
         strict_sheet_kinds = apparel_sheet_kinds(norm_ocr)
         apparel_kinds = strict_sheet_kinds if self.apparel_sheets else []
         if apparel_kinds and cls.get("type") != "keep":
-            # Radio local: lấy kho nếu đã có; chưa có thì ưu tiên Template Vector (0đ AI ảnh), fallback GPT nếu không đạt kiểm định.
+            # Radio local: mỗi sản phẩm tự dịch bảng size/giặt/thông số của riêng mình (ưu tiên Template Vector 0đ AI ảnh, fallback GPT nếu không đạt kiểm định). Không dùng chung kho giữa các SP.
             if not self.allows_ai_image_models:
-                library = self._library_poster_outcome(apparel_kinds, apparel=True)
-                if library is not None:
-                    return library
                 if template_sheet_renderer_enabled():
                     rendered, tmpl_msg = try_render_sheet_template(image, norm_ocr, self.language)
                     if rendered is not None:
@@ -1733,9 +1692,6 @@ class LegacyImageLocalizationPipeline:
             outcome.detail = {**(outcome.detail or {}), **detail}
             return outcome
         if cls.get("type") != "keep" and not self.allows_ai_image_models:
-            library = self._library_poster_outcome(kinds)
-            if library is not None:
-                return library
             if strict_sheet_kinds and template_sheet_renderer_enabled():
                 rendered, tmpl_msg = try_render_sheet_template(image, norm_ocr, self.language)
                 if rendered is not None:

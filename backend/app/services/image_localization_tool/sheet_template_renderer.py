@@ -965,6 +965,8 @@ def try_render_sheet_template(
     """
     if not template_sheet_renderer_enabled():
         return None, "template_disabled"
+    if img_bgr is None or not hasattr(img_bgr, "shape") or len(img_bgr.shape) < 2:
+        return None, "invalid_image"
     blocks = _normalize_ocr_list(ocr_results)
     if not blocks:
         return None, "no_ocr_blocks"
